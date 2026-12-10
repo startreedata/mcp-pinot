@@ -874,6 +874,8 @@ class PinotClient:
                 if overrides.auto_rewrite_aggregation_type is not None:
                     rewrite = str(overrides.auto_rewrite_aggregation_type).lower()
                     options.append(f"autoRewriteAggregationType={rewrite}")
+                if overrides.num_groups_limit is not None:
+                    options.append(f"numGroupsLimit={overrides.num_groups_limit}")
                 if application_name is not None:
                     options.append(f"applicationName={application_name}")
                 timeout = httpx.Timeout(

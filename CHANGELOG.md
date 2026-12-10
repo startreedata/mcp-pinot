@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `read_query` accepts typed per-query options for engine selection and
   aggregation type rewriting.
+- `read_query` accepts an optional, bounded `query_options.num_groups_limit`
+  and forwards it to Pinot as `numGroupsLimit`.
 - `read_query` tool errors include `broker_error_codes` when numeric Broker codes
   are available, alongside the existing MCP error classification and sanitized
   message.

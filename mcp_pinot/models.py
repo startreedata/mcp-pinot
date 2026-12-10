@@ -117,6 +117,12 @@ class ReadQueryOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
+    num_groups_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=1_000_001,
+        description="Override Pinot's GROUP BY group limit for this request.",
+    )
     use_multi_stage_engine: bool | None = Field(
         default=None,
         description="Select the multi-stage (true) or single-stage (false) engine.",

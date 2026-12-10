@@ -86,6 +86,7 @@ Pass `query_options` to configure one `read_query` call. Each field is optional.
 |---|---|---|
 | `use_multi_stage_engine` | Boolean | Requests the multi-stage engine with `true` or the single-stage engine with `false`. This overrides `PINOT_USE_MSQE` for this call. |
 | `auto_rewrite_aggregation_type` | Boolean | On Apache Pinot 1.5.0 and later, controls automatic aggregation type rewriting, such as for `MIN` or `MAX` on strings. |
+| `num_groups_limit` | Integer | Overrides the Broker's `GROUP BY` group limit for this call. Accepts `1` through `1000001`, inclusive. When omitted, Pinot uses its configured default. |
 
 Only these option names and types are accepted. SQL `OPTION(...)` clauses
 and `SET` statements remain blocked. Query timeouts, row limits, and table
@@ -95,6 +96,18 @@ access rules still apply.
 {
   "query": "SELECT MIN(hostname) FROM events",
   "query_options": {"auto_rewrite_aggregation_type": true}
+}
+```
+
+### Per-query group limit
+
+Higher group limits can increase Pinot's memory usage, even when the SQL
+`LIMIT` is small.
+
+```json
+{
+  "query": "SELECT service, COUNT(*) FROM events GROUP BY service LIMIT 10",
+  "query_options": {"num_groups_limit": 1000001}
 }
 ```
 

@@ -1803,6 +1803,7 @@ class TestQueryExecutionEvidence:
             query_options=ReadQueryOptions(
                 use_multi_stage_engine=False,
                 auto_rewrite_aggregation_type=True,
+                num_groups_limit=90_000,
             ),
         )
         client.execute_query_with_metadata(query, request_id="without-options")
@@ -1816,12 +1817,30 @@ class TestQueryExecutionEvidence:
             "clientQueryId=with-options",
             "useMultistageEngine=false",
             "autoRewriteAggregationType=true",
+            "numGroupsLimit=90000",
         }
         assert set(without_options["queryOptions"].split(";")) == {
             "timeoutMs=60000",
             "clientQueryId=without-options",
             "useMultistageEngine=true",
         }
+
+    def test_group_limit_applies_only_to_the_current_request(
+        self, mock_pinot_config, mock_native_http, native_query_response
+    ):
+        client = PinotClient(mock_pinot_config)
+        query = "SELECT id FROM test_table"
+        client.execute_query_with_metadata(
+            query, query_options=ReadQueryOptions(num_groups_limit=1_000_001)
+        )
+        client.execute_query_with_metadata(query)
+
+        with_limit, without_limit = [
+            json.loads(request.content)["queryOptions"].split(";")
+            for request in mock_native_http.requests
+        ]
+        assert with_limit.count("numGroupsLimit=1000001") == 1
+        assert all(not option.startswith("numGroupsLimit=") for option in without_limit)
 
     @pytest.mark.parametrize("value", ["broken", True, {"private": "detail"}])
     def test_displayed_statistics_keep_numeric_validation(

@@ -535,6 +535,25 @@ class TestFastMCPServer:
         assert "private-column-name" not in result.model_dump_json()
 
     @pytest.mark.asyncio
+    async def test_read_query_keeps_retry_hint_when_error_json_exceeds_decoder_depth(
+        self, mock_pinot_client
+    ):
+        request = httpx.Request("POST", "http://broker.invalid/query/sql")
+        response = httpx.Response(429, request=request, headers={"Retry-After": "7"})
+        mock_pinot_client.execute_query_with_metadata.side_effect = (
+            httpx.HTTPStatusError("rate limited", request=request, response=response)
+        )
+        with patch.object(response, "json", side_effect=RecursionError):
+            async with Client(mcp) as client:
+                result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == "PINOT_RATE_LIMITED"
+        assert detail["retryable"] is True
+        assert detail["retry_after_seconds"] == 7
+        assert "broker_error_codes" not in detail
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("failure", "code", "category", "retryable", "retry_after"),
         [

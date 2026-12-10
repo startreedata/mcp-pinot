@@ -493,7 +493,7 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
         if action == "read_query" and isinstance(exc, httpx.HTTPStatusError):
             try:
                 response_body = exc.response.json()
-            except ValueError:
+            except (ValueError, RecursionError):
                 response_body = None
             if isinstance(response_body, dict):
                 native_codes = broker_error_codes(response_body.get("exceptions"))

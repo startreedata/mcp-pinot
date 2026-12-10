@@ -1788,7 +1788,7 @@ class TestQueryExecutionEvidence:
         assert request.headers["authorization"] == "Bearer broker-token"
         assert request.headers["database"] == "incident_db"
         assert mock_native_http.clients[0]["verify"] is True
-        assert "useMultiStageEngine=true" in json.loads(request.content)["queryOptions"]
+        assert "useMultistageEngine=true" in json.loads(request.content)["queryOptions"]
 
     def test_query_options_override_only_the_current_request(
         self, mock_pinot_config, mock_native_http, native_query_response
@@ -1814,13 +1814,13 @@ class TestQueryExecutionEvidence:
         assert set(with_options["queryOptions"].split(";")) == {
             "timeoutMs=60000",
             "clientQueryId=with-options",
-            "useMultiStageEngine=false",
+            "useMultistageEngine=false",
             "autoRewriteAggregationType=true",
         }
         assert set(without_options["queryOptions"].split(";")) == {
             "timeoutMs=60000",
             "clientQueryId=without-options",
-            "useMultiStageEngine=true",
+            "useMultistageEngine=true",
         }
 
     @pytest.mark.parametrize("value", ["broken", True, {"private": "detail"}])

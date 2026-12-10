@@ -85,7 +85,7 @@ Pass `query_options` to configure one `read_query` call. Each field is optional.
 | Field | Type | Behavior |
 |---|---|---|
 | `use_multi_stage_engine` | Boolean | Requests the multi-stage engine with `true` or the single-stage engine with `false`. This overrides `PINOT_USE_MSQE` for this call. |
-| `auto_rewrite_aggregation_type` | Boolean | Controls Pinot's automatic aggregation type rewriting, such as for `MIN` or `MAX` on strings. |
+| `auto_rewrite_aggregation_type` | Boolean | On Apache Pinot 1.5.0 and later, controls automatic aggregation type rewriting, such as for `MIN` or `MAX` on strings. |
 
 Only these option names and types are accepted. SQL `OPTION(...)` clauses
 and `SET` statements remain blocked. Query timeouts, row limits, and table

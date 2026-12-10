@@ -769,7 +769,7 @@ class PinotClient:
 
         query_options = f"timeoutMs={self.config.query_timeout * 1000}"
         if self.config.use_msqe:
-            query_options += ";useMultiStageEngine=true"
+            query_options += ";useMultistageEngine=true"
         payload = {
             "sql": query,
             "queryOptions": query_options,
@@ -868,9 +868,9 @@ class PinotClient:
                 ]
                 if overrides.use_multi_stage_engine is not None:
                     engine = str(overrides.use_multi_stage_engine).lower()
-                    options.append(f"useMultiStageEngine={engine}")
+                    options.append(f"useMultistageEngine={engine}")
                 elif self.config.use_msqe:
-                    options.append("useMultiStageEngine=true")
+                    options.append("useMultistageEngine=true")
                 if overrides.auto_rewrite_aggregation_type is not None:
                     rewrite = str(overrides.auto_rewrite_aggregation_type).lower()
                     options.append(f"autoRewriteAggregationType={rewrite}")

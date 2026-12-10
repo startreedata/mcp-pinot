@@ -17,6 +17,7 @@ from mcp_pinot.models import (
     QueryExecutionResult,
     ReadQueryOptions,
 )
+from mcp_pinot.pinot_client import PinotBrokerQueryError
 from mcp_pinot.server import (
     _CONFIRMATION_TTL_SECONDS,
     _is_loopback_host,
@@ -159,6 +160,7 @@ class TestFastMCPServer:
         assert props["limit"]["maximum"] == 500
         assert props["limit"]["minimum"] == 1
         assert props["offset"]["minimum"] == 0
+        assert "query_options" in props
 
     @pytest.mark.asyncio
     async def test_inspection_tools_document_output_fields(self):
@@ -400,8 +402,20 @@ class TestFastMCPServer:
         )
 
     @pytest.mark.asyncio
-    async def test_read_query_passes_group_limit(self, mock_pinot_client):
-        options = {"num_groups_limit": 1_000_001}
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"num_groups_limit": 1_000_001},
+            {
+                "use_multi_stage_engine": False,
+                "auto_rewrite_aggregation_type": True,
+                "num_groups_limit": 90_000,
+            },
+        ],
+    )
+    async def test_read_query_passes_typed_query_options(
+        self, mock_pinot_client, options
+    ):
         async with Client(mcp) as client:
             result = await client.call_tool(
                 "read_query", {"query": "SELECT 1", "query_options": options}
@@ -416,6 +430,9 @@ class TestFastMCPServer:
     @pytest.mark.parametrize(
         "options",
         [
+            {"timeoutMs": 90_000},
+            {"use_multi_stage_engine": "true"},
+            {"auto_rewrite_aggregation_type": 1},
             {"num_groups_limit": 0},
             {"num_groups_limit": 1_000_002},
             {"num_groups_limit": True},
@@ -502,6 +519,54 @@ class TestFastMCPServer:
         assert "secret-host" not in message
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("http_error", [False, True])
+    async def test_read_query_preserves_broker_codes_without_private_messages(
+        self, mock_pinot_client, http_error
+    ):
+        exceptions = [{"errorCode": 710, "message": "private-column-name"}]
+        if http_error:
+            request = httpx.Request("POST", "http://broker.invalid/query/sql")
+            response = httpx.Response(
+                400, request=request, json={"exceptions": exceptions}
+            )
+            error = httpx.HTTPStatusError(
+                "query rejected", request=request, response=response
+            )
+            expected_code = "PINOT_REQUEST_REJECTED"
+        else:
+            error = PinotBrokerQueryError(exceptions)
+            expected_code = "INVALID_INPUT"
+        mock_pinot_client.execute_query_with_metadata.side_effect = error
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        assert result.is_error is True
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == expected_code
+        assert detail["broker_error_codes"] == [710]
+        assert "private-column-name" not in result.model_dump_json()
+
+    @pytest.mark.asyncio
+    async def test_read_query_keeps_retry_hint_when_error_json_exceeds_decoder_depth(
+        self, mock_pinot_client
+    ):
+        request = httpx.Request("POST", "http://broker.invalid/query/sql")
+        response = httpx.Response(429, request=request, headers={"Retry-After": "7"})
+        mock_pinot_client.execute_query_with_metadata.side_effect = (
+            httpx.HTTPStatusError("rate limited", request=request, response=response)
+        )
+        with patch.object(response, "json", side_effect=RecursionError):
+            async with Client(mcp) as client:
+                result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == "PINOT_RATE_LIMITED"
+        assert detail["retryable"] is True
+        assert detail["retry_after_seconds"] == 7
+        assert "broker_error_codes" not in detail
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("failure", "code", "category", "retryable", "retry_after"),
         [
@@ -557,6 +622,7 @@ class TestFastMCPServer:
         assert classification["category"] == category
         assert classification["retryable"] is retryable
         assert classification["retry_after_seconds"] == retry_after
+        assert "broker_error_codes" not in classification
         assert classification["message"]
         assert classification["recovery_steps"]
         for private_value in (

@@ -1,4 +1,5 @@
 import base64
+from collections.abc import Callable
 from fnmatch import fnmatch
 import hashlib
 import json
@@ -6,7 +7,7 @@ import math
 import re
 from threading import Lock
 import time
-from typing import Any
+from typing import Any, ClassVar
 import unicodedata
 from urllib.parse import quote, unquote
 from uuid import uuid4
@@ -16,8 +17,10 @@ from pinotdb import DataError, NativeQueryResult, connect
 import requests
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError
+from sqlglot.dialects.trino import Trino
+from sqlglot.errors import ParseError, TokenError
 from sqlglot.optimizer.scope import traverse_scope
+from sqlglot.parsers.trino import TrinoParser
 
 from .config import PinotConfig, get_logger, reload_table_filters_from_file
 from .models import (
@@ -474,6 +477,19 @@ def create_connection(config: PinotConfig) -> connect:
             f"Port: {config.broker_port}, Scheme: {config.broker_scheme}"
         )
         raise
+
+
+class _PinotLimitDialect(Trino):
+    """Keep Pinot hash calls intact when rendering an already validated query."""
+
+    class Parser(TrinoParser):
+        # Leave these as ordinary function calls. Trino's digest rewrites can
+        # insert TO_UTF8, changing the bytes Pinot reads from a hex literal.
+        FUNCTIONS: ClassVar[dict[str, Callable]] = {
+            name: builder
+            for name, builder in TrinoParser.FUNCTIONS.items()
+            if name not in {"MD5", "SHA", "SHA1", "SHA256", "SHA512"}
+        }
 
 
 class PinotClient:
@@ -1008,7 +1024,7 @@ class PinotClient:
 
     def _bound_read_query(self, query: str, max_rows: int) -> str:
         """Apply a hard upper row bound at Pinot rather than after materialization."""
-        expression = sqlglot.parse_one(query, read="trino")
+        expression = sqlglot.parse_one(query, read=_PinotLimitDialect)
         if not isinstance(expression, exp.Select):
             raise ValueError("Only read-only SELECT queries are allowed for read-query")
         existing = expression.args.get("limit")
@@ -1061,7 +1077,7 @@ class PinotClient:
             )
         try:
             expression = sqlglot.parse_one(parse_statement, read="trino")
-        except ParseError as e:
+        except (ParseError, TokenError) as e:
             raise ValueError(
                 "Only valid read-only SELECT queries are allowed for read-query"
             ) from e
@@ -1146,7 +1162,7 @@ class PinotClient:
         """
         try:
             expression = sqlglot.parse_one(query, read="trino")
-        except ParseError as exc:
+        except (ParseError, TokenError) as exc:
             raise ValueError("Cannot validate table access for invalid SQL.") from exc
         return sorted(
             {

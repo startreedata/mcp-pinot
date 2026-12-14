@@ -1085,14 +1085,15 @@ class TestPinotClient:
             pinot.execute_query("SELECT * FROM test_table OPTION(timeoutMs=30000)")
         mock_requests.post.assert_not_called()
 
+    @pytest.mark.parametrize("query", ["SELECT FROM", "SELECT X'0G' FROM test_table"])
     def test_execute_query_rejects_invalid_select_syntax(
-        self, mock_pinot_config, mock_requests
+        self, mock_pinot_config, mock_requests, query
     ):
         """Test parser validation rejects malformed SELECT syntax."""
         pinot = PinotClient(mock_pinot_config)
 
         with pytest.raises(ValueError, match="Only valid read-only SELECT"):
-            pinot.execute_query("SELECT FROM")
+            pinot.execute_query(query)
 
         mock_requests.post.assert_not_called()
 
@@ -1789,6 +1790,23 @@ class TestQueryExecutionEvidence:
         assert request.headers["database"] == "incident_db"
         assert mock_native_http.clients[0]["verify"] is True
         assert "useMultistageEngine=true" in json.loads(request.content)["queryOptions"]
+
+    def test_row_bound_preserves_pinot_hash_inputs(
+        self, mock_pinot_config, mock_native_http, native_query_response
+    ):
+        # Pinot hashes '4142' as two bytes (AB), but TO_UTF8('4142') as four.
+        query = (
+            "SELECT MD5('4142'), SHA('4142'), SHA256('4142'), SHA512('4142'), "
+            "MD5(TO_UTF8('4142')), SHA256(payload) "
+            "FROM (SELECT payload FROM test_table LIMIT 9) AS src"
+        )
+        mock_pinot_config.included_tables = ["test_table"]
+        PinotClient(mock_pinot_config).execute_query_with_metadata(
+            f"{query} LIMIT 20", max_rows=5
+        )
+        assert json.loads(mock_native_http.requests[0].content)["sql"] == (
+            f"{query} LIMIT 5"
+        )
 
     def test_query_options_override_only_the_current_request(
         self, mock_pinot_config, mock_native_http, native_query_response

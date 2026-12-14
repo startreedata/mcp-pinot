@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message.
 
 ### Fixed
+- `read_query` preserves Pinot hash inputs when it applies a row limit,
+  including the distinction between hex literals and explicit `TO_UTF8` calls.
+  It also reports malformed SQL tokens as invalid input.
 - `PINOT_TOKEN_FILENAME` is re-read as requests are made instead of only at
   startup, so rotated tokens such as projected Kubernetes service account tokens
   keep working. Previously, hosted deployments got 403 from Pinot once the startup

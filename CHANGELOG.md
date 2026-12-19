@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.1.0]
+
 ### Added
 - `read_query` accepts typed per-query options for engine selection and
   aggregation type rewriting.
@@ -15,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `read_query` tool errors include `broker_error_codes` when numeric Broker codes
   are available, alongside the existing MCP error classification and sanitized
   message.
+
+### Changed
+- Updated FastMCP from 4.1.0 to 4.2.8. The locked MCP Python SDK remains at 2.3.0.
 
 ### Fixed
 - `read_query` preserves Pinot hash inputs when it applies a row limit,

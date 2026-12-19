@@ -1,14 +1,14 @@
 # MCP SDK compatibility and migration
 
-Server 5.0.0 uses stable MCP SDK 2.3.0 and FastMCP 4.1.0. FastMCP is
-exactly pinned; MCP stays within major version 2. The committed `uv.lock` freezes
+Server 5.1.0 uses MCP SDK 2.3.0 and FastMCP 4.2.8. FastMCP is pinned to that
+version. MCP stays within major version 2. The committed `uv.lock` freezes
 both versions for CI, containers, and MCP bundles. Dependabot proposes updates;
 the existing OS/Python test matrix, lint, native Pinot quickstart, and Docker
 runtime smoke must pass before an update lands.
 
 MCP SDK 2 is already stable and supported by FastMCP 4, so it runs in the main
 validation lane. The earlier proposal for a separate SDK 2 prerelease lane is
-superseded. Server `5.0.0` promotes the v5 line to a stable release.
+superseded. Server `5.0.0` promoted the v5 line to a stable release.
 
 ## Migrate an integration
 

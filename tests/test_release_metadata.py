@@ -254,12 +254,8 @@ def test_registry_and_release_metadata_are_publishable_and_pinned() -> None:
     assert "ghcr.io/${{ github.repository }}:${{ github.ref_name }}" not in workflow
     assert "/mcpb/main/" not in manifest["$schema"]
     assert re.search(r"/mcpb/[0-9a-f]{40}/", manifest["$schema"])
-    pinotdb = next(
-        dependency
-        for dependency in project["project"]["dependencies"]
-        if dependency.startswith("pinotdb")
-    )
-    assert ">=9.2.1" in pinotdb and "<10" in pinotdb
+    requirements = {Requirement(dep) for dep in project["project"]["dependencies"]}
+    assert Requirement("pinotdb>=9.2.1,<11") in requirements
     assert '"4.0.0"' not in (ROOT / "mcp_pinot/__init__.py").read_text(encoding="utf-8")
 
 

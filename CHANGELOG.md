@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Added support for pinotdb 10.x while retaining support for 9.2.1 and later
+  9.x releases. Broker queries with pinotdb 10 use httpx2 and the system CA
+  store by default. Custom container images need CA certificates installed.
+
 ## [5.1.0]
 
 ### Added

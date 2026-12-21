@@ -8,7 +8,6 @@ from unittest.mock import patch
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.auth import AccessToken
-import httpx
 import pytest
 import sqlglot
 
@@ -341,14 +340,14 @@ def test_incident_callback_passes_remaining_budget_and_native_correlation():
     ],
 )
 async def test_native_incident_evidence_matches_tool_request_metadata(
-    monkeypatch, response_kind, completeness, complete
+    monkeypatch, broker_http, response_kind, completeness, complete
 ):
     requests = []
 
     def handle(request):
         requests.append(request)
         if response_kind == "timeout":
-            raise httpx.ReadTimeout("private transport failure", request=request)
+            raise broker_http.ReadTimeout("private transport failure", request=request)
         body = json.loads(request.content)
         columns = sqlglot.parse_one(body["sql"], read="trino").named_selects
         payload = {
@@ -367,15 +366,15 @@ async def test_native_incident_evidence_matches_tool_request_metadata(
         }
         if response_kind == "unknown":
             payload.pop("numGroupsLimitReached")
-        return httpx.Response(200, json=payload)
+        return broker_http.Response(200, json=payload)
 
-    original_client = httpx.Client
+    original_client = broker_http.Client
 
     class NativeTestClient(original_client):
         def __init__(self, **kwargs):
-            super().__init__(transport=httpx.MockTransport(handle), **kwargs)
+            super().__init__(transport=broker_http.MockTransport(handle), **kwargs)
 
-    monkeypatch.setattr("mcp_pinot.pinot_client.httpx.Client", NativeTestClient)
+    monkeypatch.setattr(broker_http, "Client", NativeTestClient)
     native = PinotClient(
         PinotConfig(
             controller_url="http://controller",

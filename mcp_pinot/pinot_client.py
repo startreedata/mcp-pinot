@@ -12,7 +12,6 @@ import unicodedata
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
-import httpx
 from pinotdb import DataError, NativeQueryResult, connect
 import requests
 import sqlglot
@@ -858,59 +857,53 @@ class PinotClient:
         remaining = deadline - time.monotonic() if deadline is not None else None
         if remaining is not None and remaining < 0.002:
             raise requests.Timeout("Query budget expired before submission.")
-        # The SDK owns submission and native decoding. Use request-local state so
-        # concurrent calls cannot change credentials/options or probe the broker.
-        with httpx.Client(headers=self._create_auth_headers(), verify=True) as session:
-            with connect(
-                host=self.config.broker_host,
-                port=self.config.broker_port,
-                scheme=self.config.broker_scheme,
-                path="/query/sql",
-                session=session,
-            ) as cursor:
-                # Session/TLS setup consumes the same call budget as SQL work.
-                remaining = (
-                    deadline - time.monotonic() if deadline is not None else None
+        # Let the SDK create and close its own request-local HTTP client.
+        # This keeps credentials and options isolated across concurrent calls.
+        headers = self._create_auth_headers()
+        with connect(
+            host=self.config.broker_host,
+            port=self.config.broker_port,
+            scheme=self.config.broker_scheme,
+            path="/query/sql",
+            verify_ssl=True,
+        ) as cursor:
+            # Session/TLS setup consumes the same call budget as SQL work.
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            if remaining is not None and remaining < 0.002:
+                raise requests.Timeout("Query budget expired before submission.")
+            connect_timeout, read_timeout = self._request_timeouts(remaining)
+            native_timeout_ms = int(min(self.config.query_timeout, read_timeout) * 1000)
+            options = [
+                f"timeoutMs={native_timeout_ms}",
+                f"clientQueryId={request_id}",
+            ]
+            if overrides.use_multi_stage_engine is not None:
+                engine = str(overrides.use_multi_stage_engine).lower()
+                options.append(f"useMultistageEngine={engine}")
+            elif self.config.use_msqe:
+                options.append("useMultistageEngine=true")
+            if overrides.auto_rewrite_aggregation_type is not None:
+                rewrite = str(overrides.auto_rewrite_aggregation_type).lower()
+                options.append(f"autoRewriteAggregationType={rewrite}")
+            if overrides.num_groups_limit is not None:
+                options.append(f"numGroupsLimit={overrides.num_groups_limit}")
+            if application_name is not None:
+                options.append(f"applicationName={application_name}")
+            # Both httpx (pinotdb 9) and httpx2 (10) accept a tuple in
+            # connect, read, write, pool order.
+            timeout = (connect_timeout, read_timeout, read_timeout, connect_timeout)
+            try:
+                native = cursor.execute_native(
+                    query,
+                    query_options=";".join(options),
+                    allow_partial=True,
+                    headers=headers,
+                    timeout=timeout,
                 )
-                if remaining is not None and remaining < 0.002:
-                    raise requests.Timeout("Query budget expired before submission.")
-                connect_timeout, read_timeout = self._request_timeouts(remaining)
-                native_timeout_ms = int(
-                    min(self.config.query_timeout, read_timeout) * 1000
-                )
-                options = [
-                    f"timeoutMs={native_timeout_ms}",
-                    f"clientQueryId={request_id}",
-                ]
-                if overrides.use_multi_stage_engine is not None:
-                    engine = str(overrides.use_multi_stage_engine).lower()
-                    options.append(f"useMultistageEngine={engine}")
-                elif self.config.use_msqe:
-                    options.append("useMultistageEngine=true")
-                if overrides.auto_rewrite_aggregation_type is not None:
-                    rewrite = str(overrides.auto_rewrite_aggregation_type).lower()
-                    options.append(f"autoRewriteAggregationType={rewrite}")
-                if overrides.num_groups_limit is not None:
-                    options.append(f"numGroupsLimit={overrides.num_groups_limit}")
-                if application_name is not None:
-                    options.append(f"applicationName={application_name}")
-                timeout = httpx.Timeout(
-                    read_timeout,
-                    connect=connect_timeout,
-                    write=read_timeout,
-                    pool=connect_timeout,
-                )
-                try:
-                    native = cursor.execute_native(
-                        query,
-                        query_options=";".join(options),
-                        allow_partial=True,
-                        timeout=timeout,
-                    )
-                except DataError as exc:
-                    raise ValueError(
-                        "Pinot returned malformed query execution evidence."
-                    ) from exc
+            except DataError as exc:
+                raise ValueError(
+                    "Pinot returned malformed query execution evidence."
+                ) from exc
         if deadline is not None and time.monotonic() >= deadline:
             raise requests.Timeout("Query budget expired before response validation.")
         bound = int(

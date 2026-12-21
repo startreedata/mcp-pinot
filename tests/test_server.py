@@ -8,6 +8,7 @@ from fastmcp.server.middleware import MiddlewareContext
 from fastmcp.server.middleware.rate_limiting import RateLimitError
 from fastmcp.tools import ToolResult
 import httpx
+import httpx2
 from mcp.types import TextContent
 from mcp.types.version import LATEST_PROTOCOL_VERSION
 import pytest
@@ -519,17 +520,17 @@ class TestFastMCPServer:
         assert "secret-host" not in message
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("http_error", [False, True])
+    @pytest.mark.parametrize("http", [None, httpx, httpx2])
     async def test_read_query_preserves_broker_codes_without_private_messages(
-        self, mock_pinot_client, http_error
+        self, mock_pinot_client, http
     ):
         exceptions = [{"errorCode": 710, "message": "private-column-name"}]
-        if http_error:
-            request = httpx.Request("POST", "http://broker.invalid/query/sql")
-            response = httpx.Response(
+        if http is not None:
+            request = http.Request("POST", "http://broker.invalid/query/sql")
+            response = http.Response(
                 400, request=request, json={"exceptions": exceptions}
             )
-            error = httpx.HTTPStatusError(
+            error = http.HTTPStatusError(
                 "query rejected", request=request, response=response
             )
             expected_code = "PINOT_REQUEST_REJECTED"
@@ -548,13 +549,14 @@ class TestFastMCPServer:
         assert "private-column-name" not in result.model_dump_json()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("http", [httpx, httpx2])
     async def test_read_query_keeps_retry_hint_when_error_json_exceeds_decoder_depth(
-        self, mock_pinot_client
+        self, mock_pinot_client, http
     ):
-        request = httpx.Request("POST", "http://broker.invalid/query/sql")
-        response = httpx.Response(429, request=request, headers={"Retry-After": "7"})
+        request = http.Request("POST", "http://broker.invalid/query/sql")
+        response = http.Response(429, request=request, headers={"Retry-After": "7"})
         mock_pinot_client.execute_query_with_metadata.side_effect = (
-            httpx.HTTPStatusError("rate limited", request=request, response=response)
+            http.HTTPStatusError("rate limited", request=request, response=response)
         )
         with patch.object(response, "json", side_effect=RecursionError):
             async with Client(mcp) as client:
@@ -567,6 +569,7 @@ class TestFastMCPServer:
         assert "broker_error_codes" not in detail
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("http", [httpx, httpx2])
     @pytest.mark.parametrize(
         ("failure", "code", "category", "retryable", "retry_after"),
         [
@@ -579,9 +582,9 @@ class TestFastMCPServer:
         ],
     )
     async def test_read_query_httpx_errors_are_classified_without_private_details(
-        self, mock_pinot_client, failure, code, category, retryable, retry_after
+        self, mock_pinot_client, http, failure, code, category, retryable, retry_after
     ):
-        request = httpx.Request(
+        request = http.Request(
             "POST",
             "https://private-host.invalid/query/sql?sql=private-query-text",
             headers={"Authorization": "Bearer private-auth-text"},
@@ -591,17 +594,17 @@ class TestFastMCPServer:
             "Authorization: Bearer private-auth-text"
         )
         if failure == "timeout":
-            error = httpx.ReadTimeout(private_details, request=request)
+            error = http.ReadTimeout(private_details, request=request)
         elif failure == "network":
-            error = httpx.ConnectError(private_details, request=request)
+            error = http.ConnectError(private_details, request=request)
         else:
-            response = httpx.Response(
+            response = http.Response(
                 failure,
                 request=request,
                 headers={"Retry-After": "7"},
                 text=private_details,
             )
-            error = httpx.HTTPStatusError(
+            error = http.HTTPStatusError(
                 private_details, request=request, response=response
             )
         mock_pinot_client.execute_query_with_metadata.side_effect = error

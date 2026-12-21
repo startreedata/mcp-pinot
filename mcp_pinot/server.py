@@ -32,6 +32,7 @@ from fastmcp.server.middleware.rate_limiting import (
     TokenBucketRateLimiter,
 )
 import httpx
+import httpx2
 from mcp.types import ToolAnnotations
 from pydantic import Field
 import requests
@@ -470,7 +471,10 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
     message = f"{action} failed."
     recovery_steps = [hint] if hint else ["Check server logs and configuration."]
 
-    if isinstance(exc, (requests.exceptions.Timeout, httpx.TimeoutException)):
+    if isinstance(
+        exc,
+        (requests.exceptions.Timeout, httpx.TimeoutException, httpx2.TimeoutException),
+    ):
         code = "PINOT_TIMEOUT"
         category = "transient"
         retryable = True
@@ -479,18 +483,30 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
             "Call test_connection before retrying.",
             "Reduce query or page complexity if connectivity is healthy.",
         ]
-    elif isinstance(exc, (requests.exceptions.ConnectionError, httpx.NetworkError)):
+    elif isinstance(
+        exc,
+        (requests.exceptions.ConnectionError, httpx.NetworkError, httpx2.NetworkError),
+    ):
         code = "PINOT_UNAVAILABLE"
         category = "transient"
         retryable = True
         message = "The Pinot endpoint is unavailable."
         recovery_steps = ["Call test_connection and retry after connectivity returns."]
     elif (
-        isinstance(exc, (requests.exceptions.HTTPError, httpx.HTTPStatusError))
+        isinstance(
+            exc,
+            (
+                requests.exceptions.HTTPError,
+                httpx.HTTPStatusError,
+                httpx2.HTTPStatusError,
+            ),
+        )
         and exc.response is not None
     ):
         status = exc.response.status_code
-        if action == "read_query" and isinstance(exc, httpx.HTTPStatusError):
+        if action == "read_query" and isinstance(
+            exc, (httpx.HTTPStatusError, httpx2.HTTPStatusError)
+        ):
             try:
                 response_body = exc.response.json()
             except (ValueError, RecursionError):

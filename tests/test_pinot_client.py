@@ -4,7 +4,6 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import httpx
 import pytest
 import requests
 
@@ -68,7 +67,7 @@ def mock_requests():
 
 
 @pytest.fixture(autouse=True)
-def mock_native_http(monkeypatch):
+def mock_native_http(monkeypatch, broker_http):
     """Use the real SDK with a request-local HTTPX mock transport."""
     state = SimpleNamespace(
         requests=[],
@@ -85,22 +84,22 @@ def mock_native_http(monkeypatch):
             }
         },
     )
-    original_client = httpx.Client
+    original_client = broker_http.Client
 
     def handle(request):
         state.requests.append(request)
         if state.error is not None:
             raise state.error
-        return httpx.Response(200, json=state.payload)
+        return broker_http.Response(200, json=state.payload)
 
     class NativeTestClient(original_client):
         def __init__(self, **kwargs):
             state.clients.append(kwargs.copy())
             if state.setup_hook is not None:
                 state.setup_hook()
-            super().__init__(transport=httpx.MockTransport(handle), **kwargs)
+            super().__init__(transport=broker_http.MockTransport(handle), **kwargs)
 
-    monkeypatch.setattr("mcp_pinot.pinot_client.httpx.Client", NativeTestClient)
+    monkeypatch.setattr(broker_http, "Client", NativeTestClient)
     return state
 
 
@@ -325,10 +324,10 @@ class TestPinotClient:
         assert result["query_result"] == [{"test_column": 1}]
 
     def test_connection_does_not_report_legacy_fallback_as_http_success(
-        self, mock_pinot_config, mock_native_http, mock_connection
+        self, mock_pinot_config, mock_native_http, mock_connection, broker_http
     ):
         pinot = PinotClient(mock_pinot_config)
-        mock_native_http.error = httpx.ConnectError("HTTP unavailable")
+        mock_native_http.error = broker_http.ConnectError("HTTP unavailable")
         with (
             patch.object(
                 pinot, "execute_query", return_value=[{"test_column": 1}]
@@ -1775,6 +1774,7 @@ class TestQueryExecutionEvidence:
             )
         assert "private" not in str(error.value)
 
+    @pytest.mark.filterwarnings("error::FutureWarning")
     def test_sdk_request_preserves_broker_auth_database_and_tls(
         self, mock_pinot_config, mock_native_http, native_query_response
     ):
@@ -1988,13 +1988,12 @@ class TestQueryExecutionEvidence:
             )
         assert len(mock_native_http.requests) == 1
 
-    @pytest.mark.parametrize(
-        "error", [httpx.ReadTimeout("late"), httpx.ConnectError("lost")]
-    )
+    @pytest.mark.parametrize("error_type", ["ReadTimeout", "ConnectError"])
     def test_ambiguous_http_failure_never_retries_or_falls_back(
-        self, mock_pinot_config, mock_native_http, error
+        self, mock_pinot_config, mock_native_http, broker_http, error_type
     ):
         client = PinotClient(mock_pinot_config)
+        error = getattr(broker_http, error_type)("transport failure")
         mock_native_http.error = error
         with (
             patch.object(client, "execute_query_pinotdb") as fallback,

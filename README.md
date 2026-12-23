@@ -106,7 +106,7 @@ Higher group limits can increase Pinot's memory usage, even when the SQL
 
 ```json
 {
-  "query": "SELECT service, COUNT(*) FROM events GROUP BY service LIMIT 10",
+  "query": "SELECT service, COUNT(*) FROM events GROUP BY service ORDER BY service LIMIT 10",
   "query_options": {"num_groups_limit": 1000001}
 }
 ```
@@ -123,8 +123,15 @@ healthy telemetry. Native `complete` describes this bounded SQL execution, not
 coverage of the incident window or the entire dataset. `row_limit_reached` is
 separate from execution completeness and paging.
 
-The MCP query path uses `pinotdb>=9.2.1` through `cursor.execute_native()` for
-submission and decoding. The SDK exposes full structured `query_statistics`;
+Pinot runs the statement as it was written. The server makes only two edits: it
+removes comments, which includes optimizer hints, and it adds the outer `LIMIT` or
+lowers it to what the page needs. Functions from other databases are not translated,
+so use the names that Pinot has, such as `COALESCE` instead of `IFNULL`. The check that
+the statement is one `SELECT` does not know every form that Pinot accepts, and its
+error says where it stopped.
+
+The MCP query path uses `pinotdb>=9.2.1` for the HTTP session and for decoding.
+The SDK exposes full structured `query_statistics`;
 MCP projects bounded counters and safe execution evidence into the tool response.
 The path submits once and does not switch transports after an ambiguous failure.
 Its unique `clientQueryId` and `applicationName=mcp-pinot` support optional
@@ -402,7 +409,7 @@ The filter supports glob-style patterns using standard Unix filename pattern mat
 When filtering is enabled, SQL queries are checked before execution:
 
 - **Supported SQL Features**: FROM clauses, JOIN clauses (INNER, LEFT, RIGHT, OUTER, CROSS), subqueries, CTEs (WITH), and comma-separated table lists
-- **Quoted Identifiers**: Supports both double-quoted (`"table name"`) and backtick-quoted (`` `table_name` ``) table names
+- **Quoted Identifiers**: Supports double-quoted (`"table name"`) table names
 - **Schema Prefixes**: Handles schema-qualified table names (e.g., `database.schema.table`)
 - **Comments**: Removes SQL comments before checking
 

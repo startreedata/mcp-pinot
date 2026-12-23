@@ -74,6 +74,8 @@ def mock_native_http(monkeypatch, broker_http):
         error=None,
         clients=[],
         setup_hook=None,
+        status=200,
+        text=None,
         payload={
             "resultTable": {
                 "dataSchema": {
@@ -90,7 +92,9 @@ def mock_native_http(monkeypatch, broker_http):
         state.requests.append(request)
         if state.error is not None:
             raise state.error
-        return broker_http.Response(200, json=state.payload)
+        if state.text is not None:
+            return broker_http.Response(state.status, text=state.text)
+        return broker_http.Response(state.status, json=state.payload)
 
     class NativeTestClient(original_client):
         def __init__(self, **kwargs):
@@ -1783,11 +1787,12 @@ class TestQueryExecutionEvidence:
         mock_pinot_config.database = "incident_db"
         mock_pinot_config.use_msqe = True
         PinotClient(mock_pinot_config).execute_query_with_metadata(
-            "SELECT id FROM test_table"
+            "SELECT id FROM test_table", request_id="sdk-request"
         )
         request = mock_native_http.requests[0]
         assert request.headers["authorization"] == "Bearer broker-token"
         assert request.headers["database"] == "incident_db"
+        assert request.headers["x-correlation-id"] == "sdk-request"
         assert mock_native_http.clients[0]["verify"] is True
         assert "useMultistageEngine=true" in json.loads(request.content)["queryOptions"]
 
@@ -1801,12 +1806,34 @@ class TestQueryExecutionEvidence:
             "FROM (SELECT payload FROM test_table LIMIT 9) AS src"
         )
         mock_pinot_config.included_tables = ["test_table"]
+        mock_pinot_config.use_msqe = True
         PinotClient(mock_pinot_config).execute_query_with_metadata(
             f"{query} LIMIT 20", max_rows=5
         )
         assert json.loads(mock_native_http.requests[0].content)["sql"] == (
             f"{query} LIMIT 5"
         )
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "SELECT id FROM test_table WHERE name LIKE '50\\%x%%'",
+            "SELECT id FROM test_table WHERE name = '%%x'",
+            "SELECT id FROM test_table WHERE name = '%(a%'",
+            "SELECT id FROM test_table WHERE name = '%s'",
+            "SELECT SUBSTRING(name, 1, 3) FROM test_table WHERE ts > NOW() - 1000",
+        ],
+    )
+    def test_sql_reaches_pinot_as_written(
+        self, mock_pinot_config, mock_native_http, native_query_response, query
+    ):
+        result = PinotClient(mock_pinot_config).execute_query_with_metadata(
+            query, max_rows=5
+        )
+
+        sent = json.loads(mock_native_http.requests[0].content)["sql"]
+        assert sent == f"{query} LIMIT 5"
+        assert result.metadata.query_sha256 == hashlib.sha256(sent.encode()).hexdigest()
 
     def test_query_options_override_only_the_current_request(
         self, mock_pinot_config, mock_native_http, native_query_response
@@ -1833,6 +1860,7 @@ class TestQueryExecutionEvidence:
         assert set(with_options["queryOptions"].split(";")) == {
             "timeoutMs=60000",
             "clientQueryId=with-options",
+            "sqlOptionsMode=REJECT",
             "useMultistageEngine=false",
             "autoRewriteAggregationType=true",
             "numGroupsLimit=90000",
@@ -1840,6 +1868,7 @@ class TestQueryExecutionEvidence:
         assert set(without_options["queryOptions"].split(";")) == {
             "timeoutMs=60000",
             "clientQueryId=without-options",
+            "sqlOptionsMode=REJECT",
             "useMultistageEngine=true",
         }
 
@@ -1891,10 +1920,38 @@ class TestQueryExecutionEvidence:
         assert error.value.broker_error_codes == (700, 710)
         assert "sensitive-server-detail" not in str(error.value)
 
+    @pytest.mark.parametrize("status", [403, 500, 503])
+    def test_http_failure_keeps_its_status(
+        self, mock_pinot_config, mock_native_http, broker_http, status
+    ):
+        mock_native_http.status = status
+        mock_native_http.text = "private-host"
+
+        with pytest.raises(broker_http.HTTPStatusError) as error:
+            PinotClient(mock_pinot_config).execute_query_with_metadata(
+                "SELECT id FROM test_table"
+            )
+
+        assert error.value.response.status_code == status
+        assert len(mock_native_http.requests) == 1
+
+    def test_reply_that_is_not_json_is_sanitized(
+        self, mock_pinot_config, mock_native_http
+    ):
+        mock_native_http.text = "<html>private-host</html>"
+
+        with pytest.raises(ValueError, match="malformed query execution") as error:
+            PinotClient(mock_pinot_config).execute_query_with_metadata(
+                "SELECT id FROM test_table"
+            )
+
+        assert "private-host" not in str(error.value)
+
     @pytest.mark.parametrize(
         "query",
         [
             "SELECT id FROM private_table",
+            "SELECT id FROM allowed_table CROSS APPLY private_table",
             "DROP TABLE allowed_table",
             "SELECT id FROM allowed_table; SELECT 1",
             "SELECT id FROM allowed_table OPTION(timeoutMs=600000)",

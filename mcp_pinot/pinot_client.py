@@ -1,5 +1,4 @@
 import base64
-from collections.abc import Callable
 from fnmatch import fnmatch
 import hashlib
 import json
@@ -7,19 +6,14 @@ import math
 import re
 from threading import Lock
 import time
-from typing import Any, ClassVar
+from typing import Any
 import unicodedata
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from pinotdb import DataError, NativeQueryResult, connect
+from pinotdb.native import decode_query_response
 import requests
-import sqlglot
-from sqlglot import exp
-from sqlglot.dialects.trino import Trino
-from sqlglot.errors import ParseError, TokenError
-from sqlglot.optimizer.scope import traverse_scope
-from sqlglot.parsers.trino import TrinoParser
 
 from .config import PinotConfig, get_logger, reload_table_filters_from_file
 from .models import (
@@ -28,6 +22,7 @@ from .models import (
     QueryExecutionResult,
     ReadQueryOptions,
 )
+from .sql_text import bound_rows, read_statement, referenced_tables
 
 logger = get_logger()
 
@@ -79,7 +74,7 @@ class PinotBrokerQueryError(ValueError):
 
     def __init__(self, exceptions: list[dict[str, Any]]) -> None:
         super().__init__(
-            "Pinot rejected the SQL query. Check table and column names, "
+            "Pinot rejected the SQL query. Check table, column, and function names, "
             "function arguments, and query syntax."
         )
         self.broker_error_codes = broker_error_codes(exceptions)
@@ -154,289 +149,6 @@ def encode_pinot_path_component(value: str, component_name: str) -> str:
     return quote(value, safe="")
 
 
-_READ_QUERY_START_KEYWORDS = {"SELECT", "WITH"}
-_PROHIBITED_READ_QUERY_KEYWORDS = {
-    "ALTER",
-    "CALL",
-    "COPY",
-    "CREATE",
-    "DELETE",
-    "DESCRIBE",
-    "DROP",
-    "EXEC",
-    "EXECUTE",
-    "EXPLAIN",
-    "EXPORT",
-    "GRANT",
-    "IMPORT",
-    "INSERT",
-    "INTO",
-    "LOAD",
-    "MERGE",
-    "REFRESH",
-    "REPLACE",
-    "RESET",
-    "REVOKE",
-    "SET",
-    "SHOW",
-    "TRUNCATE",
-    "UPDATE",
-    "UPSERT",
-    "USE",
-}
-
-
-def _strip_sql_comments(query: str) -> str:
-    """Remove SQL comments while preserving quoted strings and identifiers."""
-    result: list[str] = []
-    quote: str | None = None
-    i = 0
-
-    while i < len(query):
-        char = query[i]
-        next_char = query[i + 1] if i + 1 < len(query) else ""
-
-        if quote:
-            result.append(char)
-            if char == "\\" and quote in {"'", '"'} and next_char:
-                result.append(next_char)
-                i += 2
-                continue
-            if char == quote:
-                if next_char == quote:
-                    result.append(next_char)
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-
-        if char in {"'", '"', "`"}:
-            quote = char
-            result.append(char)
-            i += 1
-            continue
-
-        if char == "-" and next_char == "-":
-            i += 2
-            while i < len(query) and query[i] not in {"\n", "\r"}:
-                i += 1
-            result.append("\n")
-            continue
-
-        if char == "/" and next_char == "*":
-            i += 2
-            while i + 1 < len(query) and not (query[i] == "*" and query[i + 1] == "/"):
-                i += 1
-            i = min(i + 2, len(query))
-            result.append(" ")
-            continue
-
-        result.append(char)
-        i += 1
-
-    return "".join(result)
-
-
-def _split_sql_statements(query: str) -> list[str]:
-    """Split SQL on semicolons outside quoted strings and identifiers."""
-    query = _strip_sql_comments(query)
-    statements: list[str] = []
-    current: list[str] = []
-    quote: str | None = None
-    i = 0
-
-    while i < len(query):
-        char = query[i]
-        next_char = query[i + 1] if i + 1 < len(query) else ""
-
-        if quote:
-            current.append(char)
-            if char == "\\" and quote in {"'", '"'} and next_char:
-                current.append(next_char)
-                i += 2
-                continue
-            if char == quote:
-                if next_char == quote:
-                    current.append(next_char)
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-
-        if char in {"'", '"', "`"}:
-            quote = char
-            current.append(char)
-            i += 1
-            continue
-
-        if char == ";":
-            statement = "".join(current).strip()
-            if statement:
-                statements.append(statement)
-            current = []
-            i += 1
-            continue
-
-        current.append(char)
-        i += 1
-
-    statement = "".join(current).strip()
-    if statement:
-        statements.append(statement)
-
-    return statements
-
-
-def _sql_words(statement: str, *, top_level_only: bool = False) -> list[str]:
-    """Return unquoted SQL word tokens in order."""
-    words: list[str] = []
-    current: list[str] = []
-    quote: str | None = None
-    depth = 0
-    i = 0
-
-    def append_current_word() -> None:
-        if current and (not top_level_only or depth == 0):
-            words.append("".join(current).upper())
-        current.clear()
-
-    while i < len(statement):
-        char = statement[i]
-        next_char = statement[i + 1] if i + 1 < len(statement) else ""
-
-        if quote:
-            if char == "\\" and quote in {"'", '"'} and next_char:
-                i += 2
-                continue
-            if char == quote:
-                if next_char == quote:
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-
-        if char in {"'", '"', "`"}:
-            append_current_word()
-            quote = char
-            i += 1
-            continue
-
-        if char.isalnum() or char == "_":
-            current.append(char)
-        elif char == "(":
-            append_current_word()
-            depth += 1
-        elif char == ")":
-            append_current_word()
-            depth = max(0, depth - 1)
-        else:
-            append_current_word()
-        i += 1
-
-    append_current_word()
-
-    return words
-
-
-def _strip_trailing_pinot_option(statement: str) -> str:
-    """Remove a top-level trailing Pinot OPTION clause for SQL parser validation."""
-    quote: str | None = None
-    depth = 0
-    i = 0
-
-    def option_clause_ends_statement(index: int) -> bool:
-        while index < len(statement) and statement[index].isspace():
-            index += 1
-        if index >= len(statement) or statement[index] != "(":
-            return False
-
-        option_quote: str | None = None
-        option_depth = 0
-        while index < len(statement):
-            char = statement[index]
-            next_char = statement[index + 1] if index + 1 < len(statement) else ""
-
-            if option_quote:
-                if char == "\\" and option_quote in {"'", '"'} and next_char:
-                    index += 2
-                    continue
-                if char == option_quote:
-                    if next_char == option_quote:
-                        index += 2
-                        continue
-                    option_quote = None
-                index += 1
-                continue
-
-            if char in {"'", '"', "`"}:
-                option_quote = char
-            elif char == "(":
-                option_depth += 1
-            elif char == ")":
-                option_depth -= 1
-                if option_depth == 0:
-                    index += 1
-                    break
-            index += 1
-
-        if option_depth != 0:
-            return False
-
-        while index < len(statement) and statement[index].isspace():
-            index += 1
-
-        return index == len(statement)
-
-    while i < len(statement):
-        char = statement[i]
-        next_char = statement[i + 1] if i + 1 < len(statement) else ""
-
-        if quote:
-            if char == "\\" and quote in {"'", '"'} and next_char:
-                i += 2
-                continue
-            if char == quote:
-                if next_char == quote:
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-
-        if char in {"'", '"', "`"}:
-            quote = char
-            i += 1
-            continue
-
-        if char == "(":
-            depth += 1
-            i += 1
-            continue
-
-        if char == ")":
-            depth = max(0, depth - 1)
-            i += 1
-            continue
-
-        if depth == 0 and (char.isalpha() or char == "_"):
-            word_start = i
-            while i < len(statement) and (
-                statement[i].isalnum() or statement[i] == "_"
-            ):
-                i += 1
-            word = statement[word_start:i]
-            if word.upper() == "OPTION" and option_clause_ends_statement(i):
-                return statement[:word_start].rstrip()
-            continue
-
-        i += 1
-
-    return statement
-
-
 def create_connection(config: PinotConfig) -> connect:
     """Create Pinot connection with proper authentication handling"""
     try:
@@ -476,19 +188,6 @@ def create_connection(config: PinotConfig) -> connect:
             f"Port: {config.broker_port}, Scheme: {config.broker_scheme}"
         )
         raise
-
-
-class _PinotLimitDialect(Trino):
-    """Keep Pinot hash calls intact when rendering an already validated query."""
-
-    class Parser(TrinoParser):
-        # Leave these as ordinary function calls. Trino's digest rewrites can
-        # insert TO_UTF8, changing the bytes Pinot reads from a hex literal.
-        FUNCTIONS: ClassVar[dict[str, Callable]] = {
-            name: builder
-            for name, builder in TrinoParser.FUNCTIONS.items()
-            if name not in {"MD5", "SHA", "SHA1", "SHA256", "SHA512"}
-        }
 
 
 class PinotClient:
@@ -801,8 +500,8 @@ class PinotClient:
                 len(result_data["exceptions"]),
             )
             raise ValueError(
-                "Pinot rejected the SQL query. Check table and column names, "
-                "function arguments, and query syntax."
+                "Pinot rejected the SQL query. Check table, column, and function "
+                "names, function arguments, and query syntax."
             )
 
         # Parse the result into pandas-like format
@@ -839,12 +538,17 @@ class PinotClient:
         deadline = (
             time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         )
-        query = self.validate_read_query(query)
+        statement = self.validate_read_query(query)
         if type(max_rows) is not int or not 1 <= max_rows <= MAX_QUERY_ROWS:
             raise ValueError(f"max_rows must be between 1 and {MAX_QUERY_ROWS}")
-        query = self._bound_read_query(query, max_rows)
-        self._validate_table_access(query)
+        bounded = bound_rows(statement, max_rows)
+        self._validate_table_access(bounded.sql)
         overrides = query_options if query_options is not None else ReadQueryOptions()
+        multi_stage = (
+            self.config.use_msqe
+            if overrides.use_multi_stage_engine is None
+            else overrides.use_multi_stage_engine
+        )
         request_id = request_id if request_id is not None else uuid4().hex
         for value in (request_id, application_name):
             if value is not None and (
@@ -876,12 +580,11 @@ class PinotClient:
             options = [
                 f"timeoutMs={native_timeout_ms}",
                 f"clientQueryId={request_id}",
+                # Pinot 1.6 and later refuse options written in the SQL itself.
+                "sqlOptionsMode=REJECT",
             ]
-            if overrides.use_multi_stage_engine is not None:
-                engine = str(overrides.use_multi_stage_engine).lower()
-                options.append(f"useMultistageEngine={engine}")
-            elif self.config.use_msqe:
-                options.append("useMultistageEngine=true")
+            if multi_stage or overrides.use_multi_stage_engine is not None:
+                options.append(f"useMultistageEngine={str(multi_stage).lower()}")
             if overrides.auto_rewrite_aggregation_type is not None:
                 rewrite = str(overrides.auto_rewrite_aggregation_type).lower()
                 options.append(f"autoRewriteAggregationType={rewrite}")
@@ -892,24 +595,25 @@ class PinotClient:
             # Both httpx (pinotdb 9) and httpx2 (10) accept a tuple in
             # connect, read, write, pool order.
             timeout = (connect_timeout, read_timeout, read_timeout, connect_timeout)
+            # Post through the SDK's session, not execute_native(): that formats the
+            # SQL with % even without parameters, so '%%' would reach Pinot as '%'
+            # and '%(' would not reach it at all.
+            response = cursor.session.post(
+                cursor.url,
+                json={"sql": bounded.sql, "queryOptions": ";".join(options)},
+                headers={**headers, "X-Correlation-Id": request_id},
+                timeout=timeout,
+            )
+            response.raise_for_status()
             try:
-                native = cursor.execute_native(
-                    query,
-                    query_options=";".join(options),
-                    allow_partial=True,
-                    headers=headers,
-                    timeout=timeout,
-                )
-            except DataError as exc:
+                native = decode_query_response(response.json(), sql=bounded.sql)
+            except (DataError, ValueError, RecursionError) as exc:
                 raise ValueError(
                     "Pinot returned malformed query execution evidence."
                 ) from exc
         if deadline is not None and time.monotonic() >= deadline:
             raise requests.Timeout("Query budget expired before response validation.")
-        bound = int(
-            sqlglot.parse_one(query, read="trino").args["limit"].expression.this
-        )
-        result = self._project_native_result(native, request_id, bound)
+        result = self._project_native_result(native, request_id, bounded.row_limit)
         if deadline is not None and time.monotonic() >= deadline:
             raise requests.Timeout("Query budget expired during response validation.")
         return result
@@ -972,10 +676,10 @@ class PinotClient:
         params: dict[str, Any] | None = None,
         max_rows: int = 501,
     ) -> list[dict[str, Any]]:
-        query = self.validate_read_query(query)
+        statement = self.validate_read_query(query)
         if max_rows < 1 or max_rows > MAX_QUERY_ROWS:
             raise ValueError(f"max_rows must be between 1 and {MAX_QUERY_ROWS}")
-        query = self._bound_read_query(query, max_rows)
+        query = bound_rows(statement, max_rows).sql
         query_id = hashlib.sha256(query.encode()).hexdigest()[:16]
         logger.debug(
             "Executing bounded query (query_id=%s, max_rows=%d)", query_id, max_rows
@@ -1015,70 +719,11 @@ class PinotClient:
                 )
                 raise
 
-    def _bound_read_query(self, query: str, max_rows: int) -> str:
-        """Apply a hard upper row bound at Pinot rather than after materialization."""
-        expression = sqlglot.parse_one(query, read=_PinotLimitDialect)
-        if not isinstance(expression, exp.Select):
-            raise ValueError("Only read-only SELECT queries are allowed for read-query")
-        existing = expression.args.get("limit")
-        if existing is not None:
-            literal = existing.expression
-            if not isinstance(literal, exp.Literal) or not literal.is_int:
-                raise ValueError("LIMIT must be a literal integer.")
-            max_rows = min(max_rows, int(literal.this))
-        return expression.limit(max_rows).sql(dialect="trino")
-
     def validate_read_query(self, query: str) -> str:
-        """Validate and normalize SQL accepted by the read-query tool."""
+        """Return SQL the read-query tool accepts, as written but without comments."""
         if not isinstance(query, str):
             raise ValueError("read-query requires a SQL string")
-
-        statements = _split_sql_statements(query)
-        if not statements:
-            raise ValueError("Only read-only SELECT queries are allowed for read-query")
-
-        if len(statements) != 1:
-            raise ValueError(
-                "Only a single read-only SELECT statement is allowed for read-query"
-            )
-
-        statement = statements[0]
-        words = _sql_words(statement)
-        top_level_words = _sql_words(statement, top_level_only=True)
-        if not top_level_words or top_level_words[0] not in _READ_QUERY_START_KEYWORDS:
-            raise ValueError("Only read-only SELECT queries are allowed for read-query")
-
-        prohibited_keyword = next(
-            (word for word in words if word in _PROHIBITED_READ_QUERY_KEYWORDS),
-            None,
-        )
-        if prohibited_keyword:
-            raise ValueError(
-                "Only read-only SELECT queries are allowed for read-query; "
-                f"found prohibited keyword {prohibited_keyword}"
-            )
-
-        if top_level_words[0] == "WITH" and "SELECT" not in top_level_words[1:]:
-            raise ValueError("WITH queries must resolve to a SELECT statement")
-
-        parse_statement = _strip_trailing_pinot_option(statement)
-        if parse_statement != statement:
-            raise ValueError(
-                "Pinot OPTION clauses are server-controlled; remove OPTION(...) "
-                "from the query and use read_query's query_options for "
-                "supported overrides."
-            )
-        try:
-            expression = sqlglot.parse_one(parse_statement, read="trino")
-        except (ParseError, TokenError) as e:
-            raise ValueError(
-                "Only valid read-only SELECT queries are allowed for read-query"
-            ) from e
-
-        if not isinstance(expression, exp.Select):
-            raise ValueError("Only read-only SELECT queries are allowed for read-query")
-
-        return statement
+        return read_statement(query)
 
     def preprocess_query(self, query: str) -> str:
         """Preprocess query by removing database prefix and adding timeout options"""
@@ -1147,24 +792,8 @@ class PinotClient:
         return bool(self._included_tables)
 
     def _extract_sql_table_names(self, query: str) -> list[str]:
-        """Extract physical source table names using the read-query dialect.
-
-        Scope resolution distinguishes CTE references from physical tables,
-        including qualified tables and nested CTEs that shadow an outer name.
-        Preserve the existing allowlist policy on unqualified base table names.
-        """
-        try:
-            expression = sqlglot.parse_one(query, read="trino")
-        except (ParseError, TokenError) as exc:
-            raise ValueError("Cannot validate table access for invalid SQL.") from exc
-        return sorted(
-            {
-                source.name
-                for scope in traverse_scope(expression)
-                for source in scope.sources.values()
-                if isinstance(source, exp.Table)
-            }
-        )
+        """List the tables a query reads, by the base names that the filter lists."""
+        return sorted(referenced_tables(query))
 
     def _validate_table_name_access(
         self, table_name: str, component_name: str = "table name"

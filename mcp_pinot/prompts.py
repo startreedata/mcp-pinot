@@ -55,7 +55,7 @@ When a user provides a query, follow these steps:
 
 3. Convert the natural language query into a SQL query that can be executed
    on Pinot. Ensure that the SQL query is optimized for Pinot's capabilities
-   and follows best practices.
+   and follows best practices. It runs as written, so use Pinot's own functions.
 
 4. If the query is ambiguous or lacks necessary information, formulate
    clarifying questions to ask the user. Present these questions clearly and

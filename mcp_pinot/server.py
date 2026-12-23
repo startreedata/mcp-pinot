@@ -1127,7 +1127,24 @@ def read_query(
         Field(
             description=(
                 "A single read-only statement in Pinot SQL: 'SELECT ...' or "
-                "'WITH ... SELECT ...'. Stacked statements and DML/DDL/admin "
+                "'WITH ... SELECT ...'. Pinot runs it as written, so use its own "
+                "functions: COALESCE, not IFNULL; LENGTH, not LEN; CAST(x AS INT), not "
+                "x::INT; ago('P7D'), not INTERVAL; FROMDATETIME('2026-01-31', "
+                "'yyyy-MM-dd'), not '2026-01-31' or TIMESTAMP '...', for a time in "
+                "milliseconds; ROUND_DECIMAL(x, 2) for two decimals (ROUND(x, 2) gives "
+                "a multiple of 2, and CAST(x AS DECIMAL(10, 2)) does not round); "
+                "SUBSTRING, not SUBSTR, which counts from 0. STRPOS (not INSTR) and "
+                "SPLIT_PART count from 0, too, and STRPOS gives -1 for no match. "
+                "DAYOFWEEK is 1 on Monday and 7 on Sunday. The separator comes last in "
+                "CONCAT(a, b, '-'), and percentiles go up to 100, as in PERCENTILE(x, "
+                "95). "
+                "Some SQL gives a wrong answer without an error: COUNT(CASE WHEN x "
+                "THEN 1 END) can count every row, so write SUM(CASE WHEN x THEN 1 ELSE "
+                "0 END); DATE_TRUNC('month', ts) = ... in a filter can match days of "
+                "the next month, so write ts >= ... AND ts < ...; and "
+                "JSON_EXTRACT_SCALAR(...) IS NOT NULL is always true, so give it a "
+                "default value as the fourth argument and compare with that. Names go "
+                "in double quotes, not backticks. Stacked statements and DML/DDL/admin "
                 "keywords (INSERT, UPDATE, DELETE, DROP, SET, ...) are rejected."
             ),
             min_length=1,
@@ -1160,6 +1177,8 @@ def read_query(
     Only a single SELECT (or WITH ... SELECT) statement is allowed; the query is
     rejected if it contains multiple statements, write/DDL/admin keywords, or
     a SQL OPTION clause. Supply supported overrides via ``query_options``.
+    Pinot runs the statement as written, except that comments (and hints) are
+    removed and the outer LIMIT is added or lowered to what this page needs.
     Results are paginated to keep responses small — use ``limit``/``offset`` and
     the ``has_more`` flag to page through large result sets.
 

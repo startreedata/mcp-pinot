@@ -7,10 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes
+- `read_query` no longer translates SQL from other databases. Spellings that Pinot
+  does not have used to be replaced and are now rejected. Examples are `IFNULL`,
+  `NVL`, `LEN`, `INSTR`, `POSITION(x IN y)`, `STRING_AGG`, `x::INT`, a comma before
+  `FROM`, and `ILIKE` on the multi-stage engine. Use `COALESCE`, `LENGTH`, `STRPOS`
+  (counts from 0, and -1 means no match), `LISTAGG`, `CAST(x AS INT)`, and
+  `LOWER(x) LIKE 'a%'`. The single-stage engine cannot compare `TIMESTAMP '...'` with
+  a `LONG` column or pass it to a function; use
+  `FROMDATETIME('2026-01-31', 'yyyy-MM-dd')`, which is in UTC.
+- `DAYOFWEEK` in `read_query` is now Pinot's own, from 1 for Monday to 7 for Sunday. It
+  used to be changed to count from 1 for Sunday, so a filter that was written for that
+  has to change.
+- `read_query` no longer repairs text that Pinot does not accept, such as a no-break
+  space between words, an unclosed `/*`, or `LIMIT 1_000`. The error says what is wrong.
+
 ### Changed
 - Added support for pinotdb 10.x while retaining support for 9.2.1 and later
   9.x releases. Broker queries with pinotdb 10 use httpx2 and the system CA
   store by default. Custom container images need CA certificates installed.
+- `read_query` sends `sqlOptionsMode=REJECT`, so Pinot 1.6 and later refuse options
+  written in the SQL. Older versions ignore it.
+
+### Fixed
+- `read_query` runs the statement as it was written, apart from comments and the outer
+  `LIMIT`. It used to print the parsed query in another SQL dialect, which changed
+  results without an error: `SUBSTRING(name, 1, 3)`, `LEFT`, and `RIGHT` lost a
+  character. It also broke valid Pinot SQL such as `NOW()`, `DATEDIFF`,
+  `CAST(x AS FLOAT)`, `ARRAY_AGG(x, 'LONG')`, `JSON_EXTRACT_SCALAR(x, '$.k', 'INT')`,
+  and `CROSS APPLY`.
+- `%%` and `%(` in a string literal reach Pinot unchanged. `%%` used to arrive as `%`,
+  and `%(` failed before the query was sent.
+- `read_query` accepts the functions `REPLACE` and `TRUNCATE`, which it used to refuse
+  as keywords.
 
 ## [5.1.0]
 

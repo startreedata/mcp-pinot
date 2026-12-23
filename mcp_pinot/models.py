@@ -125,7 +125,19 @@ class ReadQueryOptions(BaseModel):
     )
     use_multi_stage_engine: bool | None = Field(
         default=None,
-        description="Select the multi-stage (true) or single-stage (false) engine.",
+        description=(
+            "Select the multi-stage (true) or single-stage (false) engine. When left "
+            "out, the server's setting decides. Joins, WITH, UNION, window functions "
+            "and subqueries need true. With true, whole numbers need care: write "
+            "x * 1.0 / y to keep the fraction, FLOOR(x / y) to drop it, and 2592000000 "
+            "instead of 30 * 86400000, which does not fit in 32 bits. To calculate "
+            "with a window function over a join, put the join in a subquery with a "
+            "LIMIT above its number of rows, such as LIMIT 1000000000, or Pinot can "
+            "use rows that the join removes. GROUP BY can use a column instead of an "
+            "alias with the same name, so give the alias another name. To compare a "
+            "multi-value column x with a value, or to group by it, write "
+            "ARRAY_TO_MV(x)."
+        ),
     )
     auto_rewrite_aggregation_type: bool | None = Field(
         default=None,

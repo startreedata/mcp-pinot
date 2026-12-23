@@ -399,7 +399,7 @@ When table filtering is enabled, **all table operations** are filtered to show o
 Table filtering applies across **all MCP operations**:
 
 1. **Table Listing** - Only configured tables appear in table lists
-2. **Query Execution** - SQL queries are checked to ensure all referenced tables (in FROM, JOIN, subqueries, CTEs, etc.) match the configured patterns
+2. **Query Execution** - SQL queries are checked to ensure all referenced tables (in FROM, JOIN, subqueries, CTEs, function arguments, etc.) match the configured patterns
 3. **Table Operations** - Direct table access operations filter by table name:
    - Get table details, size, and metadata
    - Get table segments and segment metadata
@@ -441,7 +441,8 @@ When filtering is enabled, SQL queries are checked before execution:
 
 - **Supported SQL Features**: FROM clauses, JOIN clauses (INNER, LEFT, RIGHT, OUTER, CROSS), subqueries, CTEs (WITH), and comma-separated table lists
 - **Quoted Identifiers**: Supports double-quoted (`"table name"`) table names
-- **Schema Prefixes**: Handles schema-qualified table names (e.g., `database.schema.table`)
+- **Databases**: A table of another database only matches a pattern that covers the database too, such as `other.events`, `other.*` or `*`. The server's own database (`PINOT_DATABASE`, or Pinot's `default`) can be left out
+- **Function Arguments**: Tables that functions such as `LOOKUP` and `IN_SUBQUERY` read are checked too. These functions need their table name or query as a plain string
 - **Comments**: Removes SQL comments before checking
 
 **Example filtered query:**

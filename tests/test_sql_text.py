@@ -235,7 +235,8 @@ def test_refusal_never_quotes_a_limit_the_caller_did_not_write():
     [
         ("SELECT 1", set()),
         ("SELECT a FROM t", {"t"}),
-        ('SELECT a FROM db."my table"', {"my table"}),
+        ('SELECT a FROM db."my table"', {"db.my table"}),
+        ('SELECT a FROM "db.t"', {"db.t"}),
         ("SELECT a FROM t JOIN u ON t.a = u.a", {"t", "u"}),
         ("SELECT a FROM t WHERE a IN (SELECT a FROM u)", {"t", "u"}),
         ("SELECT a FROM t UNION ALL SELECT a FROM u", {"t", "u"}),
@@ -246,7 +247,7 @@ def test_refusal_never_quotes_a_limit_the_caller_did_not_write():
         ("SELECT a FROM t WHERE b = 'SELECT c FROM u'", {"t"}),
         ("SELECT a FROM t, LATERAL (SELECT b FROM u) x", {"t", "u"}),
         ("SELECT a FROM t CROSS APPLY u", {"t", "u"}),
-        ("SELECT a FROM t OUTER APPLY db.u AS x", {"t", "u"}),
+        ("SELECT a FROM t OUTER APPLY db.u AS x", {"t", "db.u"}),
         ("SELECT a FROM t CROSS APPLY (SELECT a FROM u) AS x", {"t", "u"}),
         ("SELECT a FROM t CROSS JOIN UNNEST(b) AS x(c)", {"t"}),
         ("SELECT a FROM t x, (SELECT 1 AS b) x", {"t"}),
@@ -263,7 +264,7 @@ def test_refusal_never_quotes_a_limit_the_caller_did_not_write():
             "WITH c AS (SELECT a FROM d), d AS (SELECT a FROM t) SELECT a FROM c",
             {"d", "t"},
         ),
-        ("WITH c AS (SELECT a FROM t) SELECT a FROM db.c", {"c", "t"}),
+        ("WITH c AS (SELECT a FROM t) SELECT a FROM db.c", {"db.c", "t"}),
         (
             "SELECT a FROM c WHERE a IN (WITH c AS (SELECT 1 AS a) SELECT a FROM c)",
             {"c"},
@@ -274,6 +275,72 @@ def test_refusal_never_quotes_a_limit_the_caller_did_not_write():
 )
 def test_every_table_is_found(query, tables):
     assert referenced_tables(query) == tables
+
+
+@pytest.mark.parametrize(
+    ("expression", "tables"),
+    [
+        # Pinot looks for this table in its default database.
+        ("LOOKUP('dim', 'name', 'id', a)", {"default.dim"}),
+        ("LOOKUP('db.dim', 'name', 'id', a)", {"db.dim"}),
+        # Pinot ignores case and underscores in the name of a function.
+        ("look_up( 'dim', 'name', 'id', a)", {"default.dim"}),
+        ("\"LookUp\"('dim', 'name', 'id', a)", {"default.dim"}),
+        ("UPPER(LOOKUP('dim', 'name', 'id', (a + 1), 'day', b))", {"default.dim"}),
+        ("IN_SUBQUERY(a, 'SELECT ID_SET(b) FROM u')", {"u"}),
+        ("IN_SUBQUERY(a, 'SELECT ID_SET(b) FROM db.u WHERE c = ''x'';')", {"db.u"}),
+        ("IN_PARTITIONED_SUBQUERY(a, 'SELECT ID_SET(b) FROM u')", {"u"}),
+        (
+            "IN_SUBQUERY(a, 'WITH c AS (SELECT b FROM u) SELECT ID_SET(b) FROM c')",
+            {"u"},
+        ),
+        (
+            "IN_SUBQUERY(a, 'SELECT ID_SET(LOOKUP(''dim'', ''id'', ''b'', b)) FROM u')",
+            {"default.dim", "u"},
+        ),
+        (
+            "DISTINCT_COUNT_THETA_SKETCH(a, '', 'LOOKUP(''dim'', ''name'', ''id'', b) "
+            "= ''x''', 'c = 1', 'SET_UNION($1, $2)')",
+            {"default.dim"},
+        ),
+        ("DISTINCT_COUNT_RAW_THETA_SKETCH(a, '', 'b = 1', 'c = 1', '$1')", set()),
+        ("DISTINCT_COUNT_THETA_SKETCH(a, 'nominalEntries=16')", set()),
+        # Neither of these reads a table.
+        ("CONCAT('SELECT b FROM u', a)", set()),
+        ("lookup", set()),
+    ],
+)
+def test_every_table_in_a_text_argument_is_found(expression, tables):
+    query = f"SELECT {expression} FROM t"  # noqa: S608
+
+    assert referenced_tables(query) == {"t"} | tables
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "LOOKUP()",
+        "LOOKUP(b, 'name', 'id', a)",
+        "LOOKUP(CONCAT('d', 'im'), 'name', 'id', a)",
+        "IN_SUBQUERY(a, b)",
+        "IN_SUBQUERY(a, CONCAT('SELECT ID_SET(b) ', 'FROM u'))",
+        "IN_SUBQUERY(a, 'SELECT ID_SET(b) FROM u OPTION(timeoutMs=1)')",
+        "IN_SUBQUERY(a, 'SELECT ID_SET(b) FROM u -- all of it')",
+        "IN_SUBQUERY(a, 'SELECT ID_SET(b) FROM u; SELECT 1')",
+        "IN_SUBQUERY(a, 'the ids of u')",
+        "DISTINCT_COUNT_THETA_SKETCH(a, '', b, 'c = 1', 'SET_UNION($1, $2)')",
+    ],
+)
+def test_a_text_argument_that_cannot_be_checked_is_refused(expression):
+    function = expression.split("(")[0]
+    query = f"SELECT {expression} FROM t"  # noqa: S608
+
+    with pytest.raises(ValueError) as error:
+        referenced_tables(query)
+
+    assert str(error.value).startswith(
+        f"Cannot validate table access for {function}(...): "
+    )
 
 
 @pytest.mark.parametrize(

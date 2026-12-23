@@ -30,7 +30,13 @@ from .query_shape import (
     returns_one_row,
     selects_aggregation,
 )
-from .sql_text import BoundedQuery, bound_rows, read_statement, referenced_tables
+from .sql_text import (
+    DEFAULT_DATABASE,
+    BoundedQuery,
+    bound_rows,
+    read_statement,
+    referenced_tables,
+)
 
 logger = get_logger()
 
@@ -855,8 +861,26 @@ class PinotClient:
         return bool(self._included_tables)
 
     def _extract_sql_table_names(self, query: str) -> list[str]:
-        """List the tables a query reads, by the base names that the filter lists."""
-        return sorted(referenced_tables(query))
+        """List the tables a query reads, those of other databases as database.table."""
+        own_database = f"{self.config.database or DEFAULT_DATABASE}."
+        return sorted(
+            {name.removeprefix(own_database) for name in referenced_tables(query)}
+        )
+
+    def _matches_patterns_in_database(self, name: str, patterns: list[str]) -> bool:
+        """Check a name from ``_extract_sql_table_names`` against the patterns.
+
+        A pattern can leave out the server's own database, but not another one.
+        """
+        database, _, table = name.rpartition(".")
+        own_database = self.config.database or DEFAULT_DATABASE
+        full_name = f"{database or own_database}.{table}"
+        return any(
+            fnmatch(full_name, pattern)
+            if "." in pattern
+            else fnmatch(name, pattern) and fnmatch(table, pattern)
+            for pattern in patterns
+        )
 
     def _validate_table_name_access(
         self, table_name: str, component_name: str = "table name"
@@ -928,7 +952,7 @@ class PinotClient:
         unauthorized_tables = [
             table
             for table in table_names
-            if not self._matches_patterns(table, included)
+            if not self._matches_patterns_in_database(table, included)
         ]
 
         if unauthorized_tables:

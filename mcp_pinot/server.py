@@ -472,20 +472,28 @@ _MULTI_VALUE_COLUMN = (
 # What to do when Pinot starts on the SQL and then cannot finish it.
 _CHECK_THE_SQL = [
     f"Correct the SQL and retry. {_GROUP_THE_REST}",
-    "If the SQL is right, run SELECT COUNT(*) on the same table with the same "
-    "query_options. If that fails too, tell the user that Pinot has a problem.",
-    "If that works, a function fails on some of the values. Check the column types and "
-    "each CAST, and give JSON_EXTRACT_SCALAR a default value as its fourth argument. "
-    f"{_MULTI_VALUE_COLUMN}",
+    (
+        "If the SQL is right, run SELECT COUNT(*) on the same table with the same "
+        "query_options. If that fails too, tell the user that Pinot has a problem."
+    ),
+    (
+        "If that works, a function fails on some of the values. Check the column "
+        "types and each CAST, and give JSON_EXTRACT_SCALAR a default value as its "
+        f"fourth argument. {_MULTI_VALUE_COLUMN}"
+    ),
 ]
 _WRONG_ENGINE = {
     "message": "Pinot's single-stage engine cannot run this query.",
     "recovery_steps": [
-        "Set query_options.use_multi_stage_engine to true. That engine can drop the "
-        "fraction when it divides whole numbers, so write x * 1.0 / y.",
-        "Before Pinot 1.6, that engine ignores ROLLUP, CUBE and GROUPING SETS without "
-        "an error. If the rows with the totals are missing, run one GROUP BY query for "
-        "each grouping.",
+        (
+            "Set query_options.use_multi_stage_engine to true. That engine can drop "
+            "the fraction when it divides whole numbers, so write x * 1.0 / y."
+        ),
+        (
+            "Before Pinot 1.6, that engine ignores ROLLUP, CUBE and GROUPING SETS "
+            "without an error. If the rows with the totals are missing, run one GROUP "
+            "BY query for each grouping."
+        ),
     ],
 }
 
@@ -630,8 +638,10 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
             "message": "The query needs more resources than Pinot allows.",
             "recovery_steps": [
                 "Narrow the time range, read fewer columns, or aggregate more.",
-                "If a much smaller query fails the same way, stop and tell the user "
-                "that Pinot is overloaded.",
+                (
+                    "If a much smaller query fails the same way, stop and tell the "
+                    "user that Pinot is overloaded."
+                ),
             ],
         },
     ),
@@ -656,9 +666,11 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
             "message": "Pinot did not finish the query.",
             "recovery_steps": [
                 "Narrow the time range or aggregate more, then retry once.",
-                "If a much smaller query fails the same way, check the arguments of "
-                "each function. If they are right, stop and tell the user that Pinot "
-                "has a problem.",
+                (
+                    "If a much smaller query fails the same way, check the arguments "
+                    "of each function. If they are right, stop and tell the user that "
+                    "Pinot has a problem."
+                ),
             ],
         },
     ),
@@ -670,8 +682,10 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
         frozenset({190}),
         {
             "recovery_steps": [
-                "The table does not exist. Call list_tables for the names, then "
-                "correct the SQL and retry."
+                (
+                    "The table does not exist. Call list_tables for the names, then "
+                    "correct the SQL and retry."
+                )
             ]
         },
     ),
@@ -686,10 +700,14 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
         frozenset({710}),
         {
             "recovery_steps": [
-                "A column does not exist. Call get_schema for the names, then correct "
-                "the SQL and retry.",
-                "Text goes in single quotes, because Pinot takes text in double quotes "
-                "for a column. WHERE cannot use an alias from SELECT.",
+                (
+                    "A column does not exist. Call get_schema for the names, then "
+                    "correct the SQL and retry."
+                ),
+                (
+                    "Text goes in single quotes, because Pinot takes text in double "
+                    "quotes for a column. WHERE cannot use an alias from SELECT."
+                ),
             ]
         },
     ),
@@ -698,8 +716,10 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
         {
             "recovery_steps": [
                 "Pinot could not read the SQL. Correct the syntax and retry.",
-                "A name that is also an SQL word, such as date or timestamp, goes in "
-                "double quotes.",
+                (
+                    "A name that is also an SQL word, such as date or timestamp, goes "
+                    "in double quotes."
+                ),
                 _GROUP_THE_REST,
             ]
         },
@@ -708,11 +728,15 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
         frozenset({700, 720}),
         {
             "recovery_steps": [
-                "Pinot does not have one of the functions or columns, or a value has "
-                "the wrong type. Correct the SQL and retry.",
-                "Compare a time in milliseconds with a number, such as ago('P7D') or "
-                "FROMDATETIME('2026-01-31', 'yyyy-MM-dd'), and write ts >= a AND "
-                "ts < b instead of BETWEEN.",
+                (
+                    "Pinot does not have one of the functions or columns, or a value "
+                    "has the wrong type. Correct the SQL and retry."
+                ),
+                (
+                    "Compare a time in milliseconds with a number, such as ago('P7D') "
+                    "or FROMDATETIME('2026-01-31', 'yyyy-MM-dd'), and write ts >= a "
+                    "AND ts < b instead of BETWEEN."
+                ),
                 _GROUP_THE_REST,
                 "In a join, put the table name or alias before each column.",
                 _MULTI_VALUE_COLUMN,

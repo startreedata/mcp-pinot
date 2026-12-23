@@ -470,18 +470,20 @@ _MULTI_VALUE_COLUMN = (
     "On the multi-stage engine, write ARRAY_TO_MV(x) to compare a multi-value column x "
     "with a value or to group by it."
 )
+_SQL_OR_PINOT = (
+    "If the SQL is right, run SELECT COUNT(*) on the same table with the same "
+    "query_options. If that fails too, tell the user that Pinot has a problem."
+)
+_BAD_VALUE = (
+    "If that works, a function fails on some of the values. Pinot usually stores "
+    "missing text as 'null'. Check the column types and each CAST, and give "
+    "JSON_EXTRACT_SCALAR a default value as its fourth argument."
+)
 # What to do when Pinot starts on the SQL and then cannot finish it.
 _CHECK_THE_SQL = [
     f"Correct the SQL and retry. {_GROUP_THE_REST}",
-    (
-        "If the SQL is right, run SELECT COUNT(*) on the same table with the same "
-        "query_options. If that fails too, tell the user that Pinot has a problem."
-    ),
-    (
-        "If that works, a function fails on some of the values. Check the column "
-        "types and each CAST, and give JSON_EXTRACT_SCALAR a default value as its "
-        f"fourth argument. {_MULTI_VALUE_COLUMN}"
-    ),
+    _SQL_OR_PINOT,
+    f"{_BAD_VALUE} {_MULTI_VALUE_COLUMN}",
 ]
 _WRONG_ENGINE = {
     "message": "Pinot's single-stage engine cannot run this query.",
@@ -499,13 +501,45 @@ _WRONG_ENGINE = {
 }
 
 
-# The broker can return a bare exception message for a failed literal conversion
-# or CAST. Match FieldSpec.DataType errors only and never echo the offending value.
+# The broker can answer with a bare exception message when it cannot read a value, a
+# type or a time unit, usually one in the SQL. Match these messages only and never echo
+# the offending value.
 _SQL_CONVERSION_ERROR = re.compile(
-    r"Cannot convert value: '.*' to type: "
-    r"(?:INT|LONG|FLOAT|DOUBLE|BIG_DECIMAL|TIMESTAMP)"
-    r"|No enum constant org\.apache\.pinot\.spi\.data\.FieldSpec\.DataType\.[A-Z0-9_]+"
+    rb"Cannot convert value: '.*' to type: \w+"
+    rb"|No enum constant org\.apache\.pinot\.spi\.data\.FieldSpec\.DataType\..*"
+    rb"|No enum constant java\.util\.concurrent\.TimeUnit\..*"
+    rb"|'.*' is not a valid Timestamp field"
+    rb"|Unsupported literal type: \w+(?: as [a-z ]+)?"
+    rb'|For input string: ".*"'
+    rb"|Character .*(?:exponential mark|decimal point)\."
+    # A table with a time pruner reads the time in the filter with its own format.
+    rb'|Invalid format: ".*'
+    rb'|Cannot parse ".*": Value .*'
+    rb"|Invalid timestamp: '.*'",
+    re.DOTALL,
 )
+_UNREADABLE_SQL = {
+    "message": (
+        "Pinot could not read a value, a type or a time unit, usually one in the SQL "
+        "query."
+    ),
+    "recovery_steps": [
+        (
+            "Compare a number only with a number, not with text, a DATE or a "
+            "TIMESTAMP. A time stored as a number needs a whole number, such as "
+            "ago('P7D') or FROMDATETIME('2026-01-31', 'yyyy-MM-dd') for milliseconds "
+            "and TOEPOCHSECONDS(ago('P7D')) for seconds. Compare it with the column "
+            "itself, not with DATE_TRUNC of it. Write any other time in the format "
+            "that get_schema shows for the column."
+        ),
+        (
+            "In each CAST, name a Pinot type such as VARCHAR or DOUBLE. Write units as "
+            "in DATE_TRUNC('day', ts, 'MILLISECONDS')."
+        ),
+        _SQL_OR_PINOT,
+        _BAD_VALUE,
+    ],
+}
 
 
 def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
@@ -564,16 +598,8 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
                 native_codes = broker_error_codes(response_body.get("exceptions"))
             if status == 500:
                 failure = _broker_failure(native_codes)
-                if not native_codes and _SQL_CONVERSION_ERROR.fullmatch(
-                    exc.response.text.strip()
-                ):
-                    failure = {
-                        "message": (
-                            "Pinot could not convert a value. Check the types in "
-                            "comparisons and CAST expressions."
-                        ),
-                        "recovery_steps": _CHECK_THE_SQL,
-                    }
+                if _SQL_CONVERSION_ERROR.fullmatch(exc.response.content.strip()):
+                    failure = _UNREADABLE_SQL
         if status == 401:
             code, category = "PINOT_AUTHENTICATION_REQUIRED", "authentication"
             message = "Pinot rejected the configured service credential."
@@ -601,6 +627,16 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
             code, category, retryable = "PINOT_SERVER_ERROR", "transient", True
             message = "Pinot returned a server error."
             recovery_steps = ["Call test_connection before retrying."]
+            if status == 500 and action == "read_query":
+                # The broker also fails like this on some SQL that it cannot handle.
+                recovery_steps.append(
+                    "If the retry fails too, run SELECT COUNT(*) on the same table, by "
+                    "its name from list_tables, with the same query_options. If that "
+                    "works, the SQL is the cause: write it in another way, and if it "
+                    "has a subquery but no GAPFILL, set "
+                    "query_options.use_multi_stage_engine to true. If not, tell the "
+                    "user that Pinot has a problem."
+                )
         else:
             code, category = "PINOT_REQUEST_REJECTED", "permanent"
             message = "Pinot rejected the request."
@@ -636,7 +672,7 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
         },
     ),
     (
-        frozenset({429}),
+        frozenset({429, 430}),
         {
             "code": "PINOT_RATE_LIMITED",
             "category": "transient",
@@ -662,7 +698,7 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
         },
     ),
     (
-        frozenset({210, 211, 230, 235, 305, 410, 420, 425, 510}),
+        frozenset({210, 211, 230, 235, 305, 410, 420, 425, 428, 510}),
         {
             "code": "PINOT_SERVER_ERROR",
             "category": "transient",
@@ -1361,8 +1397,9 @@ def read_query(
                 "95). "
                 "Some SQL gives a wrong answer without an error: COUNT(CASE WHEN x "
                 "THEN 1 END) can count every row, so write SUM(CASE WHEN x THEN 1 ELSE "
-                "0 END); DATE_TRUNC('month', ts) = ... in a filter can match days of "
-                "the next month, so write ts >= ... AND ts < ...; and "
+                "0 END); SELECT 1 FROM t WHERE ... can return a row when none matches, "
+                "so write COUNT(*); DATE_TRUNC(...) in a filter can match the wrong "
+                "rows, so write ts >= ... AND ts < ...; and "
                 "JSON_EXTRACT_SCALAR(...) IS NOT NULL is always true, so give it a "
                 "default value as the fourth argument and compare with that. Names go "
                 "in double quotes, not backticks. Stacked statements and DML/DDL/admin "

@@ -577,11 +577,11 @@ class TestFastMCPServer:
         ("broker_codes", "code", "retryable"),
         [
             ([180], "PINOT_PERMISSION_DENIED", False),
-            ([429], "PINOT_RATE_LIMITED", True),
+            *(([n], "PINOT_RATE_LIMITED", True) for n in (429, 430)),
             *(([n], "PINOT_RESOURCE_LIMIT", False) for n in (245, 246)),
             *(
                 ([n], "PINOT_SERVER_ERROR", True)
-                for n in (210, 211, 230, 235, 305, 410, 420, 425, 510)
+                for n in (210, 211, 230, 235, 305, 410, 420, 425, 428, 510)
             ),
             # Pinot reports both when a server is down: narrowing the query cannot help.
             ([425, 427], "PINOT_SERVER_ERROR", True),
@@ -825,6 +825,36 @@ class TestFastMCPServer:
                 "INVALID_INPUT",
                 False,
             ),
+            *(
+                (message, [], "INVALID_INPUT", False)
+                for message in (
+                    "Cannot convert value: 'private' to type: BYTES",
+                    "Cannot convert value: 'private\nprivate' to type: LONG\n",
+                    "No enum constant org.apache.pinot.spi.data.FieldSpec.DataType.A B",
+                    "No enum constant java.util.concurrent.TimeUnit.America/private",
+                    "'private' is not a valid Timestamp field",
+                    "Unsupported literal type: DOUBLE_VALUE as long value",
+                    "Unsupported literal type: BOOL_VALUE as time column filter",
+                    "Unsupported literal type: BYTES",
+                    'For input string: "private-date"',
+                    "Character y is neither a decimal digit number, decimal point, nor "
+                    '"e" notation exponential mark.',
+                    'Character array is missing "e" notation exponential mark.',
+                    "Character array contains more than one decimal point.",
+                    'Invalid format: "private" is malformed at "vate"',
+                    'Cannot parse "private": Value 13 for monthOfYear must be in the '
+                    "range [1,12]",
+                    "Invalid timestamp: 'private'",
+                )
+            ),
+            # These come from something else.
+            *(
+                (message, [], "PINOT_SERVER_ERROR", True)
+                for message in (
+                    '<html>For input string: "private-date"</html>',
+                    'Cannot parse "private-host": connection refused',
+                )
+            ),
         ],
     )
     async def test_read_query_http_500_requires_evidence_of_a_sql_error(
@@ -839,7 +869,13 @@ class TestFastMCPServer:
                     ]
                 }
             )
-        response = http.Response(500, request=request, text=body)
+        response = http.Response(
+            500,
+            request=request,
+            # Python cannot decode the body with this charset.
+            headers={"Content-Type": "text/plain; charset=utf-16"},
+            content=body.encode(),
+        )
         mock_pinot_client.execute_query_with_metadata.side_effect = (
             http.HTTPStatusError("failed", request=request, response=response)
         )
@@ -859,6 +895,61 @@ class TestFastMCPServer:
         mock_pinot_client.execute_query_with_metadata.assert_called_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "body", "phrases"),
+        [
+            # An outage, or SQL that the broker cannot handle: the steps tell which.
+            (
+                500,
+                "Gateway failure",
+                [
+                    "Call test_connection before retrying.",
+                    "by its name from list_tables, with the same query_options. If "
+                    "that works, the SQL is the cause: write it in another way, and if "
+                    "it has a subquery but no GAPFILL, set "
+                    "query_options.use_multi_stage_engine",
+                ],
+            ),
+            (
+                500,
+                "Cannot convert value: 'x' to type: LONG",
+                [
+                    "TOEPOCHSECONDS(ago('P7D')) for seconds. Compare it with the "
+                    "column itself, not with DATE_TRUNC of it. Write any other time in "
+                    "the format that get_schema shows",
+                    "VARCHAR or DOUBLE. Write units as in DATE_TRUNC('day', ts, "
+                    "'MILLISECONDS')",
+                    "SELECT COUNT(*) on the same table with the same query_options. If "
+                    "that fails too, tell the user that Pinot has a problem.",
+                    # The same message can come from a value in the rows.
+                    "If that works, a function fails on some of the values.",
+                ],
+            ),
+            (
+                503,
+                "Cannot convert value: 'x' to type: LONG",
+                ["Call test_connection before retrying."],
+            ),
+        ],
+    )
+    async def test_read_query_http_error_steps_lead_to_the_cause(
+        self, mock_pinot_client, status, body, phrases
+    ):
+        request = httpx.Request("POST", "http://broker.invalid/query/sql")
+        response = httpx.Response(status, request=request, text=body)
+        mock_pinot_client.execute_query_with_metadata.side_effect = (
+            httpx.HTTPStatusError("failed", request=request, response=response)
+        )
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        steps = json.loads(result.content[0].text)["recovery_steps"]
+        assert len(steps) == len(phrases)
+        for step, phrase in zip(steps, phrases, strict=True):
+            assert phrase in step
+
+    @pytest.mark.asyncio
     async def test_controller_http_500_stays_retryable(self, mock_pinot_client):
         request = httpx.Request("GET", "http://controller.invalid/tables")
         response = httpx.Response(500, request=request)
@@ -872,6 +963,7 @@ class TestFastMCPServer:
         detail = json.loads(result.content[0].text)
         assert detail["code"] == "PINOT_SERVER_ERROR"
         assert detail["retryable"] is True
+        assert detail["recovery_steps"] == ["Call test_connection before retrying."]
 
     @pytest.mark.asyncio
     async def test_tool_list_tables(self, mock_pinot_client):

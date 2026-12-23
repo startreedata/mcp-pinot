@@ -239,6 +239,10 @@ def test_refusal_never_quotes_a_limit_the_caller_did_not_write():
         ("SELECT a FROM t JOIN u ON t.a = u.a", {"t", "u"}),
         ("SELECT a FROM t WHERE a IN (SELECT a FROM u)", {"t", "u"}),
         ("SELECT a FROM t UNION ALL SELECT a FROM u", {"t", "u"}),
+        (
+            "SELECT a FROM ((SELECT a FROM t) UNION ALL (SELECT a FROM u)) x",
+            {"t", "u"},
+        ),
         ("SELECT a FROM t WHERE b = 'SELECT c FROM u'", {"t"}),
         ("SELECT a FROM t, LATERAL (SELECT b FROM u) x", {"t", "u"}),
         ("SELECT a FROM t CROSS APPLY u", {"t", "u"}),

@@ -211,6 +211,14 @@ def referenced_tables(sql: str) -> set[str]:
     """
     try:
         tree = sqlglot.parse_one(sql, read=_PlainCalls)
+        # Older sqlglot releases only log malformed set operations during scope
+        # traversal. Require both operands to be queries before relying on it.
+        if any(
+            not isinstance(side, (exp.Query, exp.Values))
+            for operation in tree.find_all(exp.SetOperation)
+            for side in (operation.this, operation.expression)
+        ):
+            raise ValueError("Cannot validate table access for invalid SQL.")
         scopes = traverse_scope(tree)
     except SqlglotError as error:
         raise ValueError("Cannot validate table access for invalid SQL.") from error

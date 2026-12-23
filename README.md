@@ -167,9 +167,12 @@ HTTP timeouts without modifying shared configuration. HTTP timeouts are
 inactivity limits; late results are rejected, but this is not native cancellation.
 
 When available, native numeric errors from the Broker appear as
-`broker_error_codes` in the JSON tool error, for example `[700]`. The existing
-MCP `code` and error classification still apply. The tool returns its own
-sanitized message.
+`broker_error_codes` in the JSON tool error, for example `[700]`. They also decide
+the MCP `code`. `PINOT_TIMEOUT`, `PINOT_SERVER_ERROR`, `PINOT_RATE_LIMITED`,
+`PINOT_RESOURCE_LIMIT`, and `PINOT_PERMISSION_DENIED` mean that Pinot could not finish
+the query or refused to run it. `INVALID_INPUT` means that it did not accept the SQL,
+or on the multi-stage engine that a server can be down. `recovery_steps` says what to
+do. The tool returns its own sanitized message.
 
 Tool results, including tool errors, include timing evidence in the standard
 MCP response `_meta["io.github.startreedata/mcp-pinot"]`. Existing tool data and

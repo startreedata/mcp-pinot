@@ -26,7 +26,9 @@ from .query_shape import (
     group_trimming,
     ignores_offset,
     mixes_up_groups,
+    needs_multi_stage,
     returns_one_row,
+    selects_aggregation,
 )
 from .sql_text import BoundedQuery, bound_rows, read_statement, referenced_tables
 
@@ -78,12 +80,20 @@ def broker_error_codes(exceptions: object) -> tuple[int, ...]:
 class PinotBrokerQueryError(ValueError):
     """A Broker query failure with public numeric codes and sanitized text."""
 
-    def __init__(self, exceptions: list[dict[str, Any]]) -> None:
+    def __init__(
+        self, exceptions: list[dict[str, Any]], needs_multi_stage_engine: bool = False
+    ) -> None:
         super().__init__(
             "Pinot rejected the SQL query. Check table, column, and function names, "
             "function arguments, and query syntax."
         )
         self.broker_error_codes = broker_error_codes(exceptions)
+        # What the single-stage engine says when the other one can run the query.
+        self.needs_multi_stage_engine = needs_multi_stage_engine or any(
+            "only supported by the multi-stage query engine"
+            in str(exception.get("message"))
+            for exception in exceptions
+        )
 
 
 def get_auth_credentials(config: PinotConfig) -> tuple[str | None, str | None]:
@@ -582,9 +592,12 @@ class PinotClient:
             if remaining is not None and remaining < 0.002:
                 raise requests.Timeout("Query budget expired before submission.")
             connect_timeout, read_timeout = self._request_timeouts(remaining)
-            native_timeout_ms = int(min(self.config.query_timeout, read_timeout) * 1000)
+            # Pinot stops first, so that it can say which part of it did not finish.
+            query_timeout = min(
+                self.config.query_timeout, read_timeout - min(1, read_timeout / 10)
+            )
             options = [
-                f"timeoutMs={native_timeout_ms}",
+                f"timeoutMs={int(query_timeout * 1000)}",
                 f"clientQueryId={request_id}",
                 # Pinot 1.6 and later refuse options written in the SQL itself.
                 "sqlOptionsMode=REJECT",
@@ -613,6 +626,10 @@ class PinotClient:
                 headers={**headers, "X-Correlation-Id": request_id},
                 timeout=timeout,
             )
+            wrong_engine = not multi_stage and needs_multi_stage(bounded.select)
+            if wrong_engine and response.status_code == 500:
+                # This is how the broker refuses a subquery in FROM.
+                raise PinotBrokerQueryError([], needs_multi_stage_engine=True)
             response.raise_for_status()
             try:
                 native = decode_query_response(response.json(), sql=bounded.sql)
@@ -636,7 +653,19 @@ class PinotClient:
     ) -> QueryExecutionResult:
         """Project SDK evidence into a bounded, payload-safe MCP response."""
         if native.exceptions:
-            raise PinotBrokerQueryError(native.exceptions)
+            wrong_engine = not multi_stage and (
+                needs_multi_stage(bounded.select)
+                # Before 1.6, about SELECT x ... GROUP BY x HAVING COUNT(*) > 1. With an
+                # aggregation in SELECT, a column is missing from GROUP BY.
+                or (
+                    "Failed to find SELECT expression" in str(native.exceptions)
+                    and bounded.select.args.get("group") is not None
+                    and not selects_aggregation(bounded.select)
+                )
+            )
+            raise PinotBrokerQueryError(
+                native.exceptions, needs_multi_stage_engine=wrong_engine
+            )
         if len(native.rows) > bounded.row_limit:
             raise ValueError("Pinot exceeded the bounded query row limit.")
         if len(set(native.columns)) != len(native.columns):

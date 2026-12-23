@@ -1925,6 +1925,70 @@ class TestQueryExecutionEvidence:
         assert "sortAggregateLimitThreshold=1" not in one_expression
         assert "sortAggregateLimitThreshold=1" in two_expressions
 
+    @pytest.mark.parametrize(
+        ("query", "message", "multi_stage", "needed"),
+        [
+            ("SELECT RANK() OVER (ORDER BY id) FROM t", "Unsupported", False, True),
+            ("SELECT RANK() OVER (ORDER BY id) FROM t", "Unsupported", True, False),
+            ("SELECT UNKNOWN(id) FROM t", "Unsupported", False, False),
+            # Pinot 1.5 says the same about all of these.
+            (
+                "SELECT id FROM t GROUP BY id HAVING COUNT(*) > 1",
+                "Failed to find SELECT expression: id in the GROUP-BY clause",
+                False,
+                True,
+            ),
+            (
+                "SELECT id FROM t HAVING COUNT(*) > 1",
+                "Failed to find SELECT expression: id in the GROUP-BY clause",
+                False,
+                False,
+            ),
+            (
+                "SELECT id, COUNT(*) + a AS n FROM t GROUP BY id",
+                "Failed to find SELECT expression: a in the GROUP-BY clause",
+                False,
+                False,
+            ),
+        ],
+    )
+    def test_error_says_whether_the_query_needs_the_multi_stage_engine(
+        self,
+        mock_pinot_config,
+        native_query_response,
+        query,
+        message,
+        multi_stage,
+        needed,
+    ):
+        mock_pinot_config.use_msqe = multi_stage
+        native_query_response["exceptions"] = [{"errorCode": 700, "message": message}]
+
+        with pytest.raises(PinotBrokerQueryError) as error:
+            PinotClient(mock_pinot_config).execute_query_with_metadata(query)
+
+        assert error.value.needs_multi_stage_engine is needed
+
+    def test_subquery_that_the_single_stage_engine_fails_on_needs_the_other_one(
+        self, mock_pinot_config, mock_native_http, broker_http
+    ):
+        mock_native_http.status = 500
+        mock_native_http.text = "Nested query is not supported without gapfill"
+        query = "SELECT COUNT(*) FROM (SELECT id FROM test_table GROUP BY id)"
+        client = PinotClient(mock_pinot_config)
+
+        with pytest.raises(PinotBrokerQueryError) as error:
+            client.execute_query_with_metadata(query)
+        assert error.value.needs_multi_stage_engine is True
+
+        with pytest.raises(broker_http.HTTPStatusError):
+            client.execute_query_with_metadata(
+                query, query_options=ReadQueryOptions(use_multi_stage_engine=True)
+            )
+        mock_native_http.status = 403
+        with pytest.raises(broker_http.HTTPStatusError):
+            client.execute_query_with_metadata(query)
+
     def test_query_options_override_only_the_current_request(
         self, mock_pinot_config, mock_native_http, native_query_response
     ):
@@ -1948,7 +2012,7 @@ class TestQueryExecutionEvidence:
         ]
         assert with_options["sql"].endswith("LIMIT 20")
         assert set(with_options["queryOptions"].split(";")) == {
-            "timeoutMs=60000",
+            "timeoutMs=59000",
             "clientQueryId=with-options",
             "sqlOptionsMode=REJECT",
             "useMultistageEngine=false",
@@ -1956,7 +2020,7 @@ class TestQueryExecutionEvidence:
             "numGroupsLimit=90000",
         }
         assert set(without_options["queryOptions"].split(";")) == {
-            "timeoutMs=60000",
+            "timeoutMs=59000",
             "clientQueryId=without-options",
             "sqlOptionsMode=REJECT",
             "useMultistageEngine=true",
@@ -2008,6 +2072,7 @@ class TestQueryExecutionEvidence:
                 "SELECT id FROM test_table"
             )
         assert error.value.broker_error_codes == (700, 710)
+        assert error.value.needs_multi_stage_engine is False
         assert "sensitive-server-detail" not in str(error.value)
 
     @pytest.mark.parametrize("status", [403, 500, 503])
@@ -2072,7 +2137,8 @@ class TestQueryExecutionEvidence:
             "write": 5,
             "pool": 5,
         }
-        assert "timeoutMs=5000" in json.loads(request.content)["queryOptions"]
+        # Pinot gets a little less, so that its own report still arrives.
+        assert "timeoutMs=4500" in json.loads(request.content)["queryOptions"]
         assert mock_pinot_config.connection_timeout == 60
         assert mock_pinot_config.request_timeout == 60
         assert mock_pinot_config.query_timeout == 60
@@ -2111,7 +2177,7 @@ class TestQueryExecutionEvidence:
                     "write": 3,
                     "pool": 3,
                 }
-                assert "timeoutMs=3000" in json.loads(request.content)["queryOptions"]
+                assert "timeoutMs=2700" in json.loads(request.content)["queryOptions"]
 
     @pytest.mark.parametrize("native_id", ["bad\nid", "x" * 129])
     def test_sdk_ids_still_obey_mcp_presentation_bounds(

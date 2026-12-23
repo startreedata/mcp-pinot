@@ -461,6 +461,35 @@ def _enforce_http_auth_safety(http_enabled: bool) -> None:
         )
 
 
+_GROUP_THE_REST = (
+    "Next to an aggregation, SELECT, HAVING and ORDER BY can only name columns that "
+    "are in GROUP BY."
+)
+_MULTI_VALUE_COLUMN = (
+    "On the multi-stage engine, write ARRAY_TO_MV(x) to compare a multi-value column x "
+    "with a value or to group by it."
+)
+# What to do when Pinot starts on the SQL and then cannot finish it.
+_CHECK_THE_SQL = [
+    f"Correct the SQL and retry. {_GROUP_THE_REST}",
+    "If the SQL is right, run SELECT COUNT(*) on the same table with the same "
+    "query_options. If that fails too, tell the user that Pinot has a problem.",
+    "If that works, a function fails on some of the values. Check the column types and "
+    "each CAST, and give JSON_EXTRACT_SCALAR a default value as its fourth argument. "
+    f"{_MULTI_VALUE_COLUMN}",
+]
+_WRONG_ENGINE = {
+    "message": "Pinot's single-stage engine cannot run this query.",
+    "recovery_steps": [
+        "Set query_options.use_multi_stage_engine to true. That engine can drop the "
+        "fraction when it divides whole numbers, so write x * 1.0 / y.",
+        "Before Pinot 1.6, that engine ignores ROLLUP, CUBE and GROUPING SETS without "
+        "an error. If the rows with the totals are missing, run one GROUP BY query for "
+        "each grouping.",
+    ],
+}
+
+
 def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
     """Log internals and return a stable, sanitized error classification."""
     logger.error("%s failed: %s", action, exc, exc_info=True)
@@ -537,6 +566,15 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
             if raw_retry_after and raw_retry_after.isdigit():
                 retry_after = int(raw_retry_after)
             recovery_steps = ["Wait for the retry interval, then retry once."]
+        elif status == 500 and action == "read_query":
+            # The broker does this when it cannot read a value in the SQL.
+            code, category = "INVALID_INPUT", "permanent"
+            message = (
+                "Pinot could not run the SQL query. Check that it compares no number "
+                "column with text, a DATE or a TIMESTAMP, and that each CAST names a "
+                "Pinot type such as VARCHAR, BIGINT or DOUBLE."
+            )
+            recovery_steps = _CHECK_THE_SQL
         elif 500 <= status < 600:
             code, category, retryable = "PINOT_SERVER_ERROR", "transient", True
             message = "Pinot returned a server error."
@@ -559,14 +597,139 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
     return ToolError(json.dumps(details, separators=(",", ":")))
 
 
+# What Pinot's own error codes (QueryErrorCode) mean for the caller. The first match
+# wins, because one failure can report several codes: a server that is down gives 425
+# and 427. Codes that are not listed keep INVALID_INPUT.
+_BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
+    (
+        frozenset({180}),
+        {
+            "code": "PINOT_PERMISSION_DENIED",
+            "category": "authorization",
+            "retryable": False,
+            "message": "The Pinot service credential lacks permission for this query.",
+            "recovery_steps": ["Grant the minimum required Pinot permission."],
+        },
+    ),
+    (
+        frozenset({429}),
+        {
+            "code": "PINOT_RATE_LIMITED",
+            "category": "transient",
+            "retryable": True,
+            "message": "Pinot rate-limited the query.",
+            "recovery_steps": ["Wait, then retry once."],
+        },
+    ),
+    (
+        frozenset({245, 246}),
+        {
+            "code": "PINOT_RESOURCE_LIMIT",
+            "category": "permanent",
+            "retryable": False,
+            "message": "The query needs more resources than Pinot allows.",
+            "recovery_steps": [
+                "Narrow the time range, read fewer columns, or aggregate more.",
+                "If a much smaller query fails the same way, stop and tell the user "
+                "that Pinot is overloaded.",
+            ],
+        },
+    ),
+    (
+        frozenset({210, 211, 230, 235, 305, 410, 425, 510}),
+        {
+            "code": "PINOT_SERVER_ERROR",
+            "category": "transient",
+            "retryable": True,
+            "message": "Part of Pinot was unavailable, so there is no full answer.",
+            "recovery_steps": [
+                "Retry once. If it fails again, tell the user that Pinot has a problem."
+            ],
+        },
+    ),
+    (
+        frozenset({240, 250, 400, 427, 503}),
+        {
+            "code": "PINOT_TIMEOUT",
+            "category": "transient",
+            "retryable": True,
+            "message": "Pinot did not finish the query.",
+            "recovery_steps": [
+                "Narrow the time range or aggregate more, then retry once.",
+                "If a much smaller query fails the same way, check the arguments of "
+                "each function. If they are right, stop and tell the user that Pinot "
+                "has a problem.",
+            ],
+        },
+    ),
+    (
+        frozenset({200, 450, 500, 1000}),
+        {"recovery_steps": _CHECK_THE_SQL},
+    ),
+    (
+        frozenset({190}),
+        {
+            "recovery_steps": [
+                "The table does not exist. Call list_tables for the names, then "
+                "correct the SQL and retry."
+            ]
+        },
+    ),
+    (
+        frozenset({191}),
+        {
+            "message": "The table, or a part of it, is disabled in Pinot.",
+            "recovery_steps": ["Tell the user. The SQL is not the cause."],
+        },
+    ),
+    (
+        frozenset({710}),
+        {
+            "recovery_steps": [
+                "A column does not exist. Call get_schema for the names, then correct "
+                "the SQL and retry.",
+                "Text goes in single quotes, because Pinot takes text in double quotes "
+                "for a column. WHERE cannot use an alias from SELECT.",
+            ]
+        },
+    ),
+    (
+        frozenset({150}),
+        {
+            "recovery_steps": [
+                "Pinot could not read the SQL. Correct the syntax and retry.",
+                "A name that is also an SQL word, such as date or timestamp, goes in "
+                "double quotes.",
+                _GROUP_THE_REST,
+            ]
+        },
+    ),
+    (
+        frozenset({700, 720}),
+        {
+            "recovery_steps": [
+                "Pinot does not have one of the functions or columns, or a value has "
+                "the wrong type. Correct the SQL and retry.",
+                "Compare a time in milliseconds with a number, such as ago('P7D') or "
+                "FROMDATETIME('2026-01-31', 'yyyy-MM-dd'), and write ts >= a AND "
+                "ts < b instead of BETWEEN.",
+                _GROUP_THE_REST,
+                "In a join, put the table name or alias before each column.",
+                _MULTI_VALUE_COLUMN,
+            ]
+        },
+    ),
+)
+
+
 def _call[T](
     action: str, hint: str, fn: Callable[..., T], *args: Any, **kwargs: Any
 ) -> T:
     """Invoke a client call, mapping failures to client-facing tool errors.
 
     ValueError messages (our own validation guidance) are surfaced verbatim so the
-    model can self-correct; any other exception is logged and replaced with a
-    generic, non-leaking message.
+    model can self-correct; any other exception is logged and replaced with a generic,
+    non-leaking message. A failure that the broker reported is described by its codes.
     """
     try:
         return fn(*args, **kwargs)
@@ -581,8 +744,20 @@ def _call[T](
             "recovery_steps": ["Correct the named input and retry."],
             "retry_after_seconds": None,
         }
-        if isinstance(e, PinotBrokerQueryError) and e.broker_error_codes:
-            details["broker_error_codes"] = e.broker_error_codes
+        if isinstance(e, PinotBrokerQueryError):
+            failure: dict[str, Any] = next(
+                (
+                    failure
+                    for codes, failure in _BROKER_FAILURES
+                    if not codes.isdisjoint(e.broker_error_codes)
+                ),
+                {},
+            )
+            if e.needs_multi_stage_engine and "code" not in failure:
+                failure = _WRONG_ENGINE
+            details |= failure
+            if e.broker_error_codes:
+                details["broker_error_codes"] = e.broker_error_codes
         raise ToolError(json.dumps(details, separators=(",", ":"))) from e
     except Exception as e:
         raise _fail(action, e, hint) from e
@@ -1193,9 +1368,7 @@ def read_query(
     establish dataset coverage.
 
     Failure recovery:
-    SQL/allow-list/permission failures require correcting the query or access;
-    do not retry unchanged. A timeout or connection failure can be retried after
-    ``test_connection`` succeeds.
+    Follow ``recovery_steps`` in the error. Do not retry a rejected query unchanged.
     """
     fetch_bound = offset + limit + 1
     overrides = {"query_options": query_options} if query_options is not None else {}

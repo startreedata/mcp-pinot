@@ -573,6 +573,140 @@ class TestFastMCPServer:
         assert "private-column-name" not in result.model_dump_json()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("broker_codes", "code", "retryable"),
+        [
+            ([180], "PINOT_PERMISSION_DENIED", False),
+            ([429], "PINOT_RATE_LIMITED", True),
+            *(([n], "PINOT_RESOURCE_LIMIT", False) for n in (245, 246)),
+            *(
+                ([n], "PINOT_SERVER_ERROR", True)
+                for n in (210, 211, 230, 235, 305, 410, 425, 510)
+            ),
+            # Pinot reports both when a server is down: narrowing the query cannot help.
+            ([425, 427], "PINOT_SERVER_ERROR", True),
+            *(([n], "PINOT_TIMEOUT", True) for n in (240, 250, 400, 427, 503)),
+            # A timeout also cancels the work that was still running.
+            ([503, 250], "PINOT_TIMEOUT", True),
+            ([200, 250], "PINOT_TIMEOUT", True),
+            *(([n], "INVALID_INPUT", False) for n in (150, 190, 700, 999_999)),
+        ],
+    )
+    async def test_read_query_explains_broker_failures(
+        self, mock_pinot_client, broker_codes, code, retryable
+    ):
+        mock_pinot_client.execute_query_with_metadata.side_effect = (
+            PinotBrokerQueryError(
+                [
+                    {"errorCode": broker_code, "message": "private-host"}
+                    for broker_code in broker_codes
+                ]
+            )
+        )
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == code
+        assert detail["retryable"] is retryable
+        assert detail["broker_error_codes"] == broker_codes
+        assert detail["recovery_steps"]
+        assert detail["retry_after_seconds"] is None
+        assert "private-host" not in result.model_dump_json()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("broker_code", [200, 450, 500, 1000])
+    async def test_read_query_tells_how_to_find_out_what_an_ambiguous_code_means(
+        self, mock_pinot_client, broker_code
+    ):
+        mock_pinot_client.execute_query_with_metadata.side_effect = (
+            PinotBrokerQueryError([{"errorCode": broker_code}])
+        )
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == "INVALID_INPUT"
+        assert detail["message"].startswith("Pinot rejected the SQL query.")
+        assert "SELECT COUNT(*) on the same table" in detail["recovery_steps"][1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("broker_code", "step"),
+        [
+            (150, "Correct the syntax"),
+            (190, "Call list_tables"),
+            (191, "Tell the user"),
+            (700, "does not have one of the functions"),
+            (710, "Call get_schema"),
+            (720, "does not have one of the functions"),
+        ],
+    )
+    async def test_read_query_names_the_kind_of_mistake(
+        self, mock_pinot_client, broker_code, step
+    ):
+        mock_pinot_client.execute_query_with_metadata.side_effect = (
+            PinotBrokerQueryError([{"errorCode": broker_code}])
+        )
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == "INVALID_INPUT"
+        assert step in detail["recovery_steps"][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            PinotBrokerQueryError(
+                [
+                    {
+                        "errorCode": 150,
+                        "message": "It seems that the query is only supported by the "
+                        "multi-stage query engine, please retry the query using the "
+                        "multi-stage query engine",
+                    }
+                ]
+            ),
+            PinotBrokerQueryError([], needs_multi_stage_engine=True),
+        ],
+    )
+    async def test_read_query_names_the_engine_that_the_query_needs(
+        self, mock_pinot_client, error
+    ):
+        mock_pinot_client.execute_query_with_metadata.side_effect = error
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == "INVALID_INPUT"
+        assert "single-stage engine cannot run this query" in detail["message"]
+        step, rollup = detail["recovery_steps"]
+        assert step.startswith("Set query_options.use_multi_stage_engine to true.")
+        assert "ROLLUP, CUBE and GROUPING SETS" in rollup
+        assert detail.get("broker_error_codes", []) == list(error.broker_error_codes)
+
+    @pytest.mark.asyncio
+    async def test_read_query_names_a_denied_access_before_the_engine(
+        self, mock_pinot_client
+    ):
+        mock_pinot_client.execute_query_with_metadata.side_effect = (
+            PinotBrokerQueryError([{"errorCode": 180}], needs_multi_stage_engine=True)
+        )
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == "PINOT_PERMISSION_DENIED"
+        assert "multi_stage" not in json.dumps(detail)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("http", [httpx, httpx2])
     async def test_read_query_keeps_retry_hint_when_error_json_exceeds_decoder_depth(
         self, mock_pinot_client, http
@@ -602,7 +736,9 @@ class TestFastMCPServer:
             (401, "PINOT_AUTHENTICATION_REQUIRED", "authentication", False, None),
             (403, "PINOT_PERMISSION_DENIED", "authorization", False, None),
             (429, "PINOT_RATE_LIMITED", "transient", True, 7),
-            (500, "PINOT_SERVER_ERROR", "transient", True, None),
+            # The broker answers with 500 when it cannot read a value in the SQL.
+            (500, "INVALID_INPUT", "permanent", False, None),
+            (503, "PINOT_SERVER_ERROR", "transient", True, None),
         ],
     )
     async def test_read_query_httpx_errors_are_classified_without_private_details(
@@ -661,6 +797,23 @@ class TestFastMCPServer:
             assert private_value not in result.model_dump_json()
         mock_pinot_client.execute_query_with_metadata.assert_called_once()
         mock_pinot_client.test_connection.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_http_500_is_about_the_sql_for_read_query_only(
+        self, mock_pinot_client
+    ):
+        request = httpx.Request("GET", "http://controller.invalid/tables")
+        response = httpx.Response(500, request=request)
+        mock_pinot_client.get_tables.side_effect = httpx.HTTPStatusError(
+            "failed", request=request, response=response
+        )
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("list_tables", {})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == "PINOT_SERVER_ERROR"
+        assert detail["retryable"] is True
 
     @pytest.mark.asyncio
     async def test_tool_list_tables(self, mock_pinot_client):

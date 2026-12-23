@@ -24,7 +24,22 @@ _AGGREGATION = re.compile(
 
 def returns_one_row(select: exp.Select) -> bool:
     """Tell whether this is an aggregation without GROUP BY, which has one row."""
-    return not select.args.get("group") and _aggregates(select.expressions)
+    return not select.args.get("group") and selects_aggregation(select)
+
+
+def selects_aggregation(select: exp.Select) -> bool:
+    """Tell whether SELECT calls an aggregation."""
+    return _aggregates(select.expressions)
+
+
+def needs_multi_stage(select: exp.Select) -> bool:
+    """Tell whether only the multi-stage engine can run this query.
+
+    The other engine reads one table, and has subqueries only for GAPFILL.
+    """
+    return select.find(exp.Join, exp.Window) is not None or (
+        len(list(select.find_all(exp.Select))) > 1 and not _fills_gaps(select)
+    )
 
 
 def ignores_offset(select: exp.Select) -> bool:

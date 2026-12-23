@@ -6,6 +6,7 @@ from mcp_pinot.query_shape import (
     group_trimming,
     ignores_offset,
     mixes_up_groups,
+    needs_multi_stage,
     returns_one_row,
 )
 from mcp_pinot.sql_text import bound_rows, read_statement
@@ -98,6 +99,26 @@ def test_offset_that_the_single_stage_engine_ignores_is_found(query, ignored):
 )
 def test_groups_can_be_mixed_up_when_two_keys_are_expressions(query, mixed_up):
     assert mixes_up_groups(parsed(query)) is mixed_up
+
+
+@pytest.mark.parametrize(
+    ("query", "needed"),
+    [
+        ("SELECT a, SUM(b) FROM t GROUP BY a", False),
+        # Only GAPFILL makes the single-stage engine read a subquery.
+        ("SELECT GAP_FILL(a, 'x') FROM (SELECT a FROM t LIMIT 9)", False),
+        ("SELECT a FROM (SELECT a FROM t)", True),
+        ("SELECT a FROM t WHERE a IN (SELECT a FROM u)", True),
+        ("SELECT t.a FROM t JOIN u ON t.a = u.a", True),
+        ("SELECT t.a FROM t, u WHERE t.a = u.a", True),
+        ("SELECT a, b FROM t CROSS APPLY u", True),
+        ("WITH c AS (SELECT a FROM t) SELECT a FROM c", True),
+        ("SELECT a, RANK() OVER (ORDER BY a) FROM t", True),
+        ("SELECT a FROM t ORDER BY SUM(b) OVER (PARTITION BY a) DESC", True),
+    ],
+)
+def test_query_for_the_multi_stage_engine_is_found(query, needed):
+    assert needs_multi_stage(parsed(query)) is needed
 
 
 @pytest.mark.parametrize(

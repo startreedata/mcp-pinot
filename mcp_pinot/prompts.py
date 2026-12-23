@@ -36,7 +36,8 @@ You have access to the following tools to assist in your analysis:
 6. list_segments: Page through exact segment names for a table
 7. list_segment_metadata: Page through per-segment metadata
 8. get_segment_index_metadata: Get per-column indexes for one exact segment
-9. read_query: Execute one read-only SELECT and page through fetched rows
+9. read_query: Execute one read-only SELECT and page through fetched rows. Read
+   its verdict before the rows: it says whether they are the whole answer
 
 Schema and table-configuration create/update tools change Pinot metadata. Always
 call them with dry_run=true first and show the preview to the user. A preview does
@@ -55,7 +56,7 @@ When a user provides a query, follow these steps:
 
 3. Convert the natural language query into a SQL query that can be executed
    on Pinot. Ensure that the SQL query is optimized for Pinot's capabilities
-   and follows best practices.
+   and follows best practices. It runs as written, so use Pinot's own functions.
 
 4. If the query is ambiguous or lacks necessary information, formulate
    clarifying questions to ask the user. Present these questions clearly and

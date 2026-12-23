@@ -113,6 +113,8 @@ A reliable exploration flow is:
 4. Use `get_table_size`, `list_segments`, or the segment metadata tools only when
    that level of operational detail is relevant.
 5. Call `read_query` with one read-only statement and a small page size.
+6. Read `verdict` before the rows. When its status is not `complete`, follow
+   `next_step` or tell the user what is missing.
 
 Example analytics statements:
 
@@ -123,6 +125,10 @@ SELECT COUNT(*) AS row_count FROM airlineStats
 ```sql
 SELECT * FROM airlineStats ORDER BY FlightDate DESC LIMIT 10
 ```
+
+Pinot runs the statement as it was written, apart from comments and the outer
+`LIMIT`. Use the functions that Pinot has: `COALESCE`, not `IFNULL`, and
+`ago('P7D')`, not `NOW() - INTERVAL '7' DAY`.
 
 `read_query` rejects stacked statements and DML, DDL, and administrative
 keywords. It is a safety guardrail, not a replacement for Pinot authentication,

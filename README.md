@@ -106,15 +106,36 @@ Higher group limits can increase Pinot's memory usage, even when the SQL
 
 ```json
 {
-  "query": "SELECT service, COUNT(*) FROM events GROUP BY service LIMIT 10",
+  "query": "SELECT service, COUNT(*) FROM events GROUP BY service ORDER BY service LIMIT 10",
   "query_options": {"num_groups_limit": 1000001}
 }
 ```
 
 ## Query execution evidence
 
-`read_query` returns the existing page fields plus `metadata`. For example,
-`{"query":"SELECT service, count(*) FROM events GROUP BY service","limit":20}`
+`read_query` returns a `verdict` before the rows. It says whether they are the whole
+answer to the query, and `next_step` says what to do when they are not:
+
+| `status` | Meaning | `reason` |
+|----------|---------|----------|
+| `complete` | Pinot finished the query and no rows follow this page. | `null` |
+| `truncated` | More rows exist or can exist. If totals can be wrong too, `next_step` says so. | `MORE_ROWS`, `QUERY_LIMIT_REACHED` |
+| `partial` | Rows can be missing and totals can be wrong. | `EXECUTION_LIMIT_REACHED`, `SERVERS_MISSING`, `PARTIAL_RESPONSE`, `OFFSET_IGNORED`, `GROUP_TRIMMING` |
+| `unknown` | The response does not show whether the answer is whole. | `EVIDENCE_MISSING`, `GROUP_TRIMMING` |
+
+`OFFSET_IGNORED` is about an `OFFSET` in the SQL, which the single-stage engine often
+ignores. Use the tool's own `offset` to page.
+
+`GROUP_TRIMMING` is mostly about `GROUP BY` on the single-stage engine, where each
+server can drop groups before the broker adds up their totals. Pinot does not always
+report that, so the verdict also looks at the query. Ordering by all the `GROUP BY`
+columns avoids this, because each server then keeps the groups that come first.
+Totals can be wrong without `ORDER BY` or with `GAPFILL`. With Pinot's default
+settings, sorting by a total or filtering with `HAVING` can also lose groups when there
+are more than 5,000.
+
+The evidence behind the verdict is in `metadata`. For example,
+`{"query":"SELECT service, count(*) FROM events GROUP BY service ORDER BY service","limit":20}`
 returns `metadata.completeness` as `complete`, `partial`, or `unknown`, along with
 native server counts, query ID, query SHA-256, and bounded execution statistics.
 Missing `resultTable` or required execution flags remains `unknown`. A partial
@@ -123,8 +144,21 @@ healthy telemetry. Native `complete` describes this bounded SQL execution, not
 coverage of the incident window or the entire dataset. `row_limit_reached` is
 separate from execution completeness and paging.
 
-The MCP query path uses `pinotdb>=9.2.1` through `cursor.execute_native()` for
-submission and decoding. The SDK exposes full structured `query_statistics`;
+Pinot runs the statement as it was written. The server makes only two edits: it
+removes comments, which includes optimizer hints, and it adds the outer `LIMIT` or
+lowers it to what the page needs. Functions from other databases are not translated,
+so use the names that Pinot has, such as `COALESCE` instead of `IFNULL`. The check that
+the statement is one `SELECT` does not know every form that Pinot accepts, and its
+error says where it stopped.
+
+A `complete` verdict is about missing rows and groups, not about SQL that Pinot reads
+in its own way. For example, `COUNT(CASE WHEN x THEN 1 END)` counts every row on the
+single-stage engine. The description of `read_query` warns about the common cases. When
+a query groups by two or more expressions, the server also adds the query option
+`sortAggregateLimitThreshold`, because Pinot 1.5.0 to 1.6.1 can mix up those groups.
+
+The MCP query path uses `pinotdb>=9.2.1` for the HTTP session and for decoding.
+The SDK exposes full structured `query_statistics`;
 MCP projects bounded counters and safe execution evidence into the tool response.
 The path submits once and does not switch transports after an ambiguous failure.
 Its unique `clientQueryId` and `applicationName=mcp-pinot` support optional
@@ -134,9 +168,13 @@ HTTP timeouts without modifying shared configuration. HTTP timeouts are
 inactivity limits; late results are rejected, but this is not native cancellation.
 
 When available, native numeric errors from the Broker appear as
-`broker_error_codes` in the JSON tool error, for example `[700]`. The existing
-MCP `code` and error classification still apply. The tool returns its own
-sanitized message.
+`broker_error_codes` in the JSON tool error, for example `[700]`. They also decide
+the MCP `code` for native query failures. An unexplained HTTP 500 remains retryable.
+`PINOT_TIMEOUT`, `PINOT_SERVER_ERROR`, `PINOT_RATE_LIMITED`,
+`PINOT_RESOURCE_LIMIT`, and `PINOT_PERMISSION_DENIED` mean that Pinot could not finish
+the query or refused to run it. `INVALID_INPUT` means that it did not accept the SQL,
+or on the multi-stage engine that a server can be down. `recovery_steps` says what to
+do. The tool returns its own sanitized message.
 
 Tool results, including tool errors, include timing evidence in the standard
 MCP response `_meta["io.github.startreedata/mcp-pinot"]`. Existing tool data and
@@ -183,7 +221,7 @@ host does not automatically surface protocol metadata.
 and validation; `admitted=false` means that pipeline never started. `duration_ms`
 covers the server's tool invocation, including admission checks, and excludes
 model reasoning and client delivery. `status` is `success` or `error` for the MCP
-outcome; for `read_query`, separately inspect `metadata.completeness`.
+outcome; for `read_query`, separately inspect `verdict`.
 
 An agent can use `queue_wait_ms` to identify MCP admission delay, then inspect
 `read_query`'s `metadata.native_stats.timeUsedMs` for Pinot's native query duration
@@ -402,7 +440,7 @@ The filter supports glob-style patterns using standard Unix filename pattern mat
 When filtering is enabled, SQL queries are checked before execution:
 
 - **Supported SQL Features**: FROM clauses, JOIN clauses (INNER, LEFT, RIGHT, OUTER, CROSS), subqueries, CTEs (WITH), and comma-separated table lists
-- **Quoted Identifiers**: Supports both double-quoted (`"table name"`) and backtick-quoted (`` `table_name` ``) table names
+- **Quoted Identifiers**: Supports double-quoted (`"table name"`) table names
 - **Schema Prefixes**: Handles schema-qualified table names (e.g., `database.schema.table`)
 - **Comments**: Removes SQL comments before checking
 

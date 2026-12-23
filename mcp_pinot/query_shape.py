@@ -76,7 +76,7 @@ def group_trimming(select: exp.Select) -> GroupTrimming | None:
 
     Each server drops groups before the broker adds up their totals. The answer is safe
     without totals, and when ORDER BY starts with all of the GROUP BY columns, because
-    then every server keeps the same groups.
+    then every server keeps the groups that come first.
     """
     # GAPFILL works on rows that a LIMIT has already cut, often that of a subquery.
     if _fills_gaps(select):

@@ -130,7 +130,7 @@ def test_query_for_the_multi_stage_engine_is_found(query, needed):
         # Without a total there is nothing that a dropped group could change.
         ("SELECT a FROM t GROUP BY a", None),
         ("SELECT a FROM t GROUP BY a ORDER BY SUM(b)", "by_value"),
-        # Every server keeps the same groups when the keys alone decide the order.
+        # Every server keeps the first groups when the keys alone decide the order.
         ("SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY a", None),
         ("SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY a DESC, COUNT(*)", None),
         ("SELECT a, b, COUNT(*) FROM t GROUP BY a, b ORDER BY b, a", None),

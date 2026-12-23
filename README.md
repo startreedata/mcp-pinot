@@ -129,9 +129,10 @@ ignores. Use the tool's own `offset` to page.
 `GROUP_TRIMMING` is mostly about `GROUP BY` on the single-stage engine, where each
 server can drop groups before the broker adds up their totals. Pinot does not always
 report that, so the verdict also looks at the query. Ordering by all the `GROUP BY`
-columns keeps the same groups on each server. Totals can be wrong without
-`ORDER BY` or with `GAPFILL`. With Pinot's default settings, sorting by a total
-or filtering with `HAVING` can also lose groups when there are more than 5,000.
+columns avoids this, because each server then keeps the groups that come first.
+Totals can be wrong without `ORDER BY` or with `GAPFILL`. With Pinot's default
+settings, sorting by a total or filtering with `HAVING` can also lose groups when there
+are more than 5,000.
 
 The evidence behind the verdict is in `metadata`. For example,
 `{"query":"SELECT service, count(*) FROM events GROUP BY service ORDER BY service","limit":20}`

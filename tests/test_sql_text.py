@@ -286,3 +286,11 @@ def test_every_table_is_found(query, tables):
 def test_a_subquery_in_an_unknown_place_is_refused(query):
     with pytest.raises(ValueError, match="Cannot validate table access"):
         referenced_tables(query)
+
+
+def test_a_malformed_set_operation_is_refused_without_help_from_sqlglot(monkeypatch):
+    # Older releases of sqlglot only log it.
+    monkeypatch.setattr("mcp_pinot.sql_text.traverse_scope", lambda tree: [])
+
+    with pytest.raises(ValueError, match="Cannot validate table access"):
+        referenced_tables("SELECT ROUND(a, 2 UNION ALL SELECT 1) FROM t")

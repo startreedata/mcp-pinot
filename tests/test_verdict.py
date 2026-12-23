@@ -328,7 +328,7 @@ def test_rows_that_can_be_lost_silently_are_never_complete(
     assert (verdict.status, verdict.reason) == ("unknown", "GROUP_TRIMMING")
     assert loss in verdict.summary
     assert advice in verdict.next_step
-    assert ", this is the whole answer." in verdict.next_step
+    assert ", nothing is missing." in verdict.next_step
     assert ("filter values" in verdict.next_step) == (rows == 0)
 
 

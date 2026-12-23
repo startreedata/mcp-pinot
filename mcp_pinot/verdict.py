@@ -10,7 +10,8 @@ from .models import (
 
 _CAN_BE_WRONG = "so rows can be missing and totals can be wrong"
 # A finished query can still lack these. Pinot answers without a server when no
-# segment can match the filters, or when the query reads no table.
+# segment can match the filters, when the query reads no table, or when SELECT has only
+# constants.
 _HARMLESS_GAPS = {
     "no_server_execution_attested",
     "column_types_missing",
@@ -128,7 +129,7 @@ def _judge_query(
     loss, advice = _SILENT_LOSS[trimming]
     step = verdict.next_step or ""
     if verdict.status == "complete":
-        step = f"this is the whole answer. {step}".rstrip()
+        step = f"nothing is missing. {step}".rstrip()
         verdict = QueryVerdict(
             status="unknown",
             reason="GROUP_TRIMMING",

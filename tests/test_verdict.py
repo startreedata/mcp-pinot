@@ -148,6 +148,12 @@ def test_single_row_query_does_not_look_truncated_by_limit_1():
     assert (verdict.status, verdict.reason) == ("complete", None)
 
 
+def test_grouped_limit_zero_does_not_imply_that_servers_kept_different_groups():
+    verdict = judge(0, group_trimming="unordered", row_limit_reached=True)
+
+    assert (verdict.status, verdict.reason) == ("truncated", "QUERY_LIMIT_REACHED")
+
+
 @pytest.mark.parametrize(
     ("metadata", "reason", "summary", "next_step"),
     [

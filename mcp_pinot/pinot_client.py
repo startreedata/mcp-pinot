@@ -720,7 +720,7 @@ class PinotClient:
                 native_stats=statistics,
                 unknown_reasons=metadata.unknown_reasons,
             ),
-            single_row=bounded.row_limit > 0 and returns_one_row(bounded.select),
+            single_row=len(native.rows) == 1 and returns_one_row(bounded.select),
             offset_ignored=not multi_stage and ignores_offset(bounded.select),
             group_trimming=trimming,
         )

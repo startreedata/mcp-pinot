@@ -1841,6 +1841,8 @@ class TestQueryExecutionEvidence:
             ("SELECT COUNT(*) FROM test_table LIMIT 1", [[7]], True),
             ("SELECT COUNT(*) FROM test_table LIMIT 0", [], False),
             ("SELECT id FROM test_table LIMIT 1", [[7]], False),
+            # A scalar plugin can share a prefix with a built-in aggregate.
+            ("SELECT COUNT_TOKENS(message) FROM test_table LIMIT 2", [[1], [2]], False),
         ],
     )
     def test_result_says_whether_the_query_has_one_row(

@@ -27,11 +27,11 @@ _LIMITS: dict[QueryExecutionLimitName, str] = {
 }
 # By default a server keeps this many groups, or five times the LIMIT if that is more.
 _MANY_GROUPS = (
-    "If GROUP BY can give more than 5,000 groups, rows can be missing and totals can "
-    "be wrong, because the single-stage engine drops groups without saying so. In that "
-    "case, set query_options.use_multi_stage_engine to true, and write x * 1.0 / y, "
-    "because that engine can drop the fraction when it divides whole numbers. With "
-    "5,000 groups or fewer,"
+    "With Pinot's default settings, the single-stage engine can silently drop groups "
+    "if GROUP BY produces more than 5,000 groups. Rows can be missing and totals can "
+    "be wrong. In that case, set query_options.use_multi_stage_engine to true and "
+    "write x * 1.0 / y to keep the fraction when dividing whole numbers. With "
+    "the default settings and 5,000 groups or fewer,"
 )
 # What Pinot can drop without reporting it, and how to find out. What to do if nothing
 # was dropped completes the sentence.
@@ -69,9 +69,12 @@ def _judge_query(
     """Judge the rows of a query. Wrong rows matter more than missing pages."""
     metadata = execution.metadata
     trimming = execution.group_trimming
-    # A single server adds up its own groups before it drops any.
+    # A single server adds up its own groups before it drops any. LIMIT 0
+    # returns no groups, so there are no totals to check.
     several_servers_filled_the_limit = (
-        metadata.row_limit_reached and metadata.servers_queried != 1
+        metadata.row_limit_reached
+        and bool(execution.rows)
+        and metadata.servers_queried != 1
     )
     if execution.offset_ignored and execution.rows:
         return QueryVerdict(

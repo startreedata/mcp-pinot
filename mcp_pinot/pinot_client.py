@@ -626,9 +626,15 @@ class PinotClient:
                 headers={**headers, "X-Correlation-Id": request_id},
                 timeout=timeout,
             )
-            wrong_engine = not multi_stage and needs_multi_stage(bounded.select)
-            if wrong_engine and response.status_code == 500:
-                # This is how the broker refuses a subquery in FROM.
+            # BrokerReduceService rejects a nested FROM with this specific message.
+            # A 500 alone can be a service failure, even for a nested query.
+            if (
+                response.status_code == 500
+                and not multi_stage
+                and needs_multi_stage(bounded.select)
+                and response.text.strip()
+                == "Nested query is not supported without gapfill"
+            ):
                 raise PinotBrokerQueryError([], needs_multi_stage_engine=True)
             response.raise_for_status()
             try:

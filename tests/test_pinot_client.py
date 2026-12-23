@@ -1989,6 +1989,21 @@ class TestQueryExecutionEvidence:
         with pytest.raises(broker_http.HTTPStatusError):
             client.execute_query_with_metadata(query)
 
+    @pytest.mark.parametrize(
+        "body",
+        ["", "Gateway failure", '{"exceptions":[{"errorCode":250}]}'],
+    )
+    def test_subquery_does_not_hide_broker_failures(
+        self, mock_pinot_config, mock_native_http, broker_http, body
+    ):
+        mock_native_http.status = 500
+        mock_native_http.text = body
+        query = "SELECT COUNT(*) FROM (SELECT id FROM test_table GROUP BY id)"
+        with pytest.raises(broker_http.HTTPStatusError) as error:
+            PinotClient(mock_pinot_config).execute_query_with_metadata(query)
+        assert error.value.response.text == body
+        assert len(mock_native_http.requests) == 1
+
     def test_query_options_override_only_the_current_request(
         self, mock_pinot_config, mock_native_http, native_query_response
     ):

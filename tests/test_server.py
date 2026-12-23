@@ -581,7 +581,7 @@ class TestFastMCPServer:
             *(([n], "PINOT_RESOURCE_LIMIT", False) for n in (245, 246)),
             *(
                 ([n], "PINOT_SERVER_ERROR", True)
-                for n in (210, 211, 230, 235, 305, 410, 425, 510)
+                for n in (210, 211, 230, 235, 305, 410, 420, 425, 510)
             ),
             # Pinot reports both when a server is down: narrowing the query cannot help.
             ([425, 427], "PINOT_SERVER_ERROR", True),
@@ -736,8 +736,7 @@ class TestFastMCPServer:
             (401, "PINOT_AUTHENTICATION_REQUIRED", "authentication", False, None),
             (403, "PINOT_PERMISSION_DENIED", "authorization", False, None),
             (429, "PINOT_RATE_LIMITED", "transient", True, 7),
-            # The broker answers with 500 when it cannot read a value in the SQL.
-            (500, "INVALID_INPUT", "permanent", False, None),
+            (500, "PINOT_SERVER_ERROR", "transient", True, None),
             (503, "PINOT_SERVER_ERROR", "transient", True, None),
         ],
     )
@@ -799,9 +798,68 @@ class TestFastMCPServer:
         mock_pinot_client.test_connection.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_http_500_is_about_the_sql_for_read_query_only(
-        self, mock_pinot_client
+    @pytest.mark.parametrize("http", [httpx, httpx2])
+    @pytest.mark.parametrize(
+        ("body", "codes", "code", "retryable"),
+        [
+            ("", [], "PINOT_SERVER_ERROR", True),
+            ('{"code":500,"error":"private-host"}', [], "PINOT_SERVER_ERROR", True),
+            ("", [999_999], "PINOT_SERVER_ERROR", True),
+            ("", [450, 500, 1000], "PINOT_SERVER_ERROR", True),
+            ("", [250], "PINOT_TIMEOUT", True),
+            ("", [200, 250], "PINOT_TIMEOUT", True),
+            ("", [425, 427], "PINOT_SERVER_ERROR", True),
+            ("", [180, 250], "PINOT_PERMISSION_DENIED", False),
+            ("", [429], "PINOT_RATE_LIMITED", True),
+            ("", [245], "PINOT_RESOURCE_LIMIT", False),
+            ("", [710], "INVALID_INPUT", False),
+            (
+                "Cannot convert value: 'private-date' to type: LONG",
+                [],
+                "INVALID_INPUT",
+                False,
+            ),
+            (
+                "No enum constant org.apache.pinot.spi.data.FieldSpec.DataType.PRIVATE",
+                [],
+                "INVALID_INPUT",
+                False,
+            ),
+        ],
+    )
+    async def test_read_query_http_500_requires_evidence_of_a_sql_error(
+        self, mock_pinot_client, http, body, codes, code, retryable
     ):
+        request = http.Request("POST", "http://broker.invalid/query/sql")
+        if codes:
+            body = json.dumps(
+                {
+                    "exceptions": [
+                        {"errorCode": n, "message": "private-host"} for n in codes
+                    ]
+                }
+            )
+        response = http.Response(500, request=request, text=body)
+        mock_pinot_client.execute_query_with_metadata.side_effect = (
+            http.HTTPStatusError("failed", request=request, response=response)
+        )
+
+        async with Client(mcp) as client:
+            result = await client.call_tool_mcp("read_query", {"query": "SELECT 1"})
+
+        detail = json.loads(result.content[0].text)
+        assert detail["code"] == code
+        assert detail["retryable"] is retryable
+        assert detail.get("broker_error_codes", []) == codes
+        assert detail["recovery_steps"]
+        assert "private" not in result.model_dump_json().lower()
+        if retryable:
+            assert detail["category"] == "transient"
+            assert "Correct the SQL" not in result.content[0].text
+        mock_pinot_client.execute_query_with_metadata.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_controller_http_500_stays_retryable(self, mock_pinot_client):
         request = httpx.Request("GET", "http://controller.invalid/tables")
         response = httpx.Response(500, request=request)
         mock_pinot_client.get_tables.side_effect = httpx.HTTPStatusError(

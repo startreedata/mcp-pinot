@@ -168,7 +168,8 @@ inactivity limits; late results are rejected, but this is not native cancellatio
 
 When available, native numeric errors from the Broker appear as
 `broker_error_codes` in the JSON tool error, for example `[700]`. They also decide
-the MCP `code`. `PINOT_TIMEOUT`, `PINOT_SERVER_ERROR`, `PINOT_RATE_LIMITED`,
+the MCP `code` for native query failures. An unexplained HTTP 500 remains retryable.
+`PINOT_TIMEOUT`, `PINOT_SERVER_ERROR`, `PINOT_RATE_LIMITED`,
 `PINOT_RESOURCE_LIMIT`, and `PINOT_PERMISSION_DENIED` mean that Pinot could not finish
 the query or refused to run it. `INVALID_INPUT` means that it did not accept the SQL,
 or on the multi-stage engine that a server can be down. `recovery_steps` says what to

@@ -41,10 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PINOT_TIMEOUT`, `PINOT_SERVER_ERROR`, `PINOT_RATE_LIMITED`, `PINOT_RESOURCE_LIMIT`
   (new), and `PINOT_PERMISSION_DENIED`. The multi-stage engine does not say when a
   server is unavailable, so that stays `INVALID_INPUT`, with a step that tells it from
-  a mistake in the SQL. HTTP 500 is now `INVALID_INPUT` too, because the broker sends it
-  for a value that it cannot convert, such as the text in
-  `ts >= '2024-01-01' AND ts < '2024-02-01'`. A query that needs the multi-stage engine
-  now gets an error that says so.
+  a mistake in the SQL. HTTP 500 remains a retryable `PINOT_SERVER_ERROR` unless
+  Pinot identifies the failure with a specific error code or reports a SQL conversion
+  error or unsupported nested query. A query that needs the multi-stage engine now
+  gets an error that says so.
 - `read_query` gives Pinot slightly less time than the HTTP request has, so that Pinot
   can report a timeout itself.
 

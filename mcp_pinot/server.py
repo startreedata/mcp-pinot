@@ -16,6 +16,7 @@ from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 from threading import Lock
 import time
@@ -498,6 +499,15 @@ _WRONG_ENGINE = {
 }
 
 
+# The broker can return a bare exception message for a failed literal conversion
+# or CAST. Match FieldSpec.DataType errors only and never echo the offending value.
+_SQL_CONVERSION_ERROR = re.compile(
+    r"Cannot convert value: '.*' to type: "
+    r"(?:INT|LONG|FLOAT|DOUBLE|BIG_DECIMAL|TIMESTAMP)"
+    r"|No enum constant org\.apache\.pinot\.spi\.data\.FieldSpec\.DataType\.[A-Z0-9_]+"
+)
+
+
 def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
     """Log internals and return a stable, sanitized error classification."""
     logger.error("%s failed: %s", action, exc, exc_info=True)
@@ -506,6 +516,7 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
     retryable = False
     retry_after: int | None = None
     native_codes: tuple[int, ...] = ()
+    failure: dict[str, Any] = {}
     message = f"{action} failed."
     recovery_steps = [hint] if hint else ["Check server logs and configuration."]
 
@@ -551,6 +562,18 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
                 response_body = None
             if isinstance(response_body, dict):
                 native_codes = broker_error_codes(response_body.get("exceptions"))
+            if status == 500:
+                failure = _broker_failure(native_codes)
+                if not native_codes and _SQL_CONVERSION_ERROR.fullmatch(
+                    exc.response.text.strip()
+                ):
+                    failure = {
+                        "message": (
+                            "Pinot could not convert a value. Check the types in "
+                            "comparisons and CAST expressions."
+                        ),
+                        "recovery_steps": _CHECK_THE_SQL,
+                    }
         if status == 401:
             code, category = "PINOT_AUTHENTICATION_REQUIRED", "authentication"
             message = "Pinot rejected the configured service credential."
@@ -574,15 +597,6 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
             if raw_retry_after and raw_retry_after.isdigit():
                 retry_after = int(raw_retry_after)
             recovery_steps = ["Wait for the retry interval, then retry once."]
-        elif status == 500 and action == "read_query":
-            # The broker does this when it cannot read a value in the SQL.
-            code, category = "INVALID_INPUT", "permanent"
-            message = (
-                "Pinot could not run the SQL query. Check that it compares no number "
-                "column with text, a DATE or a TIMESTAMP, and that each CAST names a "
-                "Pinot type such as VARCHAR, BIGINT or DOUBLE."
-            )
-            recovery_steps = _CHECK_THE_SQL
         elif 500 <= status < 600:
             code, category, retryable = "PINOT_SERVER_ERROR", "transient", True
             message = "Pinot returned a server error."
@@ -600,6 +614,8 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
         "recovery_steps": recovery_steps,
         "retry_after_seconds": retry_after,
     }
+    if failure:
+        details = _invalid_input("Pinot rejected the SQL query.") | failure
     if native_codes:
         details["broker_error_codes"] = native_codes
     return ToolError(json.dumps(details, separators=(",", ":")))
@@ -607,7 +623,7 @@ def _fail(action: str, exc: Exception, hint: str = "") -> ToolError:
 
 # What Pinot's own error codes (QueryErrorCode) mean for the caller. The first match
 # wins, because one failure can report several codes: a server that is down gives 425
-# and 427. Codes that are not listed keep INVALID_INPUT.
+# and 427. Only specific failures override the HTTP 500 fallback.
 _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
     (
         frozenset({180}),
@@ -646,7 +662,7 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
         },
     ),
     (
-        frozenset({210, 211, 230, 235, 305, 410, 425, 510}),
+        frozenset({210, 211, 230, 235, 305, 410, 420, 425, 510}),
         {
             "code": "PINOT_SERVER_ERROR",
             "category": "transient",
@@ -673,10 +689,6 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
                 ),
             ],
         },
-    ),
-    (
-        frozenset({200, 450, 500, 1000}),
-        {"recovery_steps": _CHECK_THE_SQL},
     ),
     (
         frozenset({190}),
@@ -746,6 +758,24 @@ _BROKER_FAILURES: tuple[tuple[frozenset[int], dict[str, Any]], ...] = (
 )
 
 
+def _broker_failure(codes: tuple[int, ...]) -> dict[str, Any]:
+    return next(
+        (failure for group, failure in _BROKER_FAILURES if not group.isdisjoint(codes)),
+        {},
+    )
+
+
+def _invalid_input(message: str) -> dict[str, Any]:
+    return {
+        "code": "INVALID_INPUT",
+        "category": "permanent",
+        "retryable": False,
+        "message": message,
+        "recovery_steps": ["Correct the named input and retry."],
+        "retry_after_seconds": None,
+    }
+
+
 def _call[T](
     action: str, hint: str, fn: Callable[..., T], *args: Any, **kwargs: Any
 ) -> T:
@@ -760,25 +790,16 @@ def _call[T](
     except ToolError:
         raise
     except ValueError as e:
-        details = {
-            "code": "INVALID_INPUT",
-            "category": "permanent",
-            "retryable": False,
-            "message": str(e),
-            "recovery_steps": ["Correct the named input and retry."],
-            "retry_after_seconds": None,
-        }
+        details = _invalid_input(str(e))
         if isinstance(e, PinotBrokerQueryError):
-            failure: dict[str, Any] = next(
-                (
-                    failure
-                    for codes, failure in _BROKER_FAILURES
-                    if not codes.isdisjoint(e.broker_error_codes)
-                ),
-                {},
-            )
+            failure = _broker_failure(e.broker_error_codes)
             if e.needs_multi_stage_engine and "code" not in failure:
                 failure = _WRONG_ENGINE
+            elif not failure and not {200, 450, 500, 1000}.isdisjoint(
+                e.broker_error_codes
+            ):
+                # Ambiguous execution errors in a successful HTTP response.
+                failure = {"recovery_steps": _CHECK_THE_SQL}
             details |= failure
             if e.broker_error_codes:
                 details["broker_error_codes"] = e.broker_error_codes

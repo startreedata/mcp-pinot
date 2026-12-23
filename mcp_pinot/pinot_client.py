@@ -22,7 +22,13 @@ from .models import (
     QueryExecutionResult,
     ReadQueryOptions,
 )
-from .sql_text import bound_rows, read_statement, referenced_tables
+from .query_shape import (
+    group_trimming,
+    ignores_offset,
+    mixes_up_groups,
+    returns_one_row,
+)
+from .sql_text import BoundedQuery, bound_rows, read_statement, referenced_tables
 
 logger = get_logger()
 
@@ -583,6 +589,9 @@ class PinotClient:
                 # Pinot 1.6 and later refuse options written in the SQL itself.
                 "sqlOptionsMode=REJECT",
             ]
+            if mixes_up_groups(bounded.select):
+                # This turns off the merge that does it.
+                options.append("sortAggregateLimitThreshold=1")
             if multi_stage or overrides.use_multi_stage_engine is not None:
                 options.append(f"useMultistageEngine={str(multi_stage).lower()}")
             if overrides.auto_rewrite_aggregation_type is not None:
@@ -613,19 +622,22 @@ class PinotClient:
                 ) from exc
         if deadline is not None and time.monotonic() >= deadline:
             raise requests.Timeout("Query budget expired before response validation.")
-        result = self._project_native_result(native, request_id, bounded.row_limit)
+        result = self._project_native_result(native, request_id, bounded, multi_stage)
         if deadline is not None and time.monotonic() >= deadline:
             raise requests.Timeout("Query budget expired during response validation.")
         return result
 
     @staticmethod
     def _project_native_result(
-        native: NativeQueryResult, request_id: str, row_bound: int
+        native: NativeQueryResult,
+        request_id: str,
+        bounded: BoundedQuery,
+        multi_stage: bool,
     ) -> QueryExecutionResult:
         """Project SDK evidence into a bounded, payload-safe MCP response."""
         if native.exceptions:
             raise PinotBrokerQueryError(native.exceptions)
-        if len(native.rows) > row_bound:
+        if len(native.rows) > bounded.row_limit:
             raise ValueError("Pinot exceeded the bounded query row limit.")
         if len(set(native.columns)) != len(native.columns):
             raise ValueError("Use unique SQL column aliases for the MCP row objects.")
@@ -650,6 +662,11 @@ class PinotClient:
                         "Pinot returned malformed query execution evidence."
                     )
                 statistics[key] = value
+        trimming = None if multi_stage else group_trimming(bounded.select)
+        if native.query_statistics.get("groupsTrimmed") is True and (
+            multi_stage or trimming
+        ):
+            trimming = "reported"
         return QueryExecutionResult(
             columns=native.columns,
             rows=[dict(zip(native.columns, row, strict=True)) for row in native.rows],
@@ -664,10 +681,13 @@ class PinotClient:
                 execution_limit_reached=metadata.execution_limit_reached,
                 execution_limit_flags=metadata.execution_limit_flags,
                 early_termination_reasons=safe_reasons,
-                row_limit_reached=len(native.rows) >= row_bound,
+                row_limit_reached=len(native.rows) >= bounded.row_limit,
                 native_stats=statistics,
                 unknown_reasons=metadata.unknown_reasons,
             ),
+            single_row=bounded.row_limit > 0 and returns_one_row(bounded.select),
+            offset_ignored=not multi_stage and ignores_offset(bounded.select),
+            group_trimming=trimming,
         )
 
     def execute_query(

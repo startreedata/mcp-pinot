@@ -162,6 +162,14 @@ QueryEarlyTerminationReason = Literal[
 ]
 
 
+# How groups that Pinot dropped can have changed an answer: it reported dropping some;
+# each server stopped at the LIMIT; the order depends on totals; or HAVING or GAPFILL
+# came after.
+GroupTrimming = Literal[
+    "reported", "unordered", "by_value", "before_having", "before_gapfill"
+]
+
+
 class QueryExecutionMetadata(BaseModel):
     """Native execution evidence, independently of paging or dataset coverage."""
 
@@ -198,11 +206,73 @@ class QueryExecutionResult(BaseModel):
     columns: list[str] = Field(default_factory=list)
     rows: list[dict[str, Any]] = Field(default_factory=list)
     metadata: QueryExecutionMetadata = Field(default_factory=QueryExecutionMetadata)
+    single_row: bool = Field(
+        default=False,
+        description="The SQL is an aggregation without GROUP BY, which has one row.",
+    )
+    offset_ignored: bool = Field(
+        default=False,
+        description="The SQL has an OFFSET that the single-stage engine ignores.",
+    )
+    group_trimming: GroupTrimming | None = Field(
+        default=None,
+        description="How groups that Pinot dropped can have changed the rows.",
+    )
+
+
+class QueryVerdict(BaseModel):
+    """Whether a page of rows is the whole answer to its query."""
+
+    status: Literal["complete", "truncated", "partial", "unknown"] = Field(
+        default="unknown",
+        description=(
+            "complete: Pinot finished the query and no rows follow this page. "
+            "truncated: more rows exist or can exist; if totals can be wrong too, "
+            "next_step says so. "
+            "partial: rows can be missing and totals can be wrong. "
+            "unknown: the response does not show whether the answer is whole."
+        ),
+    )
+    reason: (
+        Literal[
+            "MORE_ROWS",
+            "QUERY_LIMIT_REACHED",
+            "EXECUTION_LIMIT_REACHED",
+            "SERVERS_MISSING",
+            "PARTIAL_RESPONSE",
+            "OFFSET_IGNORED",
+            "GROUP_TRIMMING",
+            "EVIDENCE_MISSING",
+        ]
+        | None
+    ) = Field(
+        default="EVIDENCE_MISSING",
+        description="Why the status is not complete; null when it is.",
+    )
+    summary: str = Field(
+        default="Pinot did not report whether it finished the query.",
+        description="The verdict in one sentence.",
+    )
+    next_step: str | None = Field(
+        default=(
+            "Do not present these rows as the full answer; "
+            "metadata.unknown_reasons lists what is missing."
+        ),
+        description="What to do about it, or null when there is nothing to do.",
+    )
 
 
 class QueryResult(BaseModel):
     """A page of rows produced by a read-only SQL query."""
 
+    verdict: QueryVerdict = Field(
+        default_factory=QueryVerdict,
+        description=(
+            "Read this first: whether these rows are the whole answer to the query, "
+            "and what to do when they are not. It covers this query, not whether the "
+            "table holds all of the data."
+        ),
+    )
     columns: list[str] = Field(
         default_factory=list, description="Column names, in result order."
     )
@@ -223,7 +293,10 @@ class QueryResult(BaseModel):
     )
     truncated: bool = Field(
         default=False,
-        description="True when the server-enforced fetch bound truncated the result.",
+        description=(
+            "True when the server's own fetch bound cut the result. A LIMIT in the SQL "
+            "does not count here, but it does in verdict."
+        ),
     )
     metadata: QueryExecutionMetadata = Field(
         default_factory=QueryExecutionMetadata,

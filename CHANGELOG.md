@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `read_query` no longer repairs text that Pinot does not accept, such as a no-break
   space between words, an unclosed `/*`, or `LIMIT 1_000`. The error says what is wrong.
 
+### Added
+- `read_query` results start with a `verdict`: whether the rows are the whole answer
+  to the query (`complete`, `truncated`, `partial`, or `unknown`), why, and what to do
+  next. It also covers two cases that Pinot does not always report: `GROUP BY` queries
+  whose totals can be wrong because servers dropped groups, and an `OFFSET` that the
+  single-stage engine ignored. Existing fields keep their meaning.
+
 ### Changed
 - Added support for pinotdb 10.x while retaining support for 9.2.1 and later
   9.x releases. Broker queries with pinotdb 10 use httpx2 and the system CA
@@ -38,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `CROSS APPLY`.
 - `%%` and `%(` in a string literal reach Pinot unchanged. `%%` used to arrive as `%`,
   and `%(` failed before the query was sent.
+- Totals are right when `read_query` groups by two or more expressions, such as
+  `MONTH(ts), DAY(ts)`, and orders by all of them. Pinot 1.5.0 to 1.6.1 can mix up
+  those groups ([apache/pinot#19663](https://github.com/apache/pinot/pull/19663)), so
+  these queries are sent with an option that avoids it.
 - `read_query` accepts the functions `REPLACE` and `TRUNCATE`, which it used to refuse
   as keywords.
 

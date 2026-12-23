@@ -113,8 +113,28 @@ Higher group limits can increase Pinot's memory usage, even when the SQL
 
 ## Query execution evidence
 
-`read_query` returns the existing page fields plus `metadata`. For example,
-`{"query":"SELECT service, count(*) FROM events GROUP BY service","limit":20}`
+`read_query` returns a `verdict` before the rows. It says whether they are the whole
+answer to the query, and `next_step` says what to do when they are not:
+
+| `status` | Meaning | `reason` |
+|----------|---------|----------|
+| `complete` | Pinot finished the query and no rows follow this page. | `null` |
+| `truncated` | More rows exist or can exist. If totals can be wrong too, `next_step` says so. | `MORE_ROWS`, `QUERY_LIMIT_REACHED` |
+| `partial` | Rows can be missing and totals can be wrong. | `EXECUTION_LIMIT_REACHED`, `SERVERS_MISSING`, `PARTIAL_RESPONSE`, `OFFSET_IGNORED`, `GROUP_TRIMMING` |
+| `unknown` | The response does not show whether the answer is whole. | `EVIDENCE_MISSING`, `GROUP_TRIMMING` |
+
+`OFFSET_IGNORED` is about an `OFFSET` in the SQL, which the single-stage engine often
+ignores. Use the tool's own `offset` to page.
+
+`GROUP_TRIMMING` is mostly about `GROUP BY` on the single-stage engine, where each
+server can drop groups before the broker adds up their totals. Pinot does not always
+report that, so the verdict also looks at the query. Totals are right with `ORDER BY`
+on all of the `GROUP BY` columns. They can be wrong without `ORDER BY`, with
+`GAPFILL`, and when more than 5,000 groups are sorted by a total or filtered with
+`HAVING`.
+
+The evidence behind the verdict is in `metadata`. For example,
+`{"query":"SELECT service, count(*) FROM events GROUP BY service ORDER BY service","limit":20}`
 returns `metadata.completeness` as `complete`, `partial`, or `unknown`, along with
 native server counts, query ID, query SHA-256, and bounded execution statistics.
 Missing `resultTable` or required execution flags remains `unknown`. A partial
@@ -129,6 +149,12 @@ lowers it to what the page needs. Functions from other databases are not transla
 so use the names that Pinot has, such as `COALESCE` instead of `IFNULL`. The check that
 the statement is one `SELECT` does not know every form that Pinot accepts, and its
 error says where it stopped.
+
+A `complete` verdict is about missing rows and groups, not about SQL that Pinot reads
+in its own way. For example, `COUNT(CASE WHEN x THEN 1 END)` counts every row on the
+single-stage engine. The description of `read_query` warns about the common cases. When
+a query groups by two or more expressions, the server also adds the query option
+`sortAggregateLimitThreshold`, because Pinot 1.5.0 to 1.6.1 can mix up those groups.
 
 The MCP query path uses `pinotdb>=9.2.1` for the HTTP session and for decoding.
 The SDK exposes full structured `query_statistics`;
@@ -190,7 +216,7 @@ host does not automatically surface protocol metadata.
 and validation; `admitted=false` means that pipeline never started. `duration_ms`
 covers the server's tool invocation, including admission checks, and excludes
 model reasoning and client delivery. `status` is `success` or `error` for the MCP
-outcome; for `read_query`, separately inspect `metadata.completeness`.
+outcome; for `read_query`, separately inspect `verdict`.
 
 An agent can use `queue_wait_ms` to identify MCP admission delay, then inspect
 `read_query`'s `metadata.native_stats.timeUsedMs` for Pinot's native query duration

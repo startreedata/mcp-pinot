@@ -391,6 +391,9 @@ class TestFastMCPServer:
         sc = result.structured_content
         assert sc["row_count"] == 2
         assert sc["total_rows"] == 3
+        assert next(iter(sc)) == "verdict"
+        assert sc["verdict"]["status"] == "partial"
+        assert sc["verdict"]["reason"] == "SERVERS_MISSING"
         assert sc["metadata"]["completeness"] == "partial"
         assert sc["metadata"]["servers_responded"] == 2
         assert sc["truncated"] is True
@@ -401,6 +404,27 @@ class TestFastMCPServer:
             application_name="mcp-pinot",
             request_id=ANY,
         )
+
+    @pytest.mark.asyncio
+    async def test_read_query_verdict_leads_to_the_next_page(self, mock_pinot_client):
+        mock_pinot_client.execute_query_with_metadata.return_value = (
+            QueryExecutionResult(
+                columns=["n"],
+                rows=[{"n": 1}, {"n": 2}, {"n": 3}],
+                metadata=QueryExecutionMetadata(
+                    completeness="complete", row_limit_reached=True
+                ),
+            )
+        )
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "read_query", {"query": "SELECT n FROM t", "limit": 1, "offset": 1}
+            )
+
+        verdict = result.structured_content["verdict"]
+        assert verdict["status"] == "truncated"
+        assert verdict["reason"] == "MORE_ROWS"
+        assert "offset 2" in verdict["next_step"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

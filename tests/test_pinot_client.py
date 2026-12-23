@@ -1835,6 +1835,96 @@ class TestQueryExecutionEvidence:
         assert sent == f"{query} LIMIT 5"
         assert result.metadata.query_sha256 == hashlib.sha256(sent.encode()).hexdigest()
 
+    @pytest.mark.parametrize(
+        ("query", "rows", "single_row"),
+        [
+            ("SELECT COUNT(*) FROM test_table LIMIT 1", [[7]], True),
+            ("SELECT COUNT(*) FROM test_table LIMIT 0", [], False),
+            ("SELECT id FROM test_table LIMIT 1", [[7]], False),
+        ],
+    )
+    def test_result_says_whether_the_query_has_one_row(
+        self, mock_pinot_config, native_query_response, query, rows, single_row
+    ):
+        native_query_response["resultTable"]["rows"] = rows
+
+        result = PinotClient(mock_pinot_config).execute_query_with_metadata(query)
+
+        assert result.metadata.row_limit_reached is True
+        assert result.single_row is single_row
+
+    @pytest.mark.parametrize(
+        ("query", "multi_stage", "groups_trimmed", "trimming"),
+        [
+            ("SELECT COUNT(*) FROM test_table GROUP BY id", False, False, "unordered"),
+            ("SELECT COUNT(*) FROM test_table GROUP BY id", False, True, "reported"),
+            ("SELECT COUNT(*) FROM test_table GROUP BY id", True, False, None),
+            ("SELECT COUNT(*) FROM test_table GROUP BY id", True, True, "reported"),
+            # Pinot also reports groups that could not have reached the result.
+            ("SELECT id FROM test_table GROUP BY id ORDER BY id", False, True, None),
+        ],
+    )
+    def test_result_says_how_groups_can_have_been_dropped(
+        self,
+        mock_pinot_config,
+        native_query_response,
+        query,
+        multi_stage,
+        groups_trimmed,
+        trimming,
+    ):
+        mock_pinot_config.use_msqe = multi_stage
+        native_query_response["groupsTrimmed"] = groups_trimmed
+
+        result = PinotClient(mock_pinot_config).execute_query_with_metadata(query)
+
+        assert result.group_trimming == trimming
+
+    @pytest.mark.parametrize(
+        ("server_default", "override", "ignored"),
+        [
+            (False, None, True),
+            (True, None, False),
+            (True, False, True),
+            (False, True, False),
+        ],
+    )
+    def test_result_says_whether_the_engine_ignored_the_offset(
+        self,
+        mock_pinot_config,
+        native_query_response,
+        server_default,
+        override,
+        ignored,
+    ):
+        mock_pinot_config.use_msqe = server_default
+
+        result = PinotClient(mock_pinot_config).execute_query_with_metadata(
+            "SELECT id FROM test_table GROUP BY id ORDER BY id LIMIT 5 OFFSET 5",
+            query_options=ReadQueryOptions(use_multi_stage_engine=override),
+        )
+
+        assert result.offset_ignored is ignored
+
+    @pytest.mark.parametrize("multi_stage", [False, True])
+    def test_groups_that_pinot_can_mix_up_need_an_option(
+        self, mock_pinot_config, mock_native_http, native_query_response, multi_stage
+    ):
+        mock_pinot_config.use_msqe = multi_stage
+        client = PinotClient(mock_pinot_config)
+        for query in (
+            "SELECT COUNT(*) AS id FROM test_table GROUP BY a, DAY(b)",
+            "SELECT COUNT(*) AS id FROM test_table GROUP BY MONTH(b), DAY(b)",
+        ):
+            client.execute_query_with_metadata(query)
+
+        one_expression, two_expressions = (
+            json.loads(request.content)["queryOptions"].split(";")
+            for request in mock_native_http.requests
+        )
+        assert "sortAggregateLimitThreshold=1" not in one_expression
+        assert "sortAggregateLimitThreshold=1" in two_expressions
+
     def test_query_options_override_only_the_current_request(
         self, mock_pinot_config, mock_native_http, native_query_response
     ):

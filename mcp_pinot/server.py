@@ -92,6 +92,7 @@ from mcp_pinot.pinot_client import (
     validate_pinot_path_component,
 )
 from mcp_pinot.prompts import PROMPT_TEMPLATE
+from mcp_pinot.verdict import judge_page
 
 logger = get_logger()
 
@@ -1162,7 +1163,10 @@ def read_query(
     offset: Annotated[
         int,
         Field(
-            description="Zero-based row offset for pagination.",
+            description=(
+                "Zero-based row offset for pagination. Use it instead of OFFSET in the "
+                "SQL, which the single-stage engine often ignores."
+            ),
             ge=0,
             le=_MAX_QUERY_OFFSET,
         ),
@@ -1182,15 +1186,16 @@ def read_query(
     Results are paginated to keep responses small — use ``limit``/``offset`` and
     the ``has_more`` flag to page through large result sets.
 
-    Returns ``QueryResult`` with the page of rows, the column list, fetched row
-    count, a ``has_more`` flag, and native execution metadata. Missing native
-    metadata is unknown; complete execution does not establish dataset coverage.
+    Read ``verdict`` before the rows, also when there are none: it says whether they
+    are the whole answer to the query and what to do when they are not. The rest is
+    the page of rows, the column list, fetched row count, a ``has_more`` flag, and
+    the native execution metadata behind the verdict. A complete verdict does not
+    establish dataset coverage.
 
     Failure recovery:
     SQL/allow-list/permission failures require correcting the query or access;
     do not retry unchanged. A timeout or connection failure can be retried after
-    ``test_connection`` succeeds. Check ``metadata.completeness`` even for
-    zero rows; no response is promoted to healthy empty evidence.
+    ``test_connection`` succeeds.
     """
     fetch_bound = offset + limit + 1
     overrides = {"query_options": query_options} if query_options is not None else {}
@@ -1208,6 +1213,9 @@ def read_query(
     total = len(rows)
     page = rows[offset : offset + limit]
     return QueryResult(
+        verdict=judge_page(
+            execution, offset=offset, page_rows=len(page), max_offset=_MAX_QUERY_OFFSET
+        ),
         columns=execution.columns,
         rows=page,
         row_count=len(page),

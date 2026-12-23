@@ -113,6 +113,8 @@ A reliable exploration flow is:
 4. Use `get_table_size`, `list_segments`, or the segment metadata tools only when
    that level of operational detail is relevant.
 5. Call `read_query` with one read-only statement and a small page size.
+6. Read `verdict` before the rows. When its status is not `complete`, follow
+   `next_step` or tell the user what is missing.
 
 Example analytics statements:
 

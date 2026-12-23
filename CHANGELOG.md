@@ -42,9 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (new), and `PINOT_PERMISSION_DENIED`. The multi-stage engine does not say when a
   server is unavailable, so that stays `INVALID_INPUT`, with a step that tells it from
   a mistake in the SQL. HTTP 500 remains a retryable `PINOT_SERVER_ERROR` unless
-  Pinot identifies the failure with a specific error code or reports a SQL conversion
-  error or unsupported nested query. A query that needs the multi-stage engine now
-  gets an error that says so.
+  Pinot identifies the failure with a specific error code, cannot read a value, a type
+  or a time unit, or reports an unsupported nested query. A query that needs the
+  multi-stage engine now gets an error that says so, also when Pinot answers it with the
+  result of its subquery.
 - `read_query` gives Pinot slightly less time than the HTTP request has, so that Pinot
   can report a timeout itself.
 

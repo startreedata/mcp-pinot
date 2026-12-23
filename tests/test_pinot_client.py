@@ -76,6 +76,7 @@ def mock_native_http(monkeypatch, broker_http):
         setup_hook=None,
         status=200,
         text=None,
+        headers=None,
         payload={
             "resultTable": {
                 "dataSchema": {
@@ -93,7 +94,9 @@ def mock_native_http(monkeypatch, broker_http):
         if state.error is not None:
             raise state.error
         if state.text is not None:
-            return broker_http.Response(state.status, text=state.text)
+            return broker_http.Response(
+                state.status, text=state.text, headers=state.headers
+            )
         return broker_http.Response(state.status, json=state.payload)
 
     class NativeTestClient(original_client):
@@ -1976,6 +1979,8 @@ class TestQueryExecutionEvidence:
     ):
         mock_native_http.status = 500
         mock_native_http.text = "Nested query is not supported without gapfill"
+        # Python cannot decode the body with this charset.
+        mock_native_http.headers = {"Content-Type": "text/plain; charset=utf-16"}
         query = "SELECT COUNT(*) FROM (SELECT id FROM test_table GROUP BY id)"
         client = PinotClient(mock_pinot_config)
 
@@ -2005,6 +2010,43 @@ class TestQueryExecutionEvidence:
             PinotClient(mock_pinot_config).execute_query_with_metadata(query)
         assert error.value.response.text == body
         assert len(mock_native_http.requests) == 1
+
+    @pytest.mark.parametrize(
+        ("query", "multi_stage", "statistics", "answered"),
+        [
+            ("SELECT COUNT(*) FROM (SELECT DISTINCT id FROM t)", False, {}, False),
+            (
+                "SELECT COUNT(*) FROM (SELECT DISTINCT id FROM t)",
+                False,
+                # Only the multi-stage engine sends these.
+                {"stageStats": {}},
+                True,
+            ),
+            ("SELECT COUNT(*) FROM (SELECT DISTINCT id FROM t)", True, {}, True),
+            ("SELECT id FROM (SELECT GAPFILL(id, 1) AS id FROM t)", False, {}, True),
+        ],
+    )
+    def test_result_of_a_subquery_is_not_the_answer(
+        self,
+        mock_pinot_config,
+        native_query_response,
+        query,
+        multi_stage,
+        statistics,
+        answered,
+    ):
+        mock_pinot_config.use_msqe = multi_stage
+        # Pinot says this without an error if no segment can have matching rows.
+        native_query_response["resultTable"]["rows"] = []
+        native_query_response |= statistics
+        client = PinotClient(mock_pinot_config)
+
+        if answered:
+            assert client.execute_query_with_metadata(query).rows == []
+        else:
+            with pytest.raises(PinotBrokerQueryError) as error:
+                client.execute_query_with_metadata(query)
+            assert error.value.needs_multi_stage_engine is True
 
     def test_query_options_override_only_the_current_request(
         self, mock_pinot_config, mock_native_http, native_query_response

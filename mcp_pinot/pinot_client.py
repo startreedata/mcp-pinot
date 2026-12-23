@@ -632,8 +632,8 @@ class PinotClient:
                 response.status_code == 500
                 and not multi_stage
                 and needs_multi_stage(bounded.select)
-                and response.text.strip()
-                == "Nested query is not supported without gapfill"
+                and response.content.strip()
+                == b"Nested query is not supported without gapfill"
             ):
                 raise PinotBrokerQueryError([], needs_multi_stage_engine=True)
             response.raise_for_status()
@@ -672,6 +672,14 @@ class PinotClient:
             raise PinotBrokerQueryError(
                 native.exceptions, needs_multi_stage_engine=wrong_engine
             )
+        if (
+            not multi_stage
+            and needs_multi_stage(bounded.select)
+            and "stageStats" not in native.query_statistics
+        ):
+            # If no segment can have matching rows, the single-stage engine returns the
+            # result of the subquery instead of its usual error.
+            raise PinotBrokerQueryError([], needs_multi_stage_engine=True)
         if len(native.rows) > bounded.row_limit:
             raise ValueError("Pinot exceeded the bounded query row limit.")
         if len(set(native.columns)) != len(native.columns):

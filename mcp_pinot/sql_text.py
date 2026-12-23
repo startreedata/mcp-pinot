@@ -404,7 +404,10 @@ def _follows_its_cte(table: exp.Table) -> bool:
         ctes: Sequence[exp.Expr] = []
         if isinstance(parent, exp.With):
             ctes = parent.expressions[: child.index]
-        elif isinstance(parent, exp.Query) and not isinstance(child, exp.With):
+        elif isinstance(parent, exp.Select) and not isinstance(child, exp.With):
+            ctes = parent.ctes
+        elif isinstance(parent, exp.Query) and child.arg_key in {"this", "expression"}:
+            # The clauses after a query in parentheses are not part of that query.
             ctes = parent.ctes
         if any(cte.alias == table.name for cte in ctes):
             return True

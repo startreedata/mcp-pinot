@@ -269,6 +269,12 @@ def test_refusal_never_quotes_a_limit_the_caller_did_not_write():
             "SELECT a FROM c WHERE a IN (WITH c AS (SELECT 1 AS a) SELECT a FROM c)",
             {"c"},
         ),
+        ("SELECT a FROM t WHERE a IN (WITH c AS (SELECT 1) (SELECT * FROM c))", {"t"}),
+        (
+            "SELECT * FROM (WITH c AS (SELECT a FROM t) SELECT a FROM c "
+            "UNION ALL SELECT a FROM c) x",
+            {"t"},
+        ),
         ("WITH c(a) AS (VALUES (1), (2)) SELECT a FROM c", set()),
         ("SELECT a FROM (VALUES (1)) AS c(a) UNION ALL VALUES (2)", set()),
     ],

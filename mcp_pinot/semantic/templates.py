@@ -7,7 +7,7 @@ each slot takes literals that the server wrote.
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, product
-from math import isfinite, nan
+from math import copysign, inf, isfinite, nan, nextafter, sqrt
 import re
 
 from sqlglot import exp
@@ -484,11 +484,47 @@ def _crossings(
         # copy can push a group of parameters over the sampling limit.
         if direct:
             continue
-        # Two points determine a line. With decimals, a 4 can come out as
-        # 4.000000000000001.
-        for one, other in zip(gaps(0.0), gaps(1.0), strict=True):
-            if one != other and isfinite(turn := one / (one - other)):
-                yield round(turn, 9)
+        if len(places) == 1:
+            # With decimals, a 4 can come out as 4.000000000000001.
+            for zero, one in zip(gaps(0.0), gaps(1.0), strict=True):
+                if zero != one and isfinite(turn := zero / (zero - one)):
+                    yield turn
+                    yield round(turn, 9)
+            continue
+
+        # A slot can occur on both sides of a multiplication. A third
+        # evaluation distinguishes x * x from x, even for negative x.
+        for left, zero, right in zip(gaps(-1.0), gaps(0.0), gaps(1.0), strict=True):
+            for turn in _roots((left + right) / 2 - zero, (right - left) / 2, zero):
+                if isfinite(turn):
+                    yield turn
+                    yield round(turn, 9)
+        if len(places) > 2:
+            # Higher powers need not follow the fitted curve. Keep samples
+            # immediately on both sides of nonzero constants, as before.
+            for part in test.find_all(exp.Literal):
+                value = literal_value(part)
+                if isinstance(value, float) and value:
+                    for point in (value, -value):
+                        yield point
+                        for direction in (-inf, inf):
+                            if isfinite(near := nextafter(point, direction)):
+                                yield near
+
+
+def _roots(a: float, b: float, c: float) -> Iterator[float]:
+    """Find where a quadratic or linear gap a*x*x + b*x + c is zero."""
+    if not a:
+        if b:
+            yield -c / b
+        return
+    discriminant = b * b - 4 * a * c
+    if discriminant >= 0:
+        # Avoid subtracting nearly equal values for the smaller root.
+        q = -0.5 * (b + copysign(sqrt(discriminant), b))
+        yield q / a
+        if q:
+            yield c / q
 
 
 def _gaps(test: exp.Expr) -> Iterator[float]:

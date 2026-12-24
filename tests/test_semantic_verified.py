@@ -2521,6 +2521,14 @@ UP_TO_9 = {"type": "number", "minimum": 0, "maximum": 9}
             False,
         ),
         ('({{x}} * 0.9 <> 4.5 OR "amount" < 3)', UP_TO_9, False),
+        ('({{x}} * 10 <> 12.345678901 OR "amount" < 3)', UP_TO_9, False),
+        ('({{x}} * {{x}} <> 4 OR "amount" < 3)', UP_TO_9, False),
+        ('({{x}} * {{x}} - 6 * {{x}} <> -9 OR "amount" < 3)', UP_TO_9, False),
+        (
+            '{{x}} * {{x}} * {{x}} > 1 AND {{x}} * {{x}} * {{x}} < 4 AND "amount" < 3',
+            UP_TO_9,
+            False,
+        ),
         ('({{x}} <> 5 OR "amount" < 3)', UP_TO_9 | {"type": "integer"}, False),
         # No caller gives a number so small that 0.01 of it is 0.
         ('({{x}} = 0 OR "amount" >= {{x}} * 0.01)', UP_TO_9, True),
@@ -2573,6 +2581,27 @@ def test_sql_has_to_be_right_for_every_value_of_a_parameter(
     value = "2026-11-05" if "stamp" in rule else 5
     answer = run(serve(small, model), parameters=dict.fromkeys(names, value))
     assert (answer["status"] == "refused") != is_right
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "value", "safe"),
+    [(0, 9, 1.5, False), (-9, 0, -1.5, False), (2, 9, 2, True)],
+)
+def test_a_squared_parameter_can_admit_missing_values(small, low, high, value, safe):
+    # The only unsafe intervals are (-2, -1) and (1, 2).
+    rule = '{{x}} * {{x}} > 1 AND {{x}} * {{x}} < 4 AND "amount" < 3'
+    query = counting(rule, type="number", minimum=low, maximum=high)
+    model = asking(query)
+    errors = [line for line in validate(small, model) if line.startswith("error")]
+    rows = [{"ts": FIRST, "amount": None, "is_bot": False}, {"ts": LAST}]
+    result = run(serve(holding(rows), model), parameters={"x": value})
+    if safe:
+        assert not errors
+        assert result["rows"] == [[0]]
+    else:
+        assert result["status"] == "refused"
+        [error] = errors
+        assert "The condition on amount would also let rows without a value in" in error
 
 
 IS_LARGE = 'CASE WHEN "amount" >= {{x}} THEN 1 ELSE 0 END'

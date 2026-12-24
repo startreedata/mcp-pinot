@@ -277,6 +277,18 @@ def test_refusal_never_quotes_a_limit_the_caller_did_not_write():
         ),
         ("WITH c(a) AS (VALUES (1), (2)) SELECT a FROM c", set()),
         ("SELECT a FROM (VALUES (1)) AS c(a) UNION ALL VALUES (2)", set()),
+        # Column lists on aliases can look like function calls.
+        ("SELECT a FROM (VALUES (1)) AS lookup(a)", set()),
+        (
+            'WITH c AS (SELECT a, b FROM t), "in_subquery"(x, y) AS '
+            '(SELECT a, b FROM c) SELECT x FROM "in_subquery"',
+            {"t"},
+        ),
+        (
+            "WITH lookup(id) AS (SELECT id FROM events) "
+            "SELECT lookup('users', 'name', 'id', id) FROM lookup",
+            {"events", "default.users"},
+        ),
     ],
 )
 def test_every_table_is_found(query, tables):

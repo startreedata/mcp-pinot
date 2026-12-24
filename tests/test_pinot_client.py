@@ -1266,6 +1266,15 @@ class TestPinotClient:
 
         assert result == ["database.schema.table_name"]
 
+    def test_lookup_uses_default_database_for_unqualified_names(
+        self, mock_pinot_config
+    ):
+        mock_pinot_config.database = "analytics"
+        pinot = PinotClient(mock_pinot_config)
+        query = "SELECT LOOKUP('users', 'name', 'id', id) FROM analytics.events"
+
+        assert pinot._extract_sql_table_names(query) == ["default.users", "events"]
+
     @pytest.mark.parametrize(
         "database,source,pattern,allowed",
         [
@@ -2204,8 +2213,11 @@ class TestQueryExecutionEvidence:
             "SELECT id FROM other.allowed_table",
             "SELECT LOOKUP('private_table', 'name', 'id', id) FROM allowed_table",
             "SELECT LOOKUP(name, 'name', 'id', id) FROM allowed_table",
-            "SELECT id FROM allowed_table "
-            "WHERE IN_SUBQUERY(id, 'SELECT ID_SET(id) FROM private_table') = 1",
+            pytest.param(
+                "SELECT id FROM allowed_table "
+                "WHERE IN_SUBQUERY(id, 'SELECT ID_SET(id) FROM private_table') = 1",
+                id="excluded-subquery-table",
+            ),
             "DROP TABLE allowed_table",
             "SELECT id FROM allowed_table; SELECT 1",
             "SELECT id FROM allowed_table OPTION(timeoutMs=600000)",
@@ -2224,11 +2236,16 @@ class TestQueryExecutionEvidence:
 
     @pytest.mark.parametrize("included_tables", [None, ["events", "users"]])
     @pytest.mark.parametrize(
-        "query",
+        ("query", "multi_stage"),
         [
-            "SELECT LOOKUP('users', 'name', 'id', id) FROM events",
-            "SELECT id FROM events "
-            "WHERE IN_SUBQUERY(id, 'SELECT ID_SET(id) FROM users') = 1",
+            ("WITH lookup(a) AS (VALUES (1)) SELECT a FROM lookup", True),
+            ("SELECT LOOKUP('users', 'name', 'id', id) FROM events", False),
+            pytest.param(
+                "SELECT id FROM events "
+                "WHERE IN_SUBQUERY(id, 'SELECT ID_SET(id) FROM users') = 1",
+                False,
+                id="included-subquery-table",
+            ),
         ],
     )
     def test_query_with_allowed_tables_is_sent_as_written(
@@ -2238,8 +2255,10 @@ class TestQueryExecutionEvidence:
         native_query_response,
         included_tables,
         query,
+        multi_stage,
     ):
         mock_pinot_config.included_tables = included_tables
+        mock_pinot_config.use_msqe = multi_stage
 
         PinotClient(mock_pinot_config).execute_query_with_metadata(query, max_rows=7)
 

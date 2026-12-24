@@ -441,9 +441,9 @@ When filtering is enabled, SQL queries are checked before execution:
 
 - **Supported SQL Features**: FROM clauses, JOIN clauses (INNER, LEFT, RIGHT, OUTER, CROSS), subqueries, CTEs (WITH), and comma-separated table lists
 - **Quoted Identifiers**: Supports double-quoted (`"table name"`) table names
-- **Databases**: A table of another database only matches a pattern that covers the database too, such as `other.events`, `other.*` or `*`. The server's own database (`PINOT_DATABASE`, or Pinot's `default`) can be left out
-- **Function Arguments**: Tables that functions such as `LOOKUP` and `IN_SUBQUERY` read are checked too. These functions need their table name or query as a plain string
-- **Comments**: Removes SQL comments before checking
+- **Databases** — For the server's own database (`PINOT_DATABASE`, or `default` if unset), a pattern like `events` matches both bare and qualified table names. For another database, match the full name with a pattern like `other.events`, `other.*` or `*`.
+- **Function arguments** — The filter also checks tables read by functions such as `LOOKUP` and `IN_SUBQUERY`. Pass the table name or query as a single-quoted string. The filter treats `LOOKUP('users', ...)` as a reference to `default.users` even when `PINOT_DATABASE` names a different database.
+- **Comments and options** — The server removes comments from the outer SQL before checking it. Omit comments and `OPTION(...)` from queries and filters passed as strings.
 
 **Example filtered query:**
 ```sql

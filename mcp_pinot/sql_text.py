@@ -250,7 +250,7 @@ def referenced_tables(sql: str) -> set[str]:
         for lateral in tree.find_all(exp.Lateral)
         if not isinstance(lateral.this, exp.DerivedTable)
     )
-    return names | _tables_in_arguments(sql)
+    return names | _tables_in_arguments(sql, tree.find_all(exp.TableAlias))
 
 
 def _tokens(sql: str) -> Iterator[re.Match[str]]:
@@ -280,11 +280,20 @@ def _words(sql: str) -> Iterator[tuple[str, int, int]]:
             yield token[0].upper(), token.end(), depth
 
 
-def _calls(sql: str) -> list[tuple[str, list[list[re.Match[str]]]]]:
+def _calls(
+    sql: str, aliases: Iterable[exp.TableAlias]
+) -> list[tuple[str, list[list[re.Match[str]]]]]:
     """List every function call: its name, and the tokens of each argument.
 
     Tokens inside further brackets are left out, except for the opening bracket.
     """
+    # WITH lookup(a) declares a column list. Exclude that occurrence only,
+    # since the same query can also call lookup(...).
+    alias_starts = {
+        alias.this.meta.get("start")
+        for alias in aliases
+        if alias.columns and isinstance(alias.this, exp.Identifier)
+    }
     calls = []
     groups: list[list[list[re.Match[str]]]] = [[[]]]
     name = ""
@@ -301,7 +310,11 @@ def _calls(sql: str) -> list[tuple[str, list[list[re.Match[str]]]]]:
             groups.append([[]])
             if name and token[0] == "(":
                 calls.append((name, groups[-1]))
-        name = token[0] if token.lastgroup in {"word", "name"} else ""
+        name = (
+            token[0]
+            if token.lastgroup in {"word", "name"} and token.start() not in alias_starts
+            else ""
+        )
     return calls
 
 
@@ -345,10 +358,10 @@ def _full_name(source: exp.Expr) -> str:
     return ".".join(part.name for part in parts) if source.name else ""
 
 
-def _tables_in_arguments(sql: str) -> set[str]:
+def _tables_in_arguments(sql: str, aliases: Iterable[exp.TableAlias] = ()) -> set[str]:
     """Return the tables that functions in ``sql`` read through text arguments."""
     names: set[str] = set()
-    for function, arguments in _calls(sql):
+    for function, arguments in _calls(sql, aliases):
         try:
             names |= _tables_in_call(function, arguments)
         except ValueError as error:

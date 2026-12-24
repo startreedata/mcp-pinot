@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has to change.
 - `read_query` no longer repairs text that Pinot does not accept, such as a no-break
   space between words, an unclosed `/*`, or `LIMIT 1_000`. The error says what is wrong.
+- On a server with a table filter, `read_query` compares the database of a table too.
+  To allow a table of another database, include the database in the pattern:
+  `other.events` instead of `events`. It can be left out for the server's own database
+  (`PINOT_DATABASE`, or Pinot's `default`).
+- On a server with a table filter, the tables that functions such as `LOOKUP` and
+  `IN_SUBQUERY` read have to be in it too. These functions need their table name or
+  query as a plain string.
 
 ### Added
 - `read_query` results start with a `verdict`: whether the rows are the whole answer

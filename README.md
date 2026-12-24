@@ -399,7 +399,7 @@ When table filtering is enabled, **all table operations** are filtered to show o
 Table filtering applies across **all MCP operations**:
 
 1. **Table Listing** - Only configured tables appear in table lists
-2. **Query Execution** - SQL queries are checked to ensure all referenced tables (in FROM, JOIN, subqueries, CTEs, etc.) match the configured patterns
+2. **Query Execution** - SQL queries are checked to ensure all referenced tables (in FROM, JOIN, subqueries, CTEs, function arguments, etc.) match the configured patterns
 3. **Table Operations** - Direct table access operations filter by table name:
    - Get table details, size, and metadata
    - Get table segments and segment metadata
@@ -441,8 +441,9 @@ When filtering is enabled, SQL queries are checked before execution:
 
 - **Supported SQL Features**: FROM clauses, JOIN clauses (INNER, LEFT, RIGHT, OUTER, CROSS), subqueries, CTEs (WITH), and comma-separated table lists
 - **Quoted Identifiers**: Supports double-quoted (`"table name"`) table names
-- **Schema Prefixes**: Handles schema-qualified table names (e.g., `database.schema.table`)
-- **Comments**: Removes SQL comments before checking
+- **Databases** — For the server's own database (`PINOT_DATABASE`, or `default` if unset), a pattern like `events` matches both bare and qualified table names. For another database, match the full name with a pattern like `other.events`, `other.*` or `*`.
+- **Function arguments** — The filter also checks tables read by functions such as `LOOKUP` and `IN_SUBQUERY`. Pass the table name or query as a single-quoted string. The filter treats `LOOKUP('users', ...)` as a reference to `default.users` even when `PINOT_DATABASE` names a different database.
+- **Comments and options** — The server removes comments from the outer SQL before checking it. Omit comments and `OPTION(...)` from queries and filters passed as strings.
 
 **Example filtered query:**
 ```sql

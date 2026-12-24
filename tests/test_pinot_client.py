@@ -1203,7 +1203,7 @@ class TestPinotClient:
             (
                 "WITH cte AS (SELECT * FROM allowed_table) "
                 'SELECT * FROM "observability"."cte"',
-                {"allowed_table", "cte"},
+                {"allowed_table", "observability.cte"},
             ),
             (
                 "WITH cte AS (SELECT * FROM allowed_table) SELECT * FROM cte "
@@ -1264,7 +1264,50 @@ class TestPinotClient:
 
         result = pinot._extract_sql_table_names(query)
 
-        assert "table_name" in result
+        assert result == ["database.schema.table_name"]
+
+    def test_lookup_uses_default_database_for_unqualified_names(
+        self, mock_pinot_config
+    ):
+        mock_pinot_config.database = "analytics"
+        pinot = PinotClient(mock_pinot_config)
+        query = "SELECT LOOKUP('users', 'name', 'id', id) FROM analytics.events"
+
+        assert pinot._extract_sql_table_names(query) == ["default.users", "events"]
+
+    @pytest.mark.parametrize(
+        "database,source,pattern,allowed",
+        [
+            ("", "events", "events", True),
+            ("", "default.events", "events", True),
+            ("", "events", "default.events", True),
+            ("", "other.events", "events", False),
+            ("", "other.events", "other.events", True),
+            ("", "other.events", "other.*", True),
+            ("", "other.events", "*", True),
+            ("", "prod_db.events", "prod_*", False),
+            ("", "prod_db.events", "prod_*.events", True),
+            ("db1", "events", "events", True),
+            ("db1", "db1.events", "events", True),
+            ("db1", "events", "db1.*", True),
+            ("db1", "events", "default.events", False),
+            ("db1", "default.events", "events", False),
+            ("db1", "default.events", "default.events", True),
+        ],
+    )
+    def test_table_filter_takes_the_database_into_account(
+        self, mock_pinot_config, database, source, pattern, allowed
+    ):
+        mock_pinot_config.database = database
+        mock_pinot_config.included_tables = [pattern]
+        pinot = PinotClient(mock_pinot_config)
+        query = f"SELECT id FROM {source}"  # noqa: S608
+
+        if allowed:
+            pinot._validate_table_access(query)
+        else:
+            with pytest.raises(ValueError, match="unauthorized tables"):
+                pinot._validate_table_access(query)
 
     def test_extract_table_names_removes_comments(self, mock_pinot_config):
         """Test that SQL comments are removed before extraction"""
@@ -1568,12 +1611,13 @@ class TestQueryExecutionEvidence:
         "table,allowed,complete",
         [
             ("events", "events", True),
-            ("observability.events", "events", True),
+            ("observability.events", "observability.events", True),
+            ("observability.events", "events", False),
             ("observability.events", "observability", False),
             ("checkout-events", "checkout-events", True),
             ("123events", "123events", True),
-            ("observability.checkout-events", "checkout-events", True),
-            ("123-observability.123events", "123events", True),
+            ("observability.checkout-events", "*.checkout-events", True),
+            ("123-observability.123events", "123-observability.*", True),
             ("observability.checkout-events", "observability", False),
         ],
     )
@@ -2166,6 +2210,14 @@ class TestQueryExecutionEvidence:
         [
             "SELECT id FROM private_table",
             "SELECT id FROM allowed_table CROSS APPLY private_table",
+            "SELECT id FROM other.allowed_table",
+            "SELECT LOOKUP('private_table', 'name', 'id', id) FROM allowed_table",
+            "SELECT LOOKUP(name, 'name', 'id', id) FROM allowed_table",
+            pytest.param(
+                "SELECT id FROM allowed_table "
+                "WHERE IN_SUBQUERY(id, 'SELECT ID_SET(id) FROM private_table') = 1",
+                id="excluded-subquery-table",
+            ),
             "DROP TABLE allowed_table",
             "SELECT id FROM allowed_table; SELECT 1",
             "SELECT id FROM allowed_table OPTION(timeoutMs=600000)",
@@ -2181,6 +2233,53 @@ class TestQueryExecutionEvidence:
                 query_options=ReadQueryOptions(auto_rewrite_aggregation_type=True),
             )
         assert mock_native_http.requests == []
+
+    @pytest.mark.parametrize("included_tables", [None, ["events", "users"]])
+    @pytest.mark.parametrize(
+        ("query", "multi_stage"),
+        [
+            ("WITH lookup(a) AS (VALUES (1)) SELECT a FROM lookup", True),
+            ("SELECT LOOKUP('users', 'name', 'id', id) FROM events", False),
+            pytest.param(
+                "SELECT id FROM events "
+                "WHERE IN_SUBQUERY(id, 'SELECT ID_SET(id) FROM users') = 1",
+                False,
+                id="included-subquery-table",
+            ),
+        ],
+    )
+    def test_query_with_allowed_tables_is_sent_as_written(
+        self,
+        mock_pinot_config,
+        mock_native_http,
+        native_query_response,
+        included_tables,
+        query,
+        multi_stage,
+    ):
+        mock_pinot_config.included_tables = included_tables
+        mock_pinot_config.use_msqe = multi_stage
+
+        PinotClient(mock_pinot_config).execute_query_with_metadata(query, max_rows=7)
+
+        payload = json.loads(mock_native_http.requests[0].content)
+        assert payload["sql"] == f"{query} LIMIT 7"
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "SELECT id FROM other.events",
+            "SELECT LOOKUP(CONCAT('us', 'ers'), 'name', 'id', id) FROM events",
+            "SELECT id FROM events WHERE IN_SUBQUERY(id, name) = 1",
+        ],
+    )
+    def test_tables_are_not_checked_without_a_filter(
+        self, mock_pinot_config, mock_native_http, native_query_response, query
+    ):
+        PinotClient(mock_pinot_config).execute_query_with_metadata(query, max_rows=7)
+
+        payload = json.loads(mock_native_http.requests[0].content)
+        assert payload["sql"] == f"{query} LIMIT 7"
 
     def test_request_budget_caps_every_threshold_without_changing_config(
         self, mock_pinot_config, mock_native_http, native_query_response

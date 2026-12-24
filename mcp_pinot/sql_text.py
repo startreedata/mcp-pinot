@@ -7,7 +7,7 @@ exist: comments are removed, and the outer LIMIT is added or lowered. sqlglot re
 finished statement to check it; nothing it produces is sent.
 """
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 import re
 from typing import Any, ClassVar
@@ -79,7 +79,11 @@ _LIMIT_CLAUSE = re.compile(
     r"\s+(?:[0-9]+\s*,\s*)?(?P<rows>[0-9]+)(?:\s+OFFSET\s+[0-9]+(?:\s+ROWS?)?)?",
     re.IGNORECASE,
 )
+# Pinot reads options from the end of a query, also when they end a longer word.
+_OPTIONS = re.compile(r"option\s*\([^)]+\)[\s;]*\Z", re.IGNORECASE)
 
+# Pinot's own name for its default database.
+DEFAULT_DATABASE = "default"
 
 # Calls with keywords between their arguments, such as CAST(x AS INT).
 _KEYWORD_CALLS = {"CAST", "EXTRACT", "OVERLAY", "SUBSTRING", "TRIM"}
@@ -204,10 +208,11 @@ def bound_rows(statement: str, max_rows: int) -> BoundedQuery:
 
 
 def referenced_tables(sql: str) -> set[str]:
-    """Return the name of every table that ``sql`` reads, without its database.
+    """Return the name of every table that ``sql`` reads, with its database if any.
 
-    A name that refers to a CTE does not count. The statement is refused unless all of
-    its subqueries are in the parsed form too.
+    Tables that a function reads through a text argument count too. A name that refers
+    to a CTE does not. The statement is refused unless all of its subqueries are in the
+    parsed form too.
     """
     try:
         tree = sqlglot.parse_one(sql, read=_PlainCalls)
@@ -235,17 +240,17 @@ def referenced_tables(sql: str) -> set[str]:
         if not table.db and table.name in scope.cte_sources and _follows_its_cte(table)
     }
     names = {
-        table.name
+        _full_name(table)
         for table in tree.find_all(exp.Table)
         if id(table) not in cte_references
     }
     # A table after CROSS APPLY or OUTER APPLY is not a Table node.
     names.update(
-        lateral.this.name
+        _full_name(lateral.this)
         for lateral in tree.find_all(exp.Lateral)
         if not isinstance(lateral.this, exp.DerivedTable)
     )
-    return names
+    return names | _tables_in_arguments(sql, tree.find_all(exp.TableAlias))
 
 
 def _tokens(sql: str) -> Iterator[re.Match[str]]:
@@ -273,6 +278,44 @@ def _words(sql: str) -> Iterator[tuple[str, int, int]]:
             depth -= 1
         elif token.lastgroup == "word":
             yield token[0].upper(), token.end(), depth
+
+
+def _calls(
+    sql: str, aliases: Iterable[exp.TableAlias]
+) -> list[tuple[str, list[list[re.Match[str]]]]]:
+    """List every function call: its name, and the tokens of each argument.
+
+    Tokens inside further brackets are left out, except for the opening bracket.
+    """
+    # WITH lookup(a) declares a column list. Exclude that occurrence only,
+    # since the same query can also call lookup(...).
+    alias_starts = {
+        alias.this.meta.get("start")
+        for alias in aliases
+        if alias.columns and isinstance(alias.this, exp.Identifier)
+    }
+    calls = []
+    groups: list[list[list[re.Match[str]]]] = [[[]]]
+    name = ""
+    for token in _tokens(sql):
+        if token.lastgroup in {"space", "comment"}:
+            continue
+        if token[0] in {")", "]", "}"} and len(groups) > 1:
+            groups.pop()
+        elif token[0] == ",":
+            groups[-1].append([])
+        else:
+            groups[-1][-1].append(token)
+        if token[0] in {"(", "[", "{"}:
+            groups.append([[]])
+            if name and token[0] == "(":
+                calls.append((name, groups[-1]))
+        name = (
+            token[0]
+            if token.lastgroup in {"word", "name"} and token.start() not in alias_starts
+            else ""
+        )
+    return calls
 
 
 def _is_called(sql: str, end: int) -> bool:
@@ -304,6 +347,69 @@ def _parse_select(sql: str) -> exp.Select:
     return expression
 
 
+def _full_name(source: exp.Expr) -> str:
+    """Return a table's name, with its database if the query has it."""
+    parts: Iterable[exp.Expr] = [source]
+    if isinstance(source, exp.Table):
+        parts = source.parts
+    elif isinstance(source, exp.Dot):
+        parts = source.flatten()
+    # A function in the place of a table has no name.
+    return ".".join(part.name for part in parts) if source.name else ""
+
+
+def _tables_in_arguments(sql: str, aliases: Iterable[exp.TableAlias] = ()) -> set[str]:
+    """Return the tables that functions in ``sql`` read through text arguments."""
+    names: set[str] = set()
+    for function, arguments in _calls(sql, aliases):
+        try:
+            names |= _tables_in_call(function, arguments)
+        except ValueError as error:
+            raise ValueError(
+                f"Cannot validate table access for {function}(...): {error}"
+            ) from error
+    return names
+
+
+def _tables_in_call(function: str, arguments: list[list[re.Match[str]]]) -> set[str]:
+    # Pinot ignores underscores and case in the name of a function. Some letters are
+    # only equal in lower case after a change to upper case.
+    match function.strip('"').replace("_", "").upper().lower():
+        case "lookup":
+            table = _plain_text(arguments[0])
+            # The database of the request does not apply to this name.
+            return {table if "." in table else f"{DEFAULT_DATABASE}.{table}"}
+        case "insubquery" | "inpartitionedsubquery":
+            queries = [_nested_sql(argument) for argument in arguments[1:]]
+            return set().union(
+                *(referenced_tables(read_statement(query)) for query in queries)
+            )
+        case "distinctcountthetasketch" | "distinctcountrawthetasketch":
+            # Between the parameters and the last argument are filters.
+            filters = [_nested_sql(argument) for argument in arguments[2:-1]]
+            return set().union(*(_tables_in_arguments(text) for text in filters))
+    return set()
+
+
+def _nested_sql(argument: list[re.Match[str]]) -> str:
+    """Return the SQL in a text argument, which reaches Pinot as it is."""
+    text = _plain_text(argument)
+    if _OPTIONS.search(text) or any(
+        token.lastgroup == "comment" for token in _tokens(text)
+    ):
+        raise ValueError("Remove the comments and options from its text.")
+    return text
+
+
+def _plain_text(argument: list[re.Match[str]]) -> str:
+    """Return the value of an argument that is one string and nothing else."""
+    if [token.lastgroup for token in argument] != ["string"]:
+        raise ValueError(
+            "Write its table, query or filter as one string in single quotes."
+        )
+    return argument[0][0][1:-1].replace("''", "'")
+
+
 def _follows_its_cte(table: exp.Table) -> bool:
     """Tell whether a WITH around this reference defines its name before it."""
     child: exp.Expr = table
@@ -311,7 +417,10 @@ def _follows_its_cte(table: exp.Table) -> bool:
         ctes: Sequence[exp.Expr] = []
         if isinstance(parent, exp.With):
             ctes = parent.expressions[: child.index]
-        elif isinstance(parent, exp.Query) and not isinstance(child, exp.With):
+        elif isinstance(parent, exp.Select) and not isinstance(child, exp.With):
+            ctes = parent.ctes
+        elif isinstance(parent, exp.Query) and child.arg_key in {"this", "expression"}:
+            # The clauses after a query in parentheses are not part of that query.
             ctes = parent.ctes
         if any(cte.alias == table.name for cte in ctes):
             return True

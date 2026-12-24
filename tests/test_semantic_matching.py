@@ -257,6 +257,7 @@ def test_a_question_becomes_a_request(airline, question, expected):
         ("flights by time", split("total_flights")),
         ("flights across time", split("total_flights")),
         ("flights through time", split("total_flights")),
+        ("flights over time out of each origin", split("total_flights", "origin")),
         ("How many times did we have cancellations?", split("cancelled_flights")),
         ("flights in the first week and the last 2 months", split("total_flights")),
         ("flights in the last one week", split("total_flights")),
@@ -308,6 +309,7 @@ def test_days_and_parts_of_a_name_can_be_ranked(airline, question):
         ("total time of all flights", ["time"]),
         ("flights by time of day", ["time"]),
         ("flights that time out", ["time"]),
+        ("flights that time out of all flights", ["time"]),
         ("What was the first flight of Delta?", ["first"]),
         ("When was the last flight?", ["last"]),
         ("flights after the first one", ["first"]),
@@ -388,6 +390,7 @@ def test_codes_and_years_are_values_and_other_numbers_are_not(
         ("trips last week", ["week"]),
         ("trips per day", ["day"]),
         ("trips over time", ["time"]),
+        ("How many trips did we have in that time?", ["time"]),
     ],
 )
 def test_a_code_or_a_time_that_nothing_stands_for_is_named(trips, question, unknown):
@@ -442,10 +445,16 @@ def test_the_metric_that_has_most_of_the_question_comes_first(
     assert first.get("matches_in_description", []) == told
 
 
-def test_what_to_split_by_makes_no_other_metric_come_first(shop):
+@pytest.mark.parametrize("by", ["user", "status and user"])
+def test_what_to_split_by_makes_no_other_metric_come_first(shop, by):
     # The active users are "different people with an order", so they have both words.
-    metrics = described(shop, "cheap orders by user")["metrics"]
+    metrics = described(shop, f"cheap orders by {by}")["metrics"]
     assert [item["id"] for item in metrics[:2]] == ["orders", "active_users"]
+
+
+def test_what_is_counted_is_not_what_to_split_by(shop):
+    metrics = described(shop, "By user, how many customer types are there?")["metrics"]
+    assert metrics[0]["id"] == "new_customers"
 
 
 @pytest.mark.parametrize(

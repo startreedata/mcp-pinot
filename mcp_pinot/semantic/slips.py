@@ -9,7 +9,7 @@ from .binding import Bound, BoundTime
 from .model import VerifiedQuery
 from .physical import Column
 from .resolver import listed
-from .syntax import columns_in, function_name, literal_value
+from .syntax import columns_in, function_name, is_call, literal_value
 from .templates import slot_of
 from .timeline import DAY, GRAIN_MS, HOUR, MINUTE, SECOND, is_instant, zone_offsets
 
@@ -56,6 +56,7 @@ def slips(bound: Bound, query: VerifiedQuery, now: int) -> Iterator[str]:
                     f"{parameter.name} takes values of {column}, but the SQL compares "
                     f"it with {listed(others) if others else 'no column'}"
                 )
+    yield from _roundings(select)
     if bound.time:
         yield from _fixed_times(select, bound.time)
         yield from _other_days(select, bound.time, now)
@@ -99,6 +100,21 @@ def _compared_with(select: exp.Select, slot: str) -> Iterator[str]:
                 yield from names
                 break
             node = node.parent
+
+
+def _roundings(select: exp.Select) -> Iterator[str]:
+    """Find a ROUND that is likely meant to set the number of decimals."""
+    rounds = [
+        call.expressions
+        for call in select.find_all(exp.Anonymous)
+        if is_call(call, "ROUND") and len(call.expressions) == 2
+    ]
+    for places in range(1, 5):
+        if any(literal_value(to) == places for _, to in rounds):
+            yield (
+                f"ROUND(x, {places}) gives a multiple of {places}. To set the number "
+                f"of decimals, write ROUND_DECIMAL(x, {places})"
+            )
 
 
 def _fixed_times(select: exp.Select, time: BoundTime) -> Iterator[str]:

@@ -165,6 +165,7 @@ class FakePinot:
         self._db.create_function("DATETIMECONVERT", 4, _convert, deterministic=True)
         self._db.create_function("TODATETIME", -1, _write_date, deterministic=True)
         self._db.create_function("LIKE", 2, _like, deterministic=True)
+        self._db.create_function("ARRAYLENGTH", 1, lambda value: 1, deterministic=True)
         self._db.create_function("CONCAT", 3, _concat, deterministic=True)
         self._db.create_collation("BIG_DECIMAL", _compare)
         self._db.create_aggregate("SUM", 1, _Sum)

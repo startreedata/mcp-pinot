@@ -126,7 +126,8 @@ is one model, and so one table. This is a request for each of them:
 `lookup_values` takes a `dimension`, and one of these: `values` to check, up to 50, or
 `search` for the values that start with a text of three characters or more. Without both,
 it lists the most common values. A list has up to 20 values, or as many as `limit` says,
-up to 200. It counts their rows in the `time` of the request. If that is left out, it
+up to 200. Neither a list nor a check of `values` has more rows than `policy.max_rows`. The
+tool counts the rows of each value in the `time` of the request. If that is left out, it
 takes the `default_range` of the dataset, or its last complete days, up to seven. With
 `range_required: false`, it counts all rows.
 
@@ -151,10 +152,11 @@ needed.
 - **Names.** Metrics, dimensions and values can be given by their synonyms and aliases.
   A synonym that fits several metrics gets a question back.
 - **Filters.** `op` is `in`, which is the default, `not_in`, `eq`, `ne`, `gt`, `gte`, `lt`
-  or `lte`. The first four take up to 500 values, the others one. With several values,
-  `eq` means `in`, and `ne` means `not_in`. The case of a value doesn't matter as long as
-  only one stored value fits. A text that isn't stored comes back as a question, with
-  similar values if the dimension has `lookup: true` or a list of `values`.
+  or `lte`. The first four take up to 500 values, the others one number or time, but no
+  alias. With several values, `eq` means `in`, and `ne` means `not_in`. The case of a value
+  doesn't matter as long as only one stored value fits. A text that isn't stored comes back
+  as a question, with similar values if the dimension has `lookup: true` or a list of
+  `values`.
 - **Rows without a value.** The text `"null"` stands for them in a filter. `ne` and
   `not_in` keep these rows, unless `"null"` is among the values. Another spelling, such as
   `NULL`, means the same, unless some rows have such a text.
@@ -170,7 +172,7 @@ needed.
 - **Rows.** Without a `limit`, there are up to 200 rows, or a whole time series.
   `order_by` takes metrics, dimensions and `time_bucket`. Rows in which a metric has no
   value come last. `having` keeps the rows whose metric fits, and drops those in which it
-  has no value. A notice says how many of them the result doesn't show.
+  has no value. A notice says how many there are, unless the result shows them all.
 - **`exactness: exact`** refuses metrics that are only approximate.
 - **`as_of`** takes the `as_of` of an earlier result, so that both cover the same time.
   Rows that arrived late in the meantime do count.
@@ -350,7 +352,7 @@ What people ask for.
 | `synonyms` | none | Other names. If two metrics have the same one, the user is asked which is meant. |
 | `anti_synonyms` | none | Names of things that it is easily confused with, such as `profit` for revenue. |
 | `default_for` | none | Synonyms for which this metric is meant, although others have them, too. |
-| `exact_measure` | none | A `distinct_count` measure to use for `exactness: exact` when the usual measure is `distinct_count_hll` or `distinct_count`. Both must use the same column, filters and treatment of missing values. |
+| `exact_measure` | none | The `distinct_count` measure to use for `exactness: exact` instead of one with `distinct_count_hll`. Both must use the same column, filters and treatment of missing values. |
 | `scale` | `1` | Factor for the result, such as `0.01` for cents, or `100` for a ratio in percent. |
 | `unit` | none | Such as `USD`, `minutes` or `ratio`. With `ratio`, `validate` checks that the value is at most 1. |
 
@@ -398,7 +400,8 @@ literals, so write them without quotes:
 
 `columns` can add a `description`, a `unit` and a `scale` to the output columns, by their
 `name`. A `TIMESTAMP` comes back in the time zone in which Pinot runs. To choose one, write
-`TODATETIME("event_time", 'yyyy-MM-dd HH:mm', 'Europe/Berlin')`.
+`TODATETIME("event_time", 'yyyy-MM-dd HH:mm', 'Europe/Berlin')`. For two decimals, write
+`ROUND_DECIMAL(x, 2)`, because Pinot's `ROUND(x, 2)` gives a multiple of 2.
 
 Ranges go by the days of the dataset's `zone`, but functions such as `DATETRUNC` go by
 those of UTC. So name the zone to split by day, as in this SQL for the `web_events` from
@@ -454,8 +457,8 @@ with null vectors.
 Otherwise nobody can tell a missing value from a real one, for example with the default
 `0` of a metric column. Then the model has to say `missing: skip` to leave out every row
 with that value, or `missing: keep` to count them. A sum needs no such decision, because
-zeros don't change it. It is 0 then, also if no row has a value. A notice says so, unless
-the measure has `on_empty: zero`.
+zeros don't change it. It is 0 then, also if no row has a value. A notice says so if every
+sum of the measure in a `complete` result is 0, unless it has `on_empty: zero`.
 
 A `TIMESTAMP` with a default of its own needs null vectors, because the schema shows that
 default without its time zone. Without them, nobody can tell the rows without a time from
@@ -464,14 +467,19 @@ the others, and `validate` says so.
 Verified SQL has to leave such rows out itself, as in `"CancellationCode" <> 'null'`.
 `IS NOT NULL` only does that if the table has null vectors. Write
 `AVG("ArrDelay") FILTER (WHERE "ArrDelay" > 0)` instead of a `CASE` without an `ELSE`,
-because Pinot can make 0 or an empty text of its `NULL`. `validate` finds these mistakes.
+because Pinot can make 0 or an empty text of its `NULL`. `validate` finds these mistakes,
+also with a common function in the aggregate, as in `AVG(ABS("ArrDelay"))`, but it doesn't
+know what every function makes of a default.
 
 Without any row, a count or a sum is 0, and an average, a ratio, a percentile, a minimum or
-a maximum is `null`. If there are rows, but the server leaves all of them out because they
-have no value, a sum is `null`, too, and so is an expression that uses it. The condition
-for that can keep Pinot from using a star-tree index for the sum. In a table with null
-vectors, `on_empty: zero` avoids both for a column with the default `0`: the sum is 0 then,
-and needs no condition.
+a maximum is `null`. If verified SQL returns something else then, such as a rounded
+maximum or ratio, the server adds a count of the rows to it, or what the SQL divides by, to
+tell whether there is a value.
+
+If there are rows, but the server leaves all of them out because they have no value, a sum
+is `null`, too, and so is an expression that uses it. The condition for that can keep Pinot
+from using a star-tree index for the sum. In a table with null vectors, `on_empty: zero`
+avoids both for a column with the default `0`: the sum is 0 then, and needs no condition.
 
 ### Averages, ratios and distinct counts
 
@@ -500,9 +508,10 @@ newest row (`latest_event`) or by the clock (`clock`) instead.
 batches and for columns of whole hours or days, it says how long to wait instead: with a lag
 of `PT2H`, a day counts as complete from two o'clock on the next day.
 
-A result says so if the newest batch has far fewer rows than the one before, if a bucket
-of time is only partly covered, and if the data starts or ends within the range. A series by
-day, week or month also names the days that don't have 24 hours.
+A result says so if a bucket of time is only partly covered, if the data starts or ends
+within the range, and, in a model with a `batch_grain`, if the newest batch has less than a
+tenth of the rows of the one before. A series by day, week or month also names the days that
+don't have 24 hours.
 
 Small gaps between the data and the ends of the range aren't mentioned. Up to an hour is
 small, or up to a twentieth of a range of less than 20 hours. At the end of a range of more
@@ -553,9 +562,10 @@ What is sent back has the code `SEMANTIC_MODEL_MISMATCH`, and was not run.
 `check` follows the rows through subqueries, `WITH`, `UNION` and joins, and looks at every
 column, also under a new name, and in `FILTER`, `CASE` and `HAVING`. It lets a query
 pass that only looks at some rows, counts all of them, or asks for the first and last time.
-It doesn't judge what a function such as `ABS` makes of a value. It lets everything pass
-if the model doesn't fit its table, or if the server hasn't read the table's definition
-yet and Pinot's controller can't be reached or refuses it. The log says so then.
+It knows what common functions such as `ABS` or `UPPER` make of a default, but not all of
+them. It lets everything pass if the model doesn't fit its table, or if the server hasn't
+read the table's definition yet and Pinot's controller can't be reached or refuses it. The
+log says so then.
 
 This keeps agents from wrong numbers. It is not access control: SQL that can't be judged
 runs, and Pinot's own permissions decide who can read what.

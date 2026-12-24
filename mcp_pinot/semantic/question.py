@@ -18,6 +18,7 @@ from .answers import (
 )
 from .binding import Bound, BoundDimension, BoundMeasure, BoundTime
 from .budget import (
+    Counts,
     Size,
     estimate,
     fits,
@@ -41,8 +42,9 @@ from .engine import UNREADABLE
 from .findings import Findings, Path, Reason
 from .loader import TIME_BUCKET
 from .model import Dimension, Metric
-from .physical import WHOLE, as_json, shown_value
+from .physical import WHOLE, as_json, quote, shown_value
 from .request import Filter, QueryRequest, TimeSpec
+from .results import fitting
 from .source import BrokerRules, CheckFailedError, Session
 from .timeline import (
     DAY,
@@ -339,15 +341,39 @@ class Question:
             measure = self.bound.measures[name]
             if measure.spec.aggregation == "distinct_count" and measure.column:
                 columns.append(measure.column)
-        counts = self.session.counts(columns, self._where(window))
-        return lambda other: estimate(
-            self.bound,
-            self._measures,
-            self.dimensions,
-            other,
-            self.conditions,
-            counts,
-        )
+        rules = self._where(window)
+        counts = self.session.counts(columns, rules)
+
+        def sizes(counts: Counts) -> Sizes:
+            return lambda other: estimate(
+                self.bound,
+                self._measures,
+                self.dimensions,
+                other,
+                self.conditions,
+                counts,
+            )
+
+        lengths = [
+            f"ARRAYLENGTH({quote(item.column.name)})"
+            for item in self.dimensions
+            if not item.column.single_value
+        ]
+        if not lengths:
+            return sizes(counts)
+        # Counting memberships reads every row. Only do that if the distinct
+        # sets could fit alongside the sketches, but might be too large.
+        most = sizes(replace(counts, rows=None))
+        low, high = sizes(counts)(window), most(window)
+        limit = self.policy.max_sketch_state_bytes
+        if (
+            low.distinct_bytes == high.distinct_bytes
+            or not fits(low, high.at_least, self._most, self.policy)
+            or high.state(min(high.at_most, self._most)) <= limit
+        ):
+            return most
+        [rows] = self.session.count([f"SUM({' * '.join(lengths)})"], rules)
+        return sizes(replace(counts, rows=rows))
 
     def _size(self) -> Sizes | None:
         """Refuse what has too many groups. Return how to estimate other windows.
@@ -563,16 +589,17 @@ class Question:
         if everything:
             for name, down in reversed(self.order):
                 records = self._sorted(records, names.index(name), down)
-        for name, _ in self.order[:1]:
-            if name not in keys and len(records) > limit:
-                self._describe_unknown(records, names.index(name), name, "come last")
         total = None if cut else len(records)
         self._describe_totals(statement, records[:limit])
         self._repeat_rules()
-        rows = self._shown(records[:limit])
+        rows, columns = self._shown(records[:limit]), self._columns()
+        for name, _ in self.order[:1]:
+            # The limit can cut them off, and so can the size of the table.
+            if name not in keys and len(records) > len(fitting(columns, rows)):
+                self._describe_unknown(records, names.index(name), name, "come last")
         content = {
             "summary": self._summary(),
-            "columns": self._columns(),
+            "columns": columns,
             "rows": rows,
             "next_row": records[limit] if len(records) > limit else None,
             "total_rows": total,
@@ -765,6 +792,8 @@ class Question:
         """Warn of sums over an empty column, and of numbers that Pinot rounds."""
         for item in self.metrics:
             empty: dict[str, None] = {}
+            # The columns that have a sum other than 0.
+            filled: set[str] = set()
             for name in self.bound.model.measures_of(item):
                 measure = self.bound.measures[name]
                 kind, column = measure.spec.aggregation, measure.column
@@ -774,11 +803,12 @@ class Question:
                 # With a condition for its values, a sum without any is null. And with
                 # on_empty, the owner has said that 0 is right.
                 is_unclear = not measure.has_value and not measure.spec.on_empty
-                if (
+                if kind == "sum" and any(value != 0 for value in values):
+                    filled.add(column.name)
+                elif (
                     kind == "sum"
                     and column.default == 0
                     and is_unclear
-                    and all(value == 0 for value in values)
                     and any(row[statement.parts[name, MATCHING]] for row in rows)
                 ):
                     empty[column.name] = None
@@ -790,8 +820,10 @@ class Question:
                         "compute exactly. Their last digits may be wrong."
                     )
             if empty and not cut:
+                # The sum of a part can be 0 next to the sum of the whole.
+                which = "At least one" if filled & empty.keys() else "Every"
                 self.findings.notice(
-                    f"Every sum of {' and '.join(empty)} behind {item.id} is 0 "
+                    f"{which} sum of {' and '.join(empty)} behind {item.id} is 0 "
                     "although there are rows. Pinot stores a missing value as 0 here, "
                     "so there may be no values."
                 )

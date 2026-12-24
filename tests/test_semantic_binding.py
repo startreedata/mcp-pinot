@@ -1121,6 +1121,41 @@ def test_timestamp_values_and_aliases_use_the_dataset_zone(value):
     assert "doesn't list" not in notices(answer)
 
 
+@pytest.mark.parametrize("last", [2**63 - 1, "9999-12-31T23:59:59Z"])
+def test_a_timestamp_outside_the_local_calendar_does_not_break_choices(last):
+    time = {"column": "x", "zone": "Asia/Tokyo", "range_required": False}
+    model = small_model(["x"], dataset={"table": "t", "time": time})
+    model["dimensions"][0].update(values=[last, "2026-10-26"])
+    pinot = FakePinot()
+    pinot.add(table("t", times={"x": "TIMESTAMP"}), [{"x": ms("2026-10-26")}])
+    service = serve(pinot, model)
+    answer = ask(service, filters=[where("eq", "2026-10-27")])
+    [item] = answer["clarification"]["open_items"]
+    choices = [c["value"] for c in item["choices"]]
+    assert "2026-10-26T00:00:00+09:00" in choices
+    assert (str(last) in choices) == isinstance(last, str)
+    for choice in choices:
+        assert ask(service, filters=[where("eq", choice)])["status"] == "complete"
+
+
+def test_timestamp_values_are_shown_and_offered_as_times():
+    days = {"launch": "2026-10-26", "relaunch": "2026-10-28"}
+    time = {"column": "x", "zone": "America/New_York", "range_required": False}
+    model = small_model(["x"], dataset={"table": "t", "time": time})
+    model["dimensions"][0].update(values=[*days.values()], value_aliases=days)
+    pinot = FakePinot()
+    pinot.add(table("t", times={"x": "TIMESTAMP"}), [{"x": ms("2026-10-26T04:00:00")}])
+    service = serve(pinot, model)
+    answer = ask(service, filters=[where("eq", "launch")])
+    assert "'launch' stands for 2026-10-26T00:00:00-04:00." in answer["assumptions"]
+    [item] = ask(service, filters=[where("eq", "2026-10-27")])["clarification"][
+        "open_items"
+    ]
+    offered = [choice["value"] for choice in item["choices"]]
+    assert offered[0] == "2026-10-26T00:00:00-04:00"
+    assert ask(service, filters=[where("eq", offered[0])])["rows"] == [[1]]
+
+
 @pytest.mark.parametrize(
     ("data_type", "value", "says"),
     [

@@ -107,7 +107,7 @@ def build(
     """
     body: dict[str, Any] = {**(content or {}), "contract": CONTRACT, "status": status}
     if "rows" in body:
-        rows = _fitting(body["columns"], body["rows"])
+        rows = fitting(body["columns"], body["rows"])
         if len(rows) < len(body["rows"]):
             # What the tool said of its rows isn't true any more.
             body.pop("verdict", None)
@@ -416,7 +416,7 @@ def _heading(column: Mapping[str, Any]) -> str:
     return f"{name} ({_cell(unit)})" if unit and unit != name else name
 
 
-def _fitting(columns: Sequence[Mapping[str, Any]], rows: Sequence[Row]) -> list[Row]:
+def fitting(columns: Sequence[Mapping[str, Any]], rows: Sequence[Row]) -> list[Row]:
     """Return as many rows as a client can take, but the first one in any case."""
     size, held = len(_row(map(_heading, columns))), 0
     kept: list[Row] = []

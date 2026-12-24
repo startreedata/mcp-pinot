@@ -21,7 +21,7 @@ from .physical import NUMBERS, Column, Value, coerce, shown_value
 from .request import LONGEST_TEXT, MOST_IN_FILTER, Filter, place_of
 from .results import clean
 from .terms import MISSING, closest, fold, words
-from .timeline import format_instant
+from .timeline import format_instant, is_instant
 
 _TIME_WORDS = {"time", "date", "day", "hour", "week", "month", "timestamp"}
 _SIGNS = tuple("-+~!<>=")
@@ -209,7 +209,13 @@ def _text(chosen: BoundDimension, value: Value) -> str:
     if isinstance(value, str):
         return value
     if chosen.column.type == "TIMESTAMP" and isinstance(value, int):
-        return format_instant(value, chosen.zone)
+        if not is_instant(value):
+            return shown_value(value)
+        try:
+            return format_instant(value, chosen.zone)
+        except OverflowError:
+            # A positive offset can put an instant at the end of 9999 in year 10000.
+            return format_instant(value)
     return f"{value:f}" if isinstance(value, Decimal) else shown_value(value)
 
 
@@ -355,7 +361,7 @@ def _say_time(
 ) -> None:
     """Record which instant a time in a filter is, if its text leaves that open."""
     if chosen.column.type == "TIMESTAMP" and isinstance(value, int):
-        said = format_instant(value, chosen.zone)
+        said = _text(chosen, value)
         if said != text:
             findings.assume(f"{shown(text)} was read as {said}.")
 
@@ -506,7 +512,7 @@ def _say(
 
     ``is_wanted`` says that a filter keeps the rows with it.
     """
-    name, targets = chosen.spec.id, [str(value) for value in reading.values]
+    name, targets = chosen.spec.id, [_text(chosen, value) for value in reading.values]
     if len(reading.values) == 1 and reading.how == "exact":
         _say_time(chosen, text, reading.values[0], findings)
     if reading.how == "no value":
@@ -570,8 +576,8 @@ def _unlisted(
         others = [value for value in others if rows.get(value)]
     if others:
         findings.notice(
-            f"The model doesn't list {listed(map(str, others))} as a value of "
-            f"{chosen.spec.id}, but there are rows with it."
+            f"The model doesn't list {listed(_text(chosen, it) for it in others)} as a "
+            f"value of {chosen.spec.id}, but there are rows with it."
         )
     return [
         (index, text)
@@ -595,7 +601,13 @@ def similar(
     A text is left out if nothing was found, but not every value was compared.
     """
     names = values.closest(texts, chosen.spec.value_aliases, 2)
-    known = [str(value) for value in chosen.values or ()]
+    # A stored marker outside the calendar cannot be submitted as a time.
+    known = [
+        _text(chosen, value)
+        for value in chosen.values or ()
+        if chosen.column.type != "TIMESTAMP"
+        or (isinstance(value, int) and is_instant(value))
+    ]
     if known or not chosen.spec.lookup:
         stored = values.closest(texts, known)
     else:

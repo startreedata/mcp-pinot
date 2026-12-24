@@ -17,7 +17,10 @@ _OTHER_BYTES = 80
 
 @dataclass(frozen=True, slots=True)
 class Counts:
-    """What a probe found out: how many rows, and how many values in each column."""
+    """What a probe found out: how many rows, and how many values in each column.
+
+    A row that is in several groups counts for each of them, or ``rows`` is None.
+    """
 
     rows: int | None = None
     values: Mapping[str, int] = field(default_factory=dict)
@@ -77,18 +80,15 @@ def estimate(
         sizes.append(max(1, counts.values[name] if known is None else known))
     probed = [counts.values.get(item.column.name, 1) for item in dimensions]
     at_most = math.prod(sizes) * (window.buckets if window else 1)
-    # A row with several values can add an entry to each group's distinct set.
-    one_group_per_row = all(item.column.single_value for item in dimensions)
-    row_cap = counts.rows if one_group_per_row else None
-    if row_cap is not None:
-        at_most = min(at_most, max(1, row_cap))
+    if counts.rows is not None:
+        at_most = min(at_most, max(1, counts.rows))
     distinct = 0
     for name in measures:
         measure = bound.measures[name]
         if measure.spec.aggregation == "distinct_count" and measure.column:
             entries = at_most * counts.values[measure.column.name]
-            if row_cap is not None:
-                entries = min(entries, row_cap)
+            if counts.rows is not None:
+                entries = min(entries, counts.rows)
             size = _VALUE_BYTES.get(measure.column.type, _OTHER_BYTES)
             distinct += entries * size
     return Size(

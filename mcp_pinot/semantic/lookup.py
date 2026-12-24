@@ -62,13 +62,12 @@ def look_up(session: Session, request: LookupRequest, findings: Findings) -> Out
     if outcome.content is not None:
         if window and coverage:
             describe(window, coverage, findings)
-            has_rows, first = coverage.latest is not None, coverage.earliest
-            may_be_older = has_rows and (first is None or first < window.start)
-            if may_be_older and not request.values and not is_set(request.time):
-                findings.notice(
-                    "Values without rows in this time are left out. Set time to look "
-                    "further back."
-                )
+            first, last = coverage.earliest, coverage.latest
+            may_be_older = last is not None and (first is None or first < window.start)
+            has_others = may_be_older or (last is not None and last >= window.end)
+            if has_others and not request.values and not is_set(request.time):
+                more = " Set time to look further back." if may_be_older else ""
+                findings.notice(f"Values without rows in this time are left out.{more}")
         describe_batch(session, coverage, window, findings)
         time = time_content(session, coverage, window)
         outcome.content["time"] = time.get("time")
@@ -249,13 +248,17 @@ def _compare(
     if findings.stop:
         return Outcome()
     counts = _tally(session, chosen, lines)
-    idle = [line.value for line in lines if not counts[line]]
-    stored = session.stored(chosen, list(dict.fromkeys(idle))) if idle else {}
+    idle = [line for line in lines if not counts[line]]
+    # A label that is also the default stands for that text and for missing values.
+    waiting = [*(line.value for line in idle), *(None for line in idle if line.missing)]
+    stored = session.stored(chosen, list(dict.fromkeys(waiting))) if idle else {}
     found, exist, unchecked = [], set(), set()
     for line in lines:
         how, value = line.how, line.value
         # A value without rows in this time may have some at another. None: not known.
         is_stored = counts[line] > 0 or stored.get(value)
+        if line.missing and not is_stored:
+            is_stored = stored.get(None)
         is_known = how == "other name" or value in (chosen.values or ())
         if is_stored:
             exist.add(line.text)
@@ -263,9 +266,14 @@ def _compare(
         elif is_stored is None:
             unchecked.add(line.text)
             how = "unchecked" if how == "exact" and not is_known else how
+            if value is None:
+                here = f"Every row in this range has a value for {chosen.spec.id}"
+                others = "have none"
+            else:
+                here = f"No row in this range has {shown_value(value)}"
+                others = "have it"
             findings.notice(
-                f"No row in this range has {shown_value(value)}. It could not be "
-                "checked whether other rows have it."
+                f"{here}. It could not be checked whether other rows {others}."
             )
         elif value is None:
             findings.notice(f"Every row has a value for {chosen.spec.id}.")

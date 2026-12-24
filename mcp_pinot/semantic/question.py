@@ -361,11 +361,16 @@ class Question:
         ]
         if not lengths:
             return sizes(counts)
-        # A row is in one group at least, and in how many takes a look at each row. So
-        # that is only counted if the memory for distinct values depends on it.
-        least, most = sizes(counts), sizes(replace(counts, rows=None))
+        # Counting memberships reads every row. Only do that if the distinct
+        # sets could fit alongside the sketches, but might be too large.
+        most = sizes(replace(counts, rows=None))
+        low, high = sizes(counts)(window), most(window)
         limit = self.policy.max_sketch_state_bytes
-        if not least(window).distinct_bytes <= limit < most(window).distinct_bytes:
+        if (
+            low.distinct_bytes == high.distinct_bytes
+            or not fits(low, high.at_least, self._most, self.policy)
+            or high.state(min(high.at_most, self._most)) <= limit
+        ):
             return most
         [rows] = self.session.count([f"SUM({' * '.join(lengths)})"], rules)
         return sizes(replace(counts, rows=rows))

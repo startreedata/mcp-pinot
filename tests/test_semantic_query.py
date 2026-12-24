@@ -1229,7 +1229,7 @@ def test_groups_are_not_counted_if_there_can_not_be_too_many():
     assert not any(STATEMENTS["number of groups"] in q.sql for q in pinot.queries)
 
 
-def ask_for_users_by_city(room, name="active_users", tags=None):
+def ask_for_users_by_city(room, name="active_users", tags=None, **model):
     """Ask for 100 users in 10 cities. With ``tags``, an event is in so many on average.
 
     Returns the reply, and how often the cities of each event were counted.
@@ -1238,7 +1238,7 @@ def ask_for_users_by_city(room, name="active_users", tags=None):
         row | {"city": str(i % 10), "user_id": i, "is_bot": False}
         for i, row in enumerate(events(100))
     ]
-    pinot, service = start(rows=rows, policy={"max_sketch_state_bytes": room})
+    pinot, service = start(rows=rows, policy={"max_sketch_state_bytes": room}, **model)
     columns = pinot.definitions["events"]["schema"]["dimensionFieldSpecs"]
     city = next(column for column in columns if column["name"] == "city")
     city["singleValueField"] = tags is None
@@ -1283,6 +1283,24 @@ def test_the_groups_of_each_row_are_only_counted_if_it_matters(room, name, statu
     # Pinot has to read all of these rows for that.
     reply, looks = ask_for_users_by_city(room, name, tags=2)
     assert (reply["status"], looks) == (status, 0)
+
+
+@pytest.mark.parametrize(
+    ("room", "status", "probes"),
+    [(16_384, "refused", 0), (32_768, "planned", 1), (44_000, "planned", 0)],
+)
+def test_sketches_and_exact_counts_share_the_memory_limit(room, status, probes):
+    exact = {"id": "identified", "description": "Exact users", "measure": "users_exact"}
+    reply, looks = ask_for_users_by_city(
+        room,
+        ["active_users", "identified"],
+        tags=1.2,
+        metrics=[*events_model()["metrics"], exact],
+    )
+    assert (reply["status"], looks) == (status, probes)
+    if probes:
+        # Ten sketches of 2,800 bytes and 120 memberships of 16 bytes each.
+        assert reply["plan"]["memory"] == "up to 29.2 KB of 32 KB allowed"
 
 
 def test_memory_is_not_overstated():

@@ -1433,6 +1433,38 @@ def test_only_the_selected_coalesce_argument_needs_rows():
     assert ask(holding(rows), query)["rows"] == [[3, None, 3, 3, 3]]
 
 
+@pytest.mark.parametrize("literal", [-(2**31), 2**31 - 1, -(2**63), 2**63 - 1])
+@pytest.mark.parametrize(
+    "choice",
+    [
+        'CASE WHEN COUNT(*) = 0 THEN {literal} ELSE MAX("amount") END',
+        'CASE WHEN COUNT(*) > 0 THEN MAX("amount") ELSE {literal} END',
+        'CASE COUNT(*) WHEN 0 THEN {literal} WHEN 1 THEN MAX("amount") ELSE 1 END',
+        'CASE WHEN MAX("amount") > 100 THEN 1 ELSE {literal} END',
+    ],
+)
+def test_a_case_can_explicitly_return_an_integer_boundary(pinot, literal, choice):
+    item = choice.format(literal=literal)
+    query = checked(select(f'{item} AS "found", {COUNT}', 'AND "amount" > 0', NOWHERE))
+    assert ask(pinot, query)["rows"] == [[literal, 0]]
+
+
+def test_only_the_selected_case_result_needs_evidence(pinot):
+    # For the same 0 / 0, Pinot gives 0 after ROUND. The other 0 is intentional.
+    ratio = "ROUND(0.0 * COUNT(*) / COUNT(*), 1)"
+    items = (
+        f'CASE WHEN COUNT(*) = 0 THEN {ratio} ELSE 0 END AS "active", '
+        f'CASE WHEN COUNT(*) > 0 THEN {ratio} ELSE 0 END AS "inactive"'
+    )
+
+    def rounded(sql, payload):
+        if ' AS "active"' in sql and not sql.startswith("EXPLAIN"):
+            payload["resultTable"]["rows"][0][0] = 0
+
+    pinot.tamper = rounded
+    assert ask(pinot, checked(select(items, NOWHERE)))["rows"] == [[None, 0]]
+
+
 def test_an_unrelated_case_cannot_hide_a_zero_divisor(pinot):
     def answer(sql, payload):
         if ' AS "ratio"' in sql:

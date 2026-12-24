@@ -398,7 +398,13 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
                             MAX("level")) AS "empty",
                    COALESCE(MAX("level"),
                             ROUND(1.0 / (MAX("level") + 1), 1)) AS "unused",
-                   COALESCE(NULLIF(COUNT(*), COUNT(*)), MAX("level")) AS "fallback"
+                   COALESCE(NULLIF(COUNT(*), COUNT(*)), MAX("level")) AS "fallback",
+                   CASE WHEN COUNT(*) = 0
+                        THEN MAXLONG("level") FILTER (WHERE "city" = 'Rome')
+                        ELSE 2147483647 END AS "boundary",
+                   CASE WHEN COUNT(*) > 0
+                        THEN ROUND(0.0 * COUNT(*) / (MAX("level") + 1), 1)
+                        ELSE 0 END AS "selected"
             FROM "semantic_events_plain"
             WHERE {{time_range}} AND "level" = -1
             LIMIT {{limit}}
@@ -417,4 +423,4 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
     )
     result = service.run_verified_query(request).content
     assert result["status"] == "complete", result
-    assert result["rows"] == [[1, None, None, -1, None, -1, -1]]
+    assert result["rows"] == [[1, None, None, -1, None, -1, -1, 2**31 - 1, None]]

@@ -63,8 +63,6 @@ _ESTIMATES = re.compile(
 # give a number that can also be a real result, and so does what is computed from one.
 _ZERO_FOR_NOTHING = re.compile(r"COUNT|SUM|HISTOGRAM")
 _NO_NUMBER_FOR_NOTHING = re.compile(r"(MIN|MAX|AVG|MODE|PERCENTILE(TDIGEST)?)\d*")
-# What a whole number is then, unless more is computed from it.
-_ENDS = (-(2**31), 2**31 - 1, -(2**63), 2**63 - 1)
 _DIVIDES = {"DIV", "DIVIDE", "INTDIV"}
 _HANDLES_NONFINITE = {"IFNOTFINITE", "ISFINITE", "ISINFINITE", "ISNAN"}
 # These give NaN or Infinity again if a part of them is one of the two.
@@ -201,14 +199,13 @@ class _Output:
     With ``is_plain``, it shows them as they are, and not only the largest one.
     ``evidence`` are the places in a row of what tells whether there is a value: the
     count of the rows that an aggregate had, what the SQL divides by, or a time in
-    milliseconds. It is 0 if there is none. The flag on each proof says whether
-    a CASE around that expression may supply its own result for no rows.
+    milliseconds. It is 0 if there is none. Inactive branches contribute 1.
     """
 
     spec: OutputColumn
     column: Column | None
     is_plain: bool
-    evidence: Sequence[tuple[int, bool]]
+    evidence: Sequence[int]
 
     def read(self, value: Any, kind: str, row: Sequence[Any]) -> Any:
         """Read a cell: a number in its unit, or nothing for a missing value."""
@@ -231,11 +228,7 @@ class _Output:
     def _is_missing(self, value: Any, kind: str, row: Sequence[Any]) -> bool:
         try:
             # Pinot writes a decimal, NaN and Infinity as text.
-            proofs = [
-                float(row[place])
-                for place, in_case in self.evidence
-                if not in_case or value in _ENDS
-            ]
+            proofs = [float(row[place]) for place in self.evidence]
         except (TypeError, ValueError):
             raise CheckFailedError(UNREADABLE) from None
         if not all(proof and isfinite(proof) for proof in proofs):
@@ -465,23 +458,11 @@ class _Written:
             shown = item.unalias().unnest()
             is_plain = isinstance(shown, exp.Column)
             column = self.table.get(_shown_column(shown))
-            proofs = []
-            for part, sql in (*self._unclear(shown), *self._divisors(shown)):
-                in_case = False
-                while part is not shown and (parent := part.parent) is not None:
-                    if (
-                        isinstance(parent, exp.Anonymous)
-                        and function_name(parent) == "COALESCE"
-                    ):
-                        sql = self.template.when_selected(parent, part, sql)
-                        if not sql:
-                            break
-                    # A CASE inside an aggregate only chooses for individual rows.
-                    if isinstance(parent, exp.Case):
-                        in_case = True
-                    part = parent
-                if sql:
-                    proofs.append((evidence(sql), in_case))
+            proofs = [
+                evidence(required)
+                for part, sql in (*self._unclear(shown), *self._divisors(shown))
+                if (required := self._required(shown, part, sql))
+            ]
             if (
                 is_plain
                 and column
@@ -491,9 +472,35 @@ class _Written:
             ):
                 # The broker writes local time without a zone. The companion LONG is
                 # the stored epoch millisecond, independent of that zone.
-                proofs.append((evidence(f"CAST({quote(column.name)} AS LONG)"), False))
+                proofs.append(evidence(f"CAST({quote(column.name)} AS LONG)"))
             outputs.append(_Output(spec, column, is_plain, proofs))
         return outputs
+
+    def _required(self, shown: exp.Expr, part: exp.Expr, proof: str) -> str:
+        """Only require evidence for the values used to compute this output."""
+        while part is not shown and (parent := part.parent) is not None:
+            if (
+                isinstance(parent, exp.Anonymous)
+                and function_name(parent) == "COALESCE"
+            ):
+                proof = self.template.when_selected(parent, part, proof)
+                if not proof:
+                    return ""
+            elif isinstance(parent, exp.Case | exp.If) and part.arg_key == "this":
+                # A test chooses a branch. It doesn't supply the result.
+                return ""
+            elif isinstance(parent, exp.Case):
+                # Let Pinot make the same choice, including the first matching WHEN.
+                # Pinot does not support an aggregate in ELSE, so put the proof in THEN.
+                selected = parent.copy()
+                for index, branch in enumerate(selected.args["ifs"]):
+                    branch.set("true", exp.Literal.number(int(part.index == index)))
+                selected.set(
+                    "default", exp.Literal.number(int(part.arg_key == "default"))
+                )
+                proof = f"CASE WHEN ({selected.sql()}) = 1 THEN {proof} ELSE 1 END"
+            part = parent
+        return proof
 
     def _unclear(self, shown: exp.Expr) -> Iterator[tuple[exp.Expr, str]]:
         """Count the rows of each aggregate whose result doesn't tell if it had any."""

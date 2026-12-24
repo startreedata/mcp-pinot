@@ -217,7 +217,12 @@ class Template:
             for column in self._places(parameter)
         )
 
-    def turns(self, parameter: str, defaults: Mapping[str, Value | None]) -> set[float]:
+    def turns(
+        self,
+        parameter: str,
+        defaults: Mapping[str, Value | None],
+        limits: Mapping[str, tuple[float, float]] | None = None,
+    ) -> set[float]:
         """List where a comparison with a parameter turns around, as 2 in {{x}} <> 2.
 
         A column counts with its default there, and each other parameter as 1. The sides
@@ -234,8 +239,27 @@ class Template:
             gaps.append([gap for test in tests for gap in _gaps(test)])
         pairs = zip(*gaps, strict=True)
         found = [one / (one - other) for one, other in pairs if one != other]
-        # With decimals, a 4 can come out as 4.000000000000001.
-        return {round(turn, 9) for turn in found if isfinite(turn)}
+        # With decimals, a 4 can come out as 4.000000000000001. Keep the original
+        # comparison values too: rounding can lose digits, and for a large literal
+        # the two gaps can even be identical.
+        turns = {round(turn, 9) for turn in found if isfinite(turn)}
+        for place in self._places(parameter):
+            if test := place.find_ancestor(exp.Predicate, exp.Case):
+                for side in _sides(test):
+                    # In x > y AND x < 1, y can be 0. Include its limits so we
+                    # try x between 0 and 1, too.
+                    side = side.unnest()
+                    if (
+                        limits
+                        and isinstance(side, exp.Column)
+                        and (other := slot_of(side))
+                        and other != parameter
+                    ):
+                        turns.update(limits.get(other, ()))
+                    value = literal_value(side)
+                    if isinstance(value, float) and isfinite(value):
+                        turns.add(value)
+        return turns
 
     def _places(self, parameter: str) -> list[exp.Column]:
         columns = self.select.find_all(exp.Column)
@@ -427,13 +451,17 @@ def _partner(slot: exp.Column) -> str:
     return others[0] if len(others) == 1 else ""
 
 
+def _sides(test: exp.Expr) -> list[exp.Expr]:
+    if isinstance(test, exp.Case):
+        return [test.this or exp.Null(), *(branch.this for branch in test.args["ifs"])]
+    return list(test.iter_expressions())
+
+
 def _gaps(test: exp.Expr) -> Iterator[float]:
     """Tell how far the first side of a comparison or a CASE is from each other one."""
-    sides = list(test.iter_expressions())
-    if isinstance(test, exp.Case):
-        sides = [test.this or exp.Null(), *(branch.this for branch in test.args["ifs"])]
     first, *others = [
-        [literal_value(part) for part in replaced(side) if part] for side in sides
+        [literal_value(part) for part in replaced(side) if part]
+        for side in _sides(test)
     ]
     for one, other in product(first, chain(*others)):
         if isinstance(one, float) and isinstance(other, float):

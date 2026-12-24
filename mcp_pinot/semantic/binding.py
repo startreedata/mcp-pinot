@@ -502,10 +502,11 @@ def _rounds(
     then, so a comparison with them can be true or false. To combine all parameters
     would take far more rounds.
     """
+    limits = {item.name: item.limits for item in query.parameters if item.type}
     ends = {
         item.name: values
         for item in query.parameters
-        if (values := _ends(item, bound, template))
+        if (values := _ends(item, bound, template, limits))
     }
     near = template.near()
     groups: dict[frozenset[str], list[tuple[Column, str]]] = {frozenset(): []}
@@ -521,7 +522,12 @@ def _rounds(
             yield dict(zip(some, chosen, strict=True)), columns
 
 
-def _ends(parameter: Parameter, bound: Bound, template: Template) -> Sequence[Value]:
+def _ends(
+    parameter: Parameter,
+    bound: Bound,
+    template: Template,
+    limits: Mapping[str, tuple[float, float]],
+) -> Sequence[Value]:
     """List the least and the largest value that a caller can give for a parameter.
 
     A range that is right with both is right with those in between. But {{x}} <> 2 can
@@ -536,7 +542,7 @@ def _ends(parameter: Parameter, bound: Bound, template: Template) -> Sequence[Va
         for name, column in bound.table.columns.items()
         if not is_least(column)
     }
-    turns = template.turns(parameter.name, defaults)
+    turns = template.turns(parameter.name, defaults, limits)
     if parameter.dimension is None:
         return _between(turns, *parameter.limits, is_whole=parameter.type == "integer")
     if not template.is_end(parameter.name):

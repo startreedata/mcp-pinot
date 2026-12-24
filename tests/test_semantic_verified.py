@@ -2413,6 +2413,13 @@ UP_TO_9 = {"type": "number", "minimum": 0, "maximum": 9}
         ('{{x}} > {{y}} AND "amount" >= {{x}}', UP_TO_9, True),
         # It is only wrong for a value between the least and the largest one.
         ('({{x}} <> 5 OR "amount" < 3)', UP_TO_9, False),
+        ('({{x}} <> 1.2345678901 OR "amount" < 3)', UP_TO_9, False),
+        (
+            '(10000000000000000 <> {{x}} OR "amount" < 3)',
+            UP_TO_9 | {"maximum": 2e16},
+            False,
+        ),
+        ('{{x}} > {{y}} AND {{x}} < 1 AND "amount" < 3', UP_TO_9, False),
         ('({{x}} = 0 OR {{x}} = 9 OR "amount" < 3)', UP_TO_9, False),
         ('({{x}} <= 2 OR {{x}} >= 3 OR "amount" < 3)', UP_TO_9, False),
         (
@@ -2552,6 +2559,18 @@ def test_each_parameter_can_keep_the_rows_without_a_value_out(small):
     )
     query = checked(sql, parameters=[{"name": name} | UP_TO_9 for name in "xy"])
     assert validate(small, asking(query)) == []
+
+
+def test_independent_comparisons_keep_their_exact_samples(small):
+    # Five samples each instead of three would exceed the 1,024-round limit
+    # and leave just the ends. Only five simultaneous 5s admit a missing row.
+    names = "abcde"
+    tests = [f"{{{{{name}}}}} <> 5" for name in names]
+    rule = " OR ".join([*tests, '"amount" < 3'])
+    parameters = [{"name": name} | UP_TO_9 for name in names]
+    query = checked(select(COUNT, f"AND ({rule})"), parameters=parameters)
+    [line] = validate(small, asking(query))
+    assert "The condition on amount would also let rows without a value in" in line
 
 
 def test_many_parameters_for_a_column_are_only_tried_with_their_ends(

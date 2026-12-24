@@ -849,6 +849,20 @@ class TestPinotClient:
         assert tables == ["prod_users", "prod_orders"]
         assert "dev_users" not in tables
 
+    def test_get_tables_filter_can_leave_out_the_own_database(
+        self, mock_pinot_config, mock_requests
+    ):
+        mock_pinot_config.database = "db1"
+        mock_pinot_config.included_tables = ["events", "db1.users"]
+        # Pinot lists the tables of a named database with its name.
+        mock_requests.get.return_value.json.return_value = {
+            "tables": ["db1.events", "db1.users", "db1.orders"]
+        }
+
+        tables = PinotClient(mock_pinot_config).get_tables()
+
+        assert tables == ["db1.events", "db1.users"]
+
     def test_execute_query_blocks_unauthorized_table_in_from(
         self, mock_pinot_config, mock_requests
     ):
@@ -1285,11 +1299,14 @@ class TestPinotClient:
             ("", "other.events", "other.events", True),
             ("", "other.events", "other.*", True),
             ("", "other.events", "*", True),
+            ("", "other.events", "*events", True),
             ("", "prod_db.events", "prod_*", False),
+            ("", "prod_db.prod_events", "prod_*", False),
             ("", "prod_db.events", "prod_*.events", True),
             ("db1", "events", "events", True),
             ("db1", "db1.events", "events", True),
             ("db1", "events", "db1.*", True),
+            ("db1", "events", "db1*", False),
             ("db1", "events", "default.events", False),
             ("db1", "default.events", "events", False),
             ("db1", "default.events", "default.events", True),
@@ -1303,11 +1320,46 @@ class TestPinotClient:
         pinot = PinotClient(mock_pinot_config)
         query = f"SELECT id FROM {source}"  # noqa: S608
 
+        assert pinot._filter_tables([source]) == ([source] if allowed else [])
         if allowed:
             pinot._validate_table_access(query)
+            pinot._validate_table_name_access(source)
         else:
             with pytest.raises(ValueError, match="unauthorized tables"):
                 pinot._validate_table_access(query)
+            with pytest.raises(ValueError, match="Access denied to table"):
+                pinot._validate_table_name_access(source)
+
+    @pytest.mark.parametrize(
+        ("method", "arguments"),
+        [
+            ("get_table_detail", ["NAME"]),
+            ("get_segments", ["NAME"]),
+            ("get_segment_metadata_detail", ["NAME"]),
+            ("get_index_column_detail", ["NAME", "segment"]),
+            ("get_tableconfig_schema_detail", ["NAME"]),
+            ("get_table_config", ["NAME"]),
+            ("update_table_config", ["NAME", "{}"]),
+            ("create_table_config", ['{"tableName": "NAME"}']),
+            ("validate_table_config", ['{"tableName": "NAME"}']),
+            ("get_schema", ["NAME"]),
+            ("update_schema", ["NAME", "{}"]),
+            ("create_schema", ['{"schemaName": "NAME"}']),
+        ],
+    )
+    def test_table_tools_take_the_database_into_account(
+        self, mock_pinot_config, mock_requests, method, arguments
+    ):
+        mock_pinot_config.database = "db1"
+        mock_pinot_config.included_tables = ["prod_*"]
+        tool = getattr(PinotClient(mock_pinot_config), method)
+
+        with pytest.raises(ValueError, match="Access denied to table"):
+            tool(*(value.replace("NAME", "prod_db.prod_events") for value in arguments))
+        assert mock_requests.mock_calls == []
+
+        tool(*(value.replace("NAME", "db1.prod_events") for value in arguments))
+        assert mock_requests.mock_calls != []
 
     def test_extract_table_names_removes_comments(self, mock_pinot_config):
         """Test that SQL comments are removed before extraction"""

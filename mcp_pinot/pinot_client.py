@@ -848,8 +848,23 @@ class PinotClient:
             raise
 
     def _matches_patterns(self, table: str, patterns: list[str]) -> bool:
-        """Check if table matches any pattern."""
-        return any(fnmatch(table, pattern) for pattern in patterns)
+        """Check if a table, with or without its database, matches any pattern.
+
+        A name without a database belongs to the server's own database. A pattern
+        without one covers only that database, unless it starts with ``*``.
+        """
+        own_database = self.config.database or DEFAULT_DATABASE
+        database, _, name = table.rpartition(".")
+        database = database or own_database
+        full_name = f"{database}.{name}"
+
+        def matches(pattern: str) -> bool:
+            if "." in pattern:
+                return fnmatch(full_name, pattern)
+            covers_database = database == own_database or pattern.startswith("*")
+            return covers_database and fnmatch(name, pattern)
+
+        return any(matches(pattern) for pattern in patterns)
 
     def _is_table_filtering_enabled(self) -> bool:
         """Check if table filtering is configured and enabled.
@@ -865,21 +880,6 @@ class PinotClient:
         own_database = f"{self.config.database or DEFAULT_DATABASE}."
         return sorted(
             {name.removeprefix(own_database) for name in referenced_tables(query)}
-        )
-
-    def _matches_patterns_in_database(self, name: str, patterns: list[str]) -> bool:
-        """Check a name from ``_extract_sql_table_names`` against the patterns.
-
-        A pattern can leave out the server's own database, but not another one.
-        """
-        database, _, table = name.rpartition(".")
-        own_database = self.config.database or DEFAULT_DATABASE
-        full_name = f"{database or own_database}.{table}"
-        return any(
-            fnmatch(full_name, pattern)
-            if "." in pattern
-            else fnmatch(name, pattern) and fnmatch(table, pattern)
-            for pattern in patterns
         )
 
     def _validate_table_name_access(
@@ -952,7 +952,7 @@ class PinotClient:
         unauthorized_tables = [
             table
             for table in table_names
-            if not self._matches_patterns_in_database(table, included)
+            if not self._matches_patterns(table, included)
         ]
 
         if unauthorized_tables:

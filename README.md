@@ -436,12 +436,13 @@ The filter supports glob-style patterns using standard Unix filename pattern mat
 - `*pattern*` - Matches all tables containing "pattern"
 - `sharded_table_?` - Matches tables with exactly one character after the underscore (e.g., `sharded_table_1`, `sharded_table_a`)
 
+For the server's own database (`PINOT_DATABASE`, or `default` if unset), a pattern like `events` matches both bare and qualified table names. For another database, match the full name with a pattern like `other.events` or `other.*`. Only patterns that start with `*` match tables in every database.
+
 #### Query Filtering
 When filtering is enabled, SQL queries are checked before execution:
 
 - **Supported SQL Features**: FROM clauses, JOIN clauses (INNER, LEFT, RIGHT, OUTER, CROSS), subqueries, CTEs (WITH), and comma-separated table lists
 - **Quoted Identifiers**: Supports double-quoted (`"table name"`) table names
-- **Databases** — For the server's own database (`PINOT_DATABASE`, or `default` if unset), a pattern like `events` matches both bare and qualified table names. For another database, match the full name with a pattern like `other.events`, `other.*` or `*`.
 - **Function arguments** — The filter also checks tables read by functions such as `LOOKUP` and `IN_SUBQUERY`. Pass the table name or query as a single-quoted string. The filter treats `LOOKUP('users', ...)` as a reference to `default.users` even when `PINOT_DATABASE` names a different database.
 - **Comments and options** — The server removes comments from the outer SQL before checking it. Omit comments and `OPTION(...)` from queries and filters passed as strings.
 

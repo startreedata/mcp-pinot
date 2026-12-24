@@ -1,6 +1,6 @@
 """Answer a question whose query the owner of the model has checked."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import re
@@ -22,6 +22,7 @@ from .physical import (
     as_json,
     is_writable,
     literal,
+    quote,
     shown_value,
 )
 from .question import (
@@ -37,7 +38,7 @@ from .question import (
 from .request import Filter, ParameterValue, QueryRequest, TimeSpec, VerifiedRequest
 from .results import clean
 from .source import CheckFailedError, Session
-from .syntax import function_name, leaves_out
+from .syntax import function_name, is_call, leaves_out
 from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Template
 from .terms import closest
 from .windows import describe
@@ -45,17 +46,43 @@ from .windows import describe
 type Given = Mapping[str, tuple[int, ParameterValue]]
 
 # Aggregates that return one of the stored values, which may be the default.
-_ONE_OF_THEM = {"MIN", "MAX", "MODE", "FIRSTWITHTIME", "LASTWITHTIME"}
+_ONE_OF_THEM = {
+    "MIN",
+    "MAX",
+    "MINLONG",
+    "MAXLONG",
+    "MODE",
+    "FIRSTWITHTIME",
+    "LASTWITHTIME",
+}
 _ESTIMATES = re.compile(
     r"HLL|SKETCH|SMART|TDIGEST|KLL|(COUNT|RAW)ULL|PERCENTILE(RAW)?EST"
 )
-# Where there is no value and no Infinity for it, Pinot returns the end of a type: the
-# default of a column, or what MAXLONG, PERCENTILEEST and LASTWITHTIME make of no rows.
-_NO_VALUE = (-(2**31), -(2**63), 2**63 - 1)
-# The same for a CAST, a CASE or a COALESCE of an aggregate, whose type is OBJECT.
-_NO_OBJECT = (*_NO_VALUE, 2**31 - 1, "Infinity", "-Infinity", "NaN")
-# The first instant of 1970, wherever in the world the server is.
-_EPOCH = re.compile(r"(1969-12-31 [12]\d|1970-01-01 (0\d|1[0-4])):.*")
+# Finite empty-input results are ambiguous until we know the input count.
+_LONG_EMPTY = {"MINLONG": 2**63 - 1, "MAXLONG": -(2**63), "PERCENTILEEST": -(2**63)}
+
+
+def _empty_marker(
+    call: exp.Anonymous, cast: exp.Cast | None, coalesced: bool
+) -> tuple[str, int] | None:
+    """Which result type and integer can this expression return for no rows?"""
+    name = function_name(call)
+    if cast is not None:
+        # Casting +/-Infinity saturates at the corresponding integer bound.
+        bits = {"INT": 32, "BIGINT": 64}.get(cast.to.this.value)
+        if bits and name in {"MIN", "MAX", "AVG"}:
+            limit = 2 ** (bits - 1)
+            return "OBJECT", limit - 1 if name == "MIN" else -limit
+    if name in _LONG_EMPTY:
+        kind, marker = "LONG", _LONG_EMPTY[name]
+    elif name in {"FIRSTWITHTIME", "LASTWITHTIME"} and call.expressions:
+        kind = call.expressions[-1].name.upper()
+        if kind not in WHOLE:
+            return None
+        marker = -(2 ** (WHOLE[kind] - 1))
+    else:
+        return None
+    return ("OBJECT" if cast is not None or coalesced else kind), marker
 
 
 def find(
@@ -189,38 +216,48 @@ class _Output:
     """
 
     spec: OutputColumn
-    kind: str
     column: Column | None
     is_plain: bool
+    evidence: int | None
+    marker: tuple[str, int] | None
 
-    def read(self, value: Any) -> Any:
+    def read(self, value: Any, kind: str, row: Sequence[Any]) -> Any:
         """Read a cell: a number in its unit, or nothing for a missing value."""
-        if value is None or self._is_missing(value):
+        if value is None or self._is_missing(value, kind, row):
             return None
-        is_number = self.kind in NUMBERS or (
-            self.kind == "OBJECT" and type(value) in {int, float}
+        is_number = kind in NUMBERS or (
+            kind == "OBJECT" and type(value) in {int, float}
         )
         if not is_number:
             return value
         found = number(value)
-        is_text = found is None or self.kind == "BIG_DECIMAL"
+        is_text = found is None or kind == "BIG_DECIMAL"
         if is_text and self.is_plain and self.spec.scale == 1:
             # A stored Infinity is a value, and a decimal keeps all of its digits.
             return value
-        if found is not None and self.kind in WHOLE:
+        if found is not None and kind in WHOLE:
             found = int(found)
         return scaled(found, self.spec)
 
-    def _is_missing(self, value: Any) -> bool:
-        markers = _NO_OBJECT if self.kind == "OBJECT" else _NO_VALUE
-        if not self.is_plain and value in markers:
+    def _is_missing(self, value: Any, kind: str, row: Sequence[Any]) -> bool:
+        if self.evidence is not None:
+            proof = row[self.evidence]
+            if type(proof) is not int:
+                raise CheckFailedError(UNREADABLE)
+            if self.is_plain:
+                # The broker writes local time without a zone. The companion
+                # LONG is the stored epoch millisecond, independent of that zone.
+                return proof == 0
+            if proof == 0 and self.marker == (kind, value):
+                return True
+        if kind == "OBJECT" and value in ("Infinity", "-Infinity", "NaN"):
             return True
         column = self.column
-        if column is None or not column.marks_missing:
-            return False
-        if self.kind == "TIMESTAMP":
-            return _EPOCH.fullmatch(str(value)) is not None
-        return as_json(column.default) in (value, number(value))
+        return bool(
+            column
+            and column.marks_missing
+            and as_json(column.default) in (value, number(value))
+        )
 
 
 class _Written:
@@ -244,6 +281,8 @@ class _Written:
         self.table = {
             name.lower(): column for name, column in self.bound.table.columns.items()
         }
+        self.extra: dict[str, str] = {}
+        self.outputs = self._outputs()
 
     def answer(self) -> Outcome:
         """Fill the slots, run the SQL and read its rows."""
@@ -265,7 +304,8 @@ class _Written:
         limit = min(request.limit or DEFAULT_ROWS, most)
         if request.limit > most:
             findings.notice(f"The limit was lowered to {most}, the most allowed.")
-        sql = self.template.render({**slots, LIMIT: str(limit + 1)})
+        extra = [f"{expr} AS {quote(name)}" for expr, name in self.extra.items()]
+        sql = self.template.render({**slots, LIMIT: str(limit + 1)}, extra)
         options = [*EVERY_GROUP, f"numGroupsLimit={groups_limit(self.policy)}"]
         covers = f"For {covered(coverage, window)}"
         if self.said:
@@ -285,7 +325,7 @@ class _Written:
         describe_batch(session, coverage, window, findings)
         rows = self._rows(found)
         more = len(rows) > limit
-        self._say_names(found.types, rows[:limit])
+        self._say_names(rows[:limit])
         content |= {
             "rows": rows[:limit],
             "total_rows": None if more else len(rows),
@@ -382,7 +422,8 @@ class _Written:
             raise CheckFailedError(found.reason)
         names = [str(name).lower() for name in found.columns]
         if (
-            names != [name.lower() for name in self.template.columns]
+            names
+            != [name.lower() for name in (*self.template.columns, *self.extra.values())]
             or len(found.types) != len(names)
             or not all(isinstance(kind, str) for kind in found.types)
             or any(len(row) != len(names) for row in found.rows)
@@ -405,29 +446,73 @@ class _Written:
             columns.append({"name": item.name, "kind": "column", **written})
         return columns
 
-    def _outputs(self, kinds: Sequence[str]) -> Iterator[_Output]:
-        """Find out which columns of the table the answer shows."""
+    def _outputs(self) -> list[_Output]:
+        """Identify stored values and the evidence needed for ambiguous results."""
         items = self.template.select.expressions
-        for spec, kind, item in zip(self._described(), kinds, items, strict=True):
-            shown = item.unalias()
+        indexes: dict[str, int] = {}
+        reserved = {name.lower() for name in self.template.columns} | self.table.keys()
+        for index, item in enumerate(items):
+            call = item.unalias().unnest()
+            if (
+                is_call(call, "COUNT")
+                and len(call.expressions) == 1
+                and isinstance(call.expressions[0], exp.Star)
+            ):
+                indexes["COUNT(*)"] = index
+
+        def evidence(sql: str) -> int:
+            if sql not in indexes:
+                index = len(items) + len(self.extra)
+                name = f"__pinot_evidence_{index}"
+                while name in reserved:
+                    name += "_"
+                self.extra[sql] = name
+                indexes[sql] = index
+            return indexes[sql]
+
+        outputs = []
+        for spec, item in zip(self._described(), items, strict=True):
+            shown = item.unalias().unnest()
             is_plain = isinstance(shown, exp.Column)
+            coalesced = is_call(shown, "COALESCE")
+            if coalesced and shown.expressions:
+                shown = shown.expressions[0].unnest()
+            cast = shown if isinstance(shown, exp.Cast) else None
+            if cast is not None:
+                shown = cast.this.unnest()
             if isinstance(shown, exp.Filter):
                 shown = shown.this
+            marker = None
+            proof = None
             if isinstance(shown, exp.Anonymous) and shown.expressions:
-                is_one = function_name(shown) in _ONE_OF_THEM
-                shown = shown.expressions[0] if is_one else shown
+                marker = _empty_marker(shown, cast, coalesced)
+                if marker is not None:
+                    proof = evidence("COUNT(*)" + self.template.filter_sql(shown))
+                if function_name(shown) in _ONE_OF_THEM:
+                    shown = shown.expressions[0].unnest()
             name = shown.name.lower() if isinstance(shown, exp.Column) else ""
-            yield _Output(spec, kind, self.table.get(name), is_plain)
+            column = self.table.get(name)
+            if (
+                is_plain
+                and column
+                and column.type == "TIMESTAMP"
+                and column.marks_missing
+                and column.single_value
+            ):
+                proof = evidence(f"CAST({quote(column.name)} AS LONG)")
+            outputs.append(_Output(spec, column, is_plain, proof, marker))
+        return outputs
 
     def _rows(self, found: Answer) -> list[list[Any]]:
         """Read the cells, and put a label in place of a missing value."""
         columns = []
-        for index, output in enumerate(self._outputs(found.types)):
+        for index, output in enumerate(self.outputs):
+            kind = found.types[index]
             stored = [row[index] for row in found.rows]
-            cells = [output.read(value) for value in stored]
+            cells = [output.read(row[index], kind, row) for row in found.rows]
             label = self._label(output, stored, cells) if output.is_plain else None
             columns.append([label if cell is None else cell for cell in cells])
-            if output.kind == "TIMESTAMP" and any(cells):
+            if kind == "TIMESTAMP" and any(cells):
                 self.findings.notice(
                     f"Pinot writes the times in {output.spec.name} in the time zone "
                     "that it runs in, which is usually UTC."
@@ -459,11 +544,11 @@ class _Written:
 
     # What to know about it.
 
-    def _say_names(self, kinds: Sequence[str], rows: Sequence[Sequence[Any]]) -> None:
+    def _say_names(self, rows: Sequence[Sequence[Any]]) -> None:
         """Say what the codes in the columns that show a dimension stand for."""
         held = [
             (output.spec.name, item, [row[index] for row in rows])
-            for index, output in enumerate(self._outputs(kinds))
+            for index, output in enumerate(self.outputs)
             for item in self.bound.dimensions.values()
             if output.is_plain and item.column is output.column and not item.spec.hidden
         ]

@@ -11,7 +11,7 @@ import re
 from sqlglot import exp
 
 from ..query_shape import needs_multi_stage
-from ..sql_text import bound_rows, read_statement
+from ..sql_text import _tokens, _words, bound_rows, read_statement
 from .physical import Value
 from .syntax import GIVEN, RANGES, literal_value, plain
 
@@ -39,7 +39,7 @@ class Template:
     sources: frozenset[str]
     lists: frozenset[str]
 
-    def render(self, slots: Mapping[str, str]) -> str:
+    def render(self, slots: Mapping[str, str], extra: Sequence[str] = ()) -> str:
         """Put the literals in, in one pass, so that no literal is read as a slot."""
 
         def written(match: re.Match[str]) -> str:
@@ -47,7 +47,36 @@ class Template:
             # In 5000-{{x}}, a negative number would start a comment.
             return f" {text}" if text.startswith("-") else text
 
-        return _STAND_IN.sub(written, self.text)
+        text = self.text
+        if extra:
+            # Preserve the owner's SQL, including dialect-specific functions, and
+            # append columns so that positional GROUP BY and ORDER BY still work.
+            end = next(
+                end for word, end, depth in _words(text) if word == "FROM" and not depth
+            )
+            at = end - len("FROM")
+            text = f"{text[:at].rstrip()}, {', '.join(extra)} {text[at:]}"
+        return _STAND_IN.sub(written, text)
+
+    def filter_sql(self, call: exp.Anonymous) -> str:
+        """Copy this aggregate's FILTER verbatim, including any parameter slots."""
+        if not isinstance(call.parent, exp.Filter):
+            return ""
+        # Only single-table SQL without subqueries is accepted. The first pair
+        # of parentheses encloses the arguments, the second the FILTER.
+        start = call.meta["start"]
+        depth = 0
+        after = None
+        for token in _tokens(self.text[start:]):
+            if token[0] == "(":
+                depth += 1
+            elif token[0] == ")":
+                depth -= 1
+                if not depth:
+                    if after is not None:
+                        return " " + self.text[after : start + token.end()].strip()
+                    after = start + token.end()
+        raise ValueError("Cannot read aggregate FILTER")
 
     def filled(self, values: Mapping[str, Value]) -> exp.Select:
         """Copy the SELECT for a check that reads a value in some of the slots."""

@@ -1285,6 +1285,118 @@ def test_a_large_sum_keeps_all_its_digits():
     assert content["rows"] == [[large]]
 
 
+@pytest.mark.parametrize("total", [-(2**31) - 1, -(2**31), -(2**31) + 1])
+def test_a_sum_can_equal_another_types_missing_value(total):
+    rows = [
+        {"ts": FIRST, "amount": total // 2, "is_bot": False},
+        {"ts": FIRST + 1, "amount": total - total // 2, "is_bot": False},
+        {"ts": LAST},
+    ]
+    query = checked(select(f'SUM("amount") AS "total", {COUNT}'))
+    content = ask(holding(rows), query)
+    assert content["status"] == "complete"
+    assert content["rows"] == [[total, 2]]
+
+
+@pytest.mark.parametrize("stamp", [0, 1, 3723123, 3600000, -1])
+@pytest.mark.parametrize("offset", [0, -7, 5.5])
+def test_only_the_epoch_is_a_missing_timestamp(stamp, offset):
+    # The broker's local time has no offset in it. Both 00:00 and 01:00
+    # could spell the epoch, but only one stored millisecond value does.
+    from datetime import timedelta, timezone
+
+    from semantic_pinot import _time_text
+
+    shown = _time_text(stamp, timezone(timedelta(hours=offset)))
+    rows = [
+        {"ts": FIRST, "city": "Bonn", "stamp": stamp, "is_bot": False},
+        {"ts": LAST},
+    ]
+    pinot = holding(rows)
+
+    def local_time(sql, payload):
+        if ' AS "at"' in sql and not sql.startswith("EXPLAIN"):
+            payload["resultTable"]["rows"][0][1] = shown
+
+    pinot.tamper = local_time
+    query = checked(select('"city" AS "city", "stamp" AS "at"', 'ORDER BY "city"'))
+    content = ask(pinot, query)
+    assert content["status"] == "complete"
+    assert content["rows"] == [["Bonn", shown if stamp else None]]
+    assert [item["name"] for item in content["columns"]] == ["city", "at"]
+
+
+def test_empty_filtered_aggregate_needs_its_own_input_count():
+    rows = [
+        {"ts": FIRST, "amount": 2**31 - 1, "city": "Bonn", "is_bot": False},
+        {"ts": FIRST + 1, "amount": 123, "city": "Oslo", "is_bot": False},
+        {"ts": LAST},
+    ]
+    pinot = holding(rows)
+
+    # Pinot casts the empty minimum (+Infinity) to the largest INT.
+    def cast_min(sql, payload):
+        if ' AS "low"' in sql and not sql.startswith("EXPLAIN"):
+            table = payload["resultTable"]
+            table["dataSchema"]["columnDataTypes"][1] = "OBJECT"
+            for row in table["rows"]:
+                row[1] = 2**31 - 1
+
+    pinot.tamper = cast_min
+    item = """CAST(MIN("amount") FILTER (WHERE "city" = 'Bonn') AS INT) AS "low" """
+    query = checked(
+        select(f'"city" AS "city", {item}, {COUNT}', 'AND "amount" > 0', by("city"))
+    )
+    content = ask(pinot, query)
+    assert content["status"] == "complete"
+    assert content["rows"] == [["Bonn", 2**31 - 1, 1], ["Oslo", None, 1]]
+
+
+@pytest.mark.parametrize(
+    ("call", "kind", "rows", "expected"),
+    [
+        ('MAXLONG("user_id")', "LONG", 1, None),
+        ('MAXLONG("amount")', "LONG", 1, -(2**63)),
+        ('MAXLONG("amount")', "LONG", 0, None),
+        ('CAST(MAXLONG("amount") AS LONG)', "OBJECT", 0, None),
+        ('COALESCE(MAXLONG("amount"), 0)', "OBJECT", 0, None),
+        ('COALESCE(MAXLONG("amount"), 0)', "OBJECT", 1, -(2**63)),
+    ],
+)
+def test_an_empty_marker_can_also_be_a_stored_long(pinot, call, kind, rows, expected):
+    def answer(sql, payload):
+        if call in sql:
+            schema = {"columnNames": ["found", "n"], "columnDataTypes": [kind, "LONG"]}
+            result = {"dataSchema": schema, "rows": [[-(2**63), rows]]}
+            payload |= {"exceptions": [], "resultTable": result}
+
+    pinot.tamper = answer
+    query = checked(select(f'{call} AS "found", {COUNT}', 'AND "amount" IS NOT NULL'))
+    content = ask(pinot, query)
+    assert content["rows"] == [[expected, rows]]
+
+
+def test_only_the_matching_filtered_rows_count_as_input():
+    rows = [
+        {"ts": FIRST, "amount": 2**31 - 1, "city": "FROM (Bonn)", "is_bot": False},
+        {"ts": LAST},
+    ]
+    param = {"name": "town", "dimension": "city"}
+    item = 'CAST(MIN("amount") FILTER (WHERE ("city" = {{town}})) AS INT)'
+    query = checked(
+        select(f'{item} AS "__pinot_evidence_1"', 'AND "amount" > 0'),
+        parameters=[param],
+    )
+    pinot = holding(rows)
+    planned = ask(pinot, query, parameters={"town": "FROM (Bonn)"}, dry_run=True)
+    sql = planned["plan"]["sql"]
+    assert sql.count("""FILTER (WHERE ("city" = 'FROM (Bonn)'))""") == 2
+    assert sql.count('AS "__pinot_evidence_1"') == 1
+    assert ask(pinot, query, parameters={"town": "FROM (Bonn)"})["rows"] == [
+        [2**31 - 1]
+    ]
+
+
 def test_a_missing_time_is_no_value():
     rows = [{"ts": FIRST, "city": "Bonn", "is_bot": False}, {"ts": LAST}]
     query = checked(select('"city" AS "city", "stamp" AS "at"', 'ORDER BY "city"'))

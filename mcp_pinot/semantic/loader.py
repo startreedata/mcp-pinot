@@ -151,7 +151,7 @@ def _read(file: Path) -> Model:
 
 def _parsed(text: str, is_json: bool) -> Any:
     if not is_json:
-        return yaml.load(text, Loader=_YamlLoader)  # noqa: S506
+        return _parsed_yaml(text)
     repeats: list[str] = []
     odd: list[str] = []
 
@@ -162,13 +162,21 @@ def _parsed(text: str, is_json: bool) -> Any:
     content = json.loads(text, object_pairs_hook=noted, parse_constant=odd.append)
     if repeats:
         # The other reader refuses this too, and it knows the line.
-        yaml.load(text.replace("\t", " "), Loader=_YamlLoader)  # noqa: S506
+        _parsed_yaml(text.replace("\t", " "))
         raise ValueError(f"{repeats[0]} is written twice")
     if odd:
         rest = _JSON_TEXT.sub(lambda match: " " * len(match[0]), text)
         line = text.count("\n", 0, rest.index(odd[0])) + 1
         raise ValueError(f"line {line}: {odd[0]} is not a number of this format")
     return content
+
+
+def _parsed_yaml(text: str) -> Any:
+    loader = _YamlLoader(text)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
 
 
 class _YamlLoader(yaml.SafeLoader):

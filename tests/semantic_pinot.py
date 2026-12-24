@@ -24,6 +24,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Any
+from weakref import finalize
 from zoneinfo import ZoneInfo
 
 from pinotdb import DataError, NativeQueryResult
@@ -157,6 +158,7 @@ class FakePinot:
         # The tables for which the broker has nobody to ask.
         self._empty: set[str] = set()
         self._db = sqlite3.connect(":memory:", check_same_thread=False)
+        finalize(self, self._db.close)
         # Without this, SQLite takes an unknown column in quotes for a text.
         self._db.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
         self._db.create_function("DATETRUNC", -1, _truncate, deterministic=True)

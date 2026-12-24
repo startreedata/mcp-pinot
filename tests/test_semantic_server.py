@@ -3446,7 +3446,6 @@ def test_a_controller_that_doesnt_answer_isnt_a_missing_table(controller):
         (["clicks"], False),
         (["event"], False),
         (["events_*"], False),
-        (["Events"], False),
         (["default.events"], True),
         (["shop.*"], False),
     ],

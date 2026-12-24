@@ -1,6 +1,7 @@
 """What the layer reads from a table, and which of its rows count in a number."""
 
 from collections import Counter
+from contextlib import closing
 from copy import copy
 from datetime import timedelta
 from decimal import Decimal
@@ -1787,12 +1788,13 @@ def results(condition, column, default, is_null):
     """Tell whether a missing row passes, for each thing that the other column holds."""
     for name, empty in (("IS NOT NULL", not is_null), ("IS NULL", is_null)):
         condition = condition.replace(f'"{column}" {name}', str(int(empty)))
-    row, others = sqlite3.connect(":memory:"), re.findall(r'"other" = \d+', condition)
-    for truths in product("01", repeat=len(others)):
-        known = iter(truths)
-        fixed = re.sub(r'"other" = \d+', lambda _, k=known: next(k), condition)
-        sql = f'SELECT {fixed} FROM (SELECT ? AS "{column}")'  # noqa: S608
-        yield row.execute(sql, [default]).fetchone()[0]
+    others = re.findall(r'"other" = \d+', condition)
+    with closing(sqlite3.connect(":memory:")) as row:
+        for truths in product("01", repeat=len(others)):
+            known = iter(truths)
+            fixed = re.sub(r'"other" = \d+', lambda _, k=known: next(k), condition)
+            sql = f'SELECT {fixed} FROM (SELECT ? AS "{column}")'  # noqa: S608
+            yield row.execute(sql, [default]).fetchone()[0]
 
 
 @pytest.mark.parametrize("nulls", [True, False])

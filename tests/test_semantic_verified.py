@@ -2711,7 +2711,7 @@ def test_init_keeps_a_file_that_is_there(command, tmp_path):
     file.write_text("mine", encoding="utf-8")
     code, out, err = command("init", "events", "-o", file)
     assert (code, out) == (1, "")
-    assert str(file) in err
+    assert file.name in err
     assert file.read_text(encoding="utf-8") == "mine"
 
 

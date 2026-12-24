@@ -34,8 +34,8 @@ def main(argv: Sequence[str], pinot: Pinot) -> int:
         if args.command == "init":
             return _init(args.table, args.output, pinot)
         if args.command == "validate":
-            return _validate(Path(args.path), pinot, args.offline, args.strict)
-        return _query(Path(args.path), args.request, pinot, args.json)
+            return _validate(args.path, pinot, args.offline, args.strict)
+        return _query(args.path, args.request, pinot, args.json)
     except UNREACHABLE as error:
         print(trouble(error), file=sys.stderr)
     except (OSError, ValueError) as error:
@@ -52,17 +52,19 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     init = commands.add_parser("init", help="write a first draft for a table")
     init.add_argument("table", help="name of the table")
-    init.add_argument("-o", "--output", help="new file to write, instead of printing")
+    init.add_argument(
+        "-o", "--output", type=Path, help="new file to write, instead of printing"
+    )
     validate = commands.add_parser(
         "validate", help="check model files, and try all of their parts on Pinot"
     )
-    validate.add_argument("path", help="model file, or a folder of them")
+    validate.add_argument("path", type=Path, help="model file, or a folder of them")
     validate.add_argument(
         "--offline", action="store_true", help="only read the files, without Pinot"
     )
     validate.add_argument("--strict", action="store_true", help="fail on warnings, too")
     query = commands.add_parser("query", help="ask a model something, also a draft")
-    query.add_argument("path", help="model file, or a folder of them")
+    query.add_argument("path", type=Path, help="model file, or a folder of them")
     query.add_argument(
         "request", help="arguments of a tool as JSON, a file with them, or - for stdin"
     )
@@ -72,14 +74,14 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _init(table: str, output: str | None, pinot: Pinot) -> int:
+def _init(table: str, output: Path | None, pinot: Pinot) -> int:
     table = without_type(table)
     text = draft(table, pinot.get_table_definition(table) or {})
     if output is None:
         print(text, end="")
         return 0
-    Path(output).parent.mkdir(parents=True, exist_ok=True)
-    with Path(output).open("x", encoding="utf-8") as file:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as file:
         file.write(text)
     print(f"Wrote {output}. Replace every TODO in it.")
     return 0

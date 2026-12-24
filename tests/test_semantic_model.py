@@ -1378,6 +1378,14 @@ def test_an_exact_measure_counts_the_same_as_the_estimate(change, problems):
     assert problem.startswith("metrics[active_users].exact_measure: users_exact has")
 
 
+def test_an_already_exact_distinct_count_can_keep_its_exact_measure(problems):
+    # The native quickstart uses this model for its random questions.
+    usual = {"measures[users].aggregation": "distinct_count"}
+    assert problems(usual) == []
+    [problem] = problems(usual | {"measures[users_exact].aggregation": "sum"})
+    assert problem.startswith("metrics[active_users].exact_measure: ")
+
+
 def test_the_mean_is_not_an_exact_percentile(problems):
     [problem] = problems({"metrics[p95_duration].exact_measure": "durations"})
     assert problem.startswith("metrics[p95_duration].exact_measure: ")

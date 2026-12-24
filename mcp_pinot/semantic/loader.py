@@ -448,7 +448,7 @@ def _exact(model: Model, metric: Metric) -> Iterator[str]:
         return
     if exact.aggregation in _ESTIMATES:
         yield f"{exact.id} is an estimate, too"
-    elif usual.aggregation != "distinct_count_hll":
+    elif usual.aggregation not in {"distinct_count_hll", "distinct_count"}:
         yield f"{usual.aggregation} has no exact variant"
     elif exact.aggregation != "distinct_count":
         yield f"{exact.id} has to use distinct_count to count the same as {usual.id}"

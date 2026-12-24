@@ -1,0 +1,380 @@
+"""The semantic layer on a real Pinot, against numbers computed from the raw rows.
+
+This needs Pinot's batch quickstart, and adds two small tables to it:
+
+    MCP_PINOT_QUICKSTART=1 pytest tests/test_semantic_quickstart.py
+"""
+
+from collections import defaultdict
+import json
+import os
+from pathlib import Path
+import random
+import re
+import sys
+import time
+
+from fastmcp import Client
+from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import ToolError
+import pytest
+import requests
+from semantic_pinot import END, events_model, events_table, serve
+from test_semantic_random import METRICS, ROWS, a_world, check
+
+from mcp_pinot.config import PinotConfig
+from mcp_pinot.pinot_client import PinotClient
+from mcp_pinot.semantic.cli import main
+from mcp_pinot.semantic.loader import load_models
+from mcp_pinot.semantic.request import QueryRequest
+from mcp_pinot.semantic.service import Service
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("MCP_PINOT_QUICKSTART"), reason="needs Pinot's quickstart"
+)
+
+ROOT = Path(__file__).parent.parent
+MODELS = str(ROOT / "examples" / "semantic_models")
+CONTROLLER = os.environ.get("PINOT_CONTROLLER_URL", "http://localhost:9000")
+BROKER = os.environ.get("PINOT_BROKER_URL", "http://localhost:8000")
+# The last seven days in airlineStats, 2014-01-25 to 2014-01-31.
+WEEK = range(16095, 16102)
+TABLES = {True: "semantic_events", False: "semantic_events_plain"}
+
+
+def sql(statement: str) -> list[list]:
+    """Send a statement straight to the broker."""
+    answer = requests.post(f"{BROKER}/query/sql", json={"sql": statement}, timeout=60)
+    answer.raise_for_status()
+    content = answer.json()
+    assert not content["exceptions"], content
+    return content["resultTable"]["rows"]
+
+
+@pytest.fixture(scope="module")
+def pinot():
+    host, port = BROKER.split("://")[1].split(":")
+    return PinotClient(
+        PinotConfig(
+            controller_url=CONTROLLER,
+            broker_host=host,
+            broker_port=int(port),
+            broker_scheme=BROKER.split("://")[0],
+            username=None,
+            password=None,
+            token=None,
+            database="",
+            use_msqe=True,
+        )
+    )
+
+
+@pytest.fixture(scope="module")
+def flights():
+    """Read all of airlineStats, with None for what Pinot stores as missing."""
+    columns = [
+        *("DaysSinceEpoch", "Carrier", "Origin", "Dest", "TailNum", "Cancelled"),
+        *("CancellationCode", "Diverted", "DepTime", "DepDelay", "ArrDelay"),
+        *("ArrDel15", "Distance", "DistanceGroup"),
+    ]
+    rows = sql(f'SELECT "{'", "'.join(columns)}" FROM "airlineStats" LIMIT 100000')  # noqa: S608
+    assert len(rows) == 9746
+    missing = {-(2**31), "null"}
+    return [
+        {
+            name: None if cell in missing else cell
+            for name, cell in zip(columns, row, strict=True)
+        }
+        for row in rows
+    ]
+
+
+@pytest.fixture(scope="module")
+def tables():
+    """Create the table of the random events, with and without null vectors."""
+    known = requests.get(f"{CONTROLLER}/tables", timeout=60).json()["tables"]
+    for nulls, name in TABLES.items():
+        if name not in known:
+            load(name, nulls)
+        deadline = time.monotonic() + 90
+        # A table without its segments counts nothing, or isn't known to the broker.
+        while True:
+            content = requests.post(
+                f"{BROKER}/query/sql",
+                json={"sql": f'SELECT COUNT(*) FROM "{name}"'},  # noqa: S608
+                timeout=60,
+            ).json()
+            if not content["exceptions"]:
+                [[count]] = content["resultTable"]["rows"]
+                assert count <= len(ROWS), f"{name} has rows of something else"
+                if count == len(ROWS):
+                    break
+            assert time.monotonic() < deadline, f"{name} doesn't get its rows"
+            time.sleep(1)
+    return TABLES
+
+
+def load(name: str, nulls: bool) -> None:
+    definition = events_table(name, nulls=nulls)
+    config = {"tableType": "OFFLINE", "tenants": {}, "metadata": {}}
+    config |= definition["offline"]
+    config["segmentsConfig"]["replication"] = "1"
+    for path, content in (("schemas", definition["schema"]), ("tables", config)):
+        answer = requests.post(f"{CONTROLLER}/{path}", json=content, timeout=60)
+        assert answer.ok, answer.text
+    # Several segments, so that Pinot has something to merge.
+    for part in range(3):
+        lines = "\n".join(json.dumps(row) for row in ROWS[part::3])
+        answer = requests.post(
+            f"{CONTROLLER}/ingestFromFile",
+            params={
+                "tableNameWithType": f"{name}_OFFLINE",
+                "batchConfigMapStr": '{"inputFormat": "json"}',
+            },
+            files={"file": (f"{name}_{part}.json", lines.encode())},
+            timeout=120,
+        )
+        assert answer.ok, answer.text
+
+
+def mean(values: list) -> float:
+    return sum(values) / len(values)
+
+
+def week_by_carrier(flights: list[dict]) -> dict[str, dict[str, float]]:
+    """Compute the example's metrics for each airline in the last seven days."""
+    groups = defaultdict(list)
+    for flight in flights:
+        if flight["DaysSinceEpoch"] in WEEK:
+            groups[flight["Carrier"]].append(flight)
+    found = {}
+    for carrier, rows in groups.items():
+
+        def held(column: str, rows: list[dict] = rows) -> list:
+            return [row[column] for row in rows if row[column] is not None]
+
+        cancelled = sum(row["Cancelled"] == 1 for row in rows)
+        found[carrier] = {
+            "total_flights": len(rows),
+            "cancelled_flights": cancelled,
+            "flown_flights": len(rows) - cancelled,
+            "cancellation_rate": cancelled / len(rows),
+            "late_flights": sum(held("ArrDel15")),
+            "late_arrival_rate": mean(held("ArrDel15")),
+            "avg_arrival_delay": mean(held("ArrDelay")),
+            "avg_departure_delay": mean(held("DepDelay")),
+            "aircraft": len(set(held("TailNum"))),
+        }
+    return found
+
+
+def test_the_guide_shows_what_the_command_prints(pinot, capsys):
+    guide = (ROOT / "docs" / "semantic-layer.md").read_text(encoding="utf-8")
+    command = r"```bash\nmcp-pinot semantic query \S+ '(.*?)'\n```\n\n```text\n(.*?)```"
+    [(request, output)] = re.findall(command, guide, re.DOTALL)
+    assert main(["query", MODELS, request], pinot) == 0
+    assert capsys.readouterr().out == output
+
+
+def test_the_rules_of_the_example_are_true(flights):
+    for flight in flights:
+        is_cancelled = flight["Cancelled"] == 1
+        has_arrived = not is_cancelled and flight["Diverted"] == 0
+        never_left = is_cancelled and flight["DepTime"] is None
+        assert (flight["ArrDelay"] is not None) == has_arrived
+        assert (flight["DepDelay"] is None) == never_left
+        assert (flight["CancellationCode"] is not None) == is_cancelled
+
+
+def test_the_example_model_fits_its_table(pinot, capsys):
+    assert main(["validate", MODELS], pinot) == 0
+    assert "no errors" in capsys.readouterr().out
+
+
+def test_a_draft_reads_as_a_model(pinot, tmp_path):
+    draft = tmp_path / "flights.yaml"
+    assert main(["init", "airlineStats", "--output", str(draft)], pinot) == 0
+    assert main(["validate", "--offline", str(draft)], pinot) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_client_gets_the_numbers_of_the_rows(flights):
+    """Start the server as a client does, and use every tool of the layer."""
+    wanted = week_by_carrier(flights)
+    server = StdioTransport(
+        sys.executable,
+        ["-m", "mcp_pinot.server", "--semantic-models", MODELS],
+        env={
+            **os.environ,
+            "MCP_TRANSPORT": "stdio",
+            "PINOT_CONTROLLER_URL": CONTROLLER,
+            "PINOT_BROKER_URL": BROKER,
+        },
+        cwd=str(ROOT),
+    )
+    async with Client(server, timeout=60, init_timeout=60) as client:
+
+        async def ask(tool: str, **arguments) -> dict:
+            result = await client.call_tool(tool, arguments)
+            return result.structured_content
+
+        found = await ask("find_metrics", query="average arrival delay by airline")
+        [call] = [item["arguments"] for item in found["follow_ups"]]
+        assert call["metrics"] == ["avg_arrival_delay"]
+        assert (await ask("query_metrics", **call))["status"] == "complete"
+
+        week = {"range": {"last": 7, "unit": "day"}}
+        names = list(wanted["DL"])
+        for some in (names[:4], names[4:]):
+            answer = await ask(
+                "query_metrics",
+                dataset="airline_stats",
+                metrics=some,
+                dimensions=["airline"],
+                time=week,
+            )
+            assert answer["status"] == "complete"
+            assert {row[0]: row[1:] for row in answer["rows"]} == {
+                carrier: pytest.approx([numbers[name] for name in some])
+                for carrier, numbers in wanted.items()
+            }
+
+        values = await ask(
+            "lookup_values",
+            dataset="airline_stats",
+            dimension="carrier",
+            values=["Delta"],
+            time=week["range"],
+        )
+        assert values["rows"][0][-1] == wanted["DL"]["total_flights"]
+
+        routes = defaultdict(int)
+        for flight in flights:
+            if flight["Carrier"] == "DL" and flight["DaysSinceEpoch"] in WEEK:
+                routes[flight["Origin"], flight["Dest"]] += 1
+        busiest = await ask(
+            "run_verified_query",
+            dataset="airline_stats",
+            id="busiest_routes",
+            parameters={"carrier": "Delta"},
+            time=week["range"],
+        )
+        assert (busiest["status"], busiest["total_rows"]) == ("truncated", len(routes))
+        counts = sorted(routes.values(), reverse=True)
+        assert [row[2] for row in busiest["rows"]] == counts[:10]
+        assert all(routes[origin, dest] == n for origin, dest, n in busiest["rows"])
+
+        # The same question in SQL: first as it is easily written, then with care.
+        naive = 'SELECT AVG("ArrDelay") FROM "airlineStats"'
+        careful = (
+            f'{naive} WHERE "DaysSinceEpoch" >= 16095 AND "DaysSinceEpoch" < 16102 '
+            'AND "ArrDelay" > -2147483648'
+        )
+        assert sql(naive)[0][0] < -(10**8)
+        with pytest.raises(ToolError, match="SEMANTIC_MODEL_MISMATCH"):
+            await ask("read_query", query=naive)
+        [row] = (await ask("read_query", query=careful))["rows"]
+        total = await ask(
+            "query_metrics",
+            dataset="airline_stats",
+            metrics=["avg_arrival_delay"],
+            time=week,
+        )
+        assert total["rows"][0] == pytest.approx([*row.values()])
+
+
+# Some numbers of the week, each with SQL that gives it and SQL that seems to.
+NUMBERS = {
+    "how late the late flights are": (
+        lambda delays: mean([delay for delay in delays if (delay or 0) > 0]),
+        [
+            'AVG("ArrDelay") FROM {week} AND "ArrDelay" > 0',
+            'AVG("ArrDelay") FILTER (WHERE "ArrDelay" > 0) FROM {week}',
+            'AVG(CASE WHEN "ArrDelay" > 0 THEN "ArrDelay" END) FROM {week}',
+            'AVG(CASE WHEN "ArrDelay" > 0 THEN "ArrDelay" ELSE NULL END) FROM {week}',
+            'AVG(1.0 * CASE WHEN "ArrDelay" > 0 THEN "ArrDelay" END) FROM {week}',
+            'SUM(CASE WHEN "ArrDelay" > 0 THEN "ArrDelay" END) * 1.0 / '
+            'COUNT(CASE WHEN "ArrDelay" > 0 THEN 1 END) FROM {week}',
+        ],
+    ),
+    "how many flights arrived": (
+        lambda delays: sum(delay is not None for delay in delays),
+        [
+            'COUNT(*) FROM {week} AND "ArrDelay" <> -2147483648',
+            'COUNT(*) FROM {week} AND "ArrDelay" IS NOT NULL',
+            'COUNT("ArrDelay") FROM {week}',
+            'SUM(CASE WHEN "ArrDelay" IS NULL THEN 0 ELSE 1 END) FROM {week}',
+            'SUM(CASE WHEN "ArrDelay" <> -2147483648 THEN 1 ELSE 0 END) FROM {week}',
+        ],
+    ),
+    "the mean with a zero for each missing delay": (
+        lambda delays: mean([delay or 0 for delay in delays]),
+        [
+            'AVG(COALESCE("ArrDelay", 0)) FROM {week}',
+            'AVG(CASE WHEN "ArrDelay" IS NULL THEN 0 ELSE "ArrDelay" END) FROM {week}',
+            'AVG(CASE WHEN "ArrDelay" = -2147483648 THEN 0 ELSE "ArrDelay" END) '
+            "FROM {week}",
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("question", NUMBERS)
+def test_sql_comes_back_only_if_an_engine_gets_its_number_wrong(
+    pinot, flights, question
+):
+    service = Service(load_models(Path(MODELS)), pinot)
+    compute, statements = NUMBERS[question]
+    delays = [row["ArrDelay"] for row in flights if row["DaysSinceEpoch"] in WEEK]
+    week = f'"airlineStats" WHERE "DaysSinceEpoch" >= {WEEK[0]}'
+    seen = set()
+    for statement in statements:
+        query = "SELECT " + statement.format(week=week)
+        numbers = []
+        for engine in (True, False):
+            numbers += sql(f"SET useMultistageEngine = {engine}; {query}")
+        is_right = numbers == [[pytest.approx(compute(delays))]] * 2
+        for engine in (True, False):
+            assert (service.objections(query, engine) == []) == is_right, query
+        seen.add(is_right)
+    assert seen == {True, False}
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_random_questions_agree_with_plain_python(seed, pinot, tables):
+    chance = random.Random(seed)  # noqa: S311
+    world = a_world(chance)
+    service = world.service(pinot, tables[world.nulls], exact=True)
+    known = [name for name in METRICS if name != "p95_duration"]
+    asked = sum(check(chance, world, service, known) for _ in range(40))
+    assert asked > 10
+
+
+def test_estimates_are_close(pinot, tables):
+    model = events_model()
+    model["dataset"] |= {"table": tables[True], "default_filters": []}
+    service = serve(pinot, model, now=END + 1)
+    answer = service.query_metrics(
+        QueryRequest.model_validate(
+            {
+                "dataset": "events",
+                "metrics": ["active_users", "p95_duration"],
+                "dimensions": ["platform"],
+                "time": {"range": {"start": "2026-10-20", "end": "2026-11-08"}},
+            }
+        )
+    ).content
+    assert len(answer["approximation"]) == 2
+    assert len(answer["rows"]) == 4
+    start = END - 19 * 24 * 3_600_000
+    for platform, users, slowest in answer["rows"]:
+        rows = [
+            row
+            for row in ROWS
+            if (row["platform"] or "unknown") == platform and row["ts"] >= start
+        ]
+        exact = len({row["user_id"] for row in rows} - {None})
+        assert users == pytest.approx(exact, rel=0.06)
+        durations = [row["duration_ms"] for row in rows if row["duration_ms"]]
+        below = sum(duration < slowest for duration in durations) / len(durations)
+        assert below == pytest.approx(0.95, abs=0.01)

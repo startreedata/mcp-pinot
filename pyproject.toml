@@ -26,6 +26,8 @@ dependencies = [
     "pydantic>=2.12.5",
     "pyyaml>=6.0.1",
     "sqlglot>=30.8.0",
+    # Windows and some small images have no time zone data of their own.
+    "tzdata>=2025.2",
 ]
 
 [project.scripts]
@@ -58,7 +60,7 @@ requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["mcp_pinot", "mcp_pinot.auth"]
+packages = ["mcp_pinot", "mcp_pinot.auth", "mcp_pinot.semantic"]
 
 [tool.setuptools.package-data]
 mcp_pinot = ["py.typed"]

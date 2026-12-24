@@ -43,7 +43,8 @@
         "PINOT_PASSWORD": "${user_config.password}",
         "PINOT_TOKEN": "${user_config.token}",
         "PINOT_USE_MSQE": "${user_config.use_msqe}",
-        "PINOT_REQUEST_TIMEOUT": "${user_config.request_timeout}"
+        "PINOT_REQUEST_TIMEOUT": "${user_config.request_timeout}",
+        "MCP_SEMANTIC_MODELS": "${user_config.semantic_models}"
       }
     }
   },
@@ -62,6 +63,11 @@
     { "name": "create_table_config",          "description": "Preview or create a Pinot table configuration." },
     { "name": "update_table_config",          "description": "Preview or update an existing Pinot table configuration." },
     { "name": "get_table_config",             "description": "Get indexing, retention, tenant, and ingestion configuration for one table." },
+    { "name": "find_metrics", "description": "Find the metrics with a checked definition that a question is about. Needs semantic models." },
+    { "name": "describe_dataset", "description": "Read how the metrics and dimensions of one dataset are defined. Needs semantic models." },
+    { "name": "lookup_values", "description": "Check how a value is stored, or find the values of a dimension. Needs semantic models." },
+    { "name": "query_metrics", "description": "Compute defined metrics, with a verdict on whether the answer is whole. Needs semantic models." },
+    { "name": "run_verified_query", "description": "Answer a question whose query the owner of the data has checked. Needs semantic models." },
     {"name": "begin_investigation", "description": "Open an owner-bound budgeted run using a server-owned incident profile."},
     {"name": "query_incident", "description": "Collect scoped baseline, incident, watermark, change or onset evidence."},
     {"name": "get_trace", "description": "Fetch scoped trace rows with actual span and parent-span identifiers."},
@@ -119,6 +125,13 @@
       "title": "Request Timeout (s)",
       "description": "Per-request timeout in seconds",
       "default": 60,
+      "required": false
+    },
+    "semantic_models": {
+      "type": "string",
+      "title": "Semantic Models",
+      "description": "Path of a semantic model file, or of a folder with several (optional)",
+      "default": "",
       "required": false
     }
   },

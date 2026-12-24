@@ -5,6 +5,17 @@ description: Answer questions from Apache Pinot or StarTree Cloud data with the 
 
 # Working with Pinot through the StarTree Pinot tools
 
+## Use defined metrics where there are any
+
+If `find_metrics` is among your tools, some tables have metrics with a checked definition. For a number from them:
+
+1. Call `find_metrics` with the user's question. If the result says that a word has several meanings, ask the user which one is meant.
+2. Call `query_metrics` with the metrics and dimensions that fit, or `run_verified_query` if one of the checked questions fits. Use `lookup_values` if you aren't sure how a value is written.
+3. Read `verdict` first. Truncated rows are not a total, and a refusal has no numbers: follow `next_step` or ask the user, and never guess.
+4. Tell the user which time the numbers cover, and pass on the notices.
+
+Write SQL only for what the metrics don't cover, and say then that the definition is your own.
+
 ## Find the data before you query it
 
 1. Call `list_tables` to see what exists. Results are paginated; follow `has_more` with `offset` when the list is long.

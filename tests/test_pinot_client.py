@@ -1,3 +1,4 @@
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -189,6 +190,55 @@ class TestPinotClient:
 
         assert broker_headers["Authorization"] == "Bearer broker-token"
         assert controller_headers["Authorization"] == "Bearer controller-token"
+
+    def test_login_in_controller_url_goes_before_a_token_file(
+        self, mock_pinot_config, tmp_path
+    ):
+        """The controller gets the login of its URL, and the broker still the token."""
+        token_file = tmp_path / "token"
+        token_file.write_text("rotated")
+        config = replace(
+            mock_pinot_config,
+            controller_url="http://admin:s3cr3t@controller:9000",
+            token="Bearer stale",
+            token_filename=str(token_file),
+        )
+        pinot = PinotClient(config)
+
+        broker_headers = pinot._create_auth_headers()
+        controller_headers = pinot._create_auth_headers(controller=True)
+
+        assert broker_headers["Authorization"] == "Bearer rotated"
+        assert controller_headers["Authorization"] == "Basic YWRtaW46czNjcjN0"
+
+    def test_login_in_controller_url_is_sent_and_not_logged(
+        self, mock_pinot_config, caplog
+    ):
+        """A URL with a user and a password works, and no log line shows these."""
+        url = "http://admin:s3cr3t@controller:9000"
+        pinot = PinotClient(replace(mock_pinot_config, controller_url=url))
+        sent = []
+
+        def refuse(url, headers, **_):
+            sent.append(headers["Authorization"])
+            response = requests.Response()
+            response.status_code, response.url = 401, url
+            return response
+
+        with (
+            patch("mcp_pinot.pinot_client.requests.get", side_effect=refuse),
+            caplog.at_level(logging.DEBUG, logger="mcp-pinot"),
+        ):
+            with pytest.raises(requests.HTTPError) as failed:
+                pinot.get_tables()
+            with pytest.raises(ValueError, match="not found"):
+                pinot.get_index_column_detail("events", "segment_1")
+
+        assert set(sent) == {"Basic YWRtaW46czNjcjN0"}
+        assert "HTTP request failed for http://controller:9000/tables" in caplog.text
+        for text in (caplog.text, str(failed.value)):
+            assert "admin" not in text
+            assert "s3cr3t" not in text
 
     def test_create_auth_headers_with_database(self, mock_pinot_config):
         """Test auth headers creation with database."""

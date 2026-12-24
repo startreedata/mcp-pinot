@@ -38,7 +38,7 @@ You have access to the following tools to assist in your analysis:
 8. get_segment_index_metadata: Get per-column indexes for one exact segment
 9. read_query: Execute one read-only SELECT and page through fetched rows. Read
    its verdict before the rows: it says whether they are the whole answer
-
+{metrics}
 Schema and table-configuration create/update tools change Pinot metadata. Always
 call them with dry_run=true first and show the preview to the user. A preview does
 not guarantee that Pinot will accept the later write. After the user confirms the
@@ -102,6 +102,13 @@ for clarification than to make assumptions.
 
 PROMPT_TEMPLATE = PROMPT_TEMPLATE_V2
 
+# What a server with semantic models adds to the tools.
+METRICS = """
+Some tables have metrics with a checked definition. Call find_metrics first, and then
+query_metrics or run_verified_query. Write SQL only for what they do not cover.
+"""
 
-def generate_prompt(topic: str) -> str:
-    return PROMPT_TEMPLATE.format(topic=topic)
+
+def generate_prompt(with_metrics: bool) -> str:
+    """Write the prompt, which names the metrics only if there are some."""
+    return PROMPT_TEMPLATE.format(metrics=METRICS if with_metrics else "").strip()

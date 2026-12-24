@@ -5,7 +5,7 @@
 > legal/security team and host the final version at a stable HTTPS URL before
 > submitting.
 
-_Last updated: 2026-06-26_
+_Last updated: 2026-12-23_
 
 The Apache Pinot MCP Server (`mcp-pinot-server`, "the Server") is open-source
 software that an operator self-hosts to let an MCP client (e.g. Claude) query and
@@ -24,7 +24,13 @@ inspect an Apache Pinot cluster the operator controls.
 - It does **not** collect, store, or transmit your data to the project maintainers
   or any third party. The Server runs entirely within the operator's environment.
 - It does **not** persist query results or cluster data beyond the lifetime of a
-  request; it holds no database of its own.
+  request; it holds no database of its own. The exception is what it keeps in memory for
+  semantic models: table definitions, limits of the broker, the first and last time in a
+  table, row counts, looked-up dimension values, and the text of its own queries for
+  these, which can hold values that callers asked for. It reuses them for up to ten
+  minutes, and drops them with the next request for a dataset after that. Only table
+  definitions stay longer, so that the tools still work while the Pinot controller can't
+  be reached. When the Server stops, all of this is gone.
 - It does **not** send analytics or telemetry.
 
 ## Data handling
@@ -40,7 +46,8 @@ inspect an Apache Pinot cluster the operator controls.
 
 ## Data retention
 
-The Server retains no data after a request completes. Any retention of Pinot data
+The Server retains no data after a request completes, except for what it keeps in memory
+for semantic models as described above. Any retention of Pinot data
 is governed by the operator's own Pinot deployment and policies.
 
 ## Contact

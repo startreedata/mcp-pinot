@@ -91,11 +91,19 @@ Tool names are case-sensitive and use underscores.
 | `list_segment_metadata` | Page through row, size, and time metadata for segments. |
 | `get_segment_index_metadata` | Get per-column index metadata for one exact segment. |
 | `read_query` | Run one read-only `SELECT` or `WITH ... SELECT`. |
+| `find_metrics` | Find the defined metrics that a question is about. |
+| `describe_dataset` | Read all definitions of one dataset. |
+| `lookup_values` | Check how a value is stored, or list the values of a dimension. |
+| `query_metrics` | Compute defined metrics by dimensions and time. |
+| `run_verified_query` | Run a query that the owner of the data has checked. |
 | `create_schema` | Preview or create a Pinot schema. |
 | `update_schema` | Preview or update an existing schema. |
 | `create_table_config` | Preview or create a table configuration. |
 | `update_table_config` | Preview or update a table configuration. |
 | `reload_table_filters` | Preview or apply the configured table-filter YAML. |
+
+The five tools from `find_metrics` to `run_verified_query` appear only when the server
+starts with [semantic models](docs/semantic-layer.md).
 
 MCP clients discover the authoritative input and output JSON Schemas through
 `tools/list`. Prefer those schemas over copying argument shapes from old examples.
@@ -105,7 +113,9 @@ authoritative for the full evolving table-config vocabulary.
 
 ## Explore and query data
 
-A reliable exploration flow is:
+If the server has semantic models, start with `find_metrics`. It lists the metrics with a
+checked definition, and `query_metrics` computes them. For everything else, a reliable
+exploration flow is:
 
 1. Call `test_connection` if connectivity is uncertain.
 2. Call `list_tables` and use an exact returned table name.

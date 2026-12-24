@@ -95,6 +95,11 @@ jobs:
         # Clean up server process
         kill $SERVER_PID || true
 
+    - name: Test the semantic layer against native Pinot
+      env:
+        MCP_PINOT_QUICKSTART: "1"
+      run: uv run --frozen pytest tests/test_semantic_quickstart.py
+
     - name: Replay incident tools against native Pinot
       run: |
         REPLAY_DIR="${RUNNER_TEMP}/incident-replay"

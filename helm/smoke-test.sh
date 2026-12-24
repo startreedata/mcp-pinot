@@ -42,6 +42,7 @@ matches 'requests:' || fail "resource requests missing"
 matches 'limits:' || fail "resource limits missing"
 matches_ere '^          args:' && fail "container arguments rendered by default"
 matches --incident-profiles && fail "incident profile rendered by default"
+matches MCP_SEMANTIC_MODELS && fail "semantic models rendered by default"
 
 # Opt-in incident policy preserves a spaced file path as one entrypoint argument.
 out=$(render --set-string 'mcp.incidentProfilesFile=/app/config/incident profiles.json')
@@ -49,6 +50,11 @@ matches_ere '^          args:$' || fail "incident profile arguments missing"
 matches_ere '^            - --incident-profiles$' || fail "incident profile flag missing"
 matches_ere '^            - "/app/config/incident profiles\.json"$' || fail "incident profile path split or changed"
 matches_ere '^          command:' && fail "incident profile overrides image entrypoint"
+
+# Semantic models are a path in the environment.
+out=$(render --set-string 'mcp.semanticModels=/app/config/semantic models')
+matches 'name: MCP_SEMANTIC_MODELS' || fail "semantic models not rendered"
+matches 'value: "/app/config/semantic models"' || fail "semantic models path changed"
 
 # provider=static: AUTH_PROVIDER + MCP_STATIC_TOKEN from the chart Secret.
 out=$(render_exposed \

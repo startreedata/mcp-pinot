@@ -1,11 +1,13 @@
+import base64
 from dataclasses import dataclass, field
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from dotenv import find_dotenv, load_dotenv
 import yaml
@@ -110,6 +112,34 @@ class _TokenFileRereads:
 _token_file_rereads = _TokenFileRereads()
 
 
+# The user and the password in a URL. The second form is for a password with a character
+# that ends the address, such as a slash. What is before that must not look like a host
+# and its port, because then the @ is in the path of a URL without a password.
+_LOGIN = re.compile(r"([^/?#:]*://)?([^/?#]*|[^/?#:\[]*:(?!\d*[/?#]).*)@")
+
+
+def _split_login(url: str) -> tuple[str, str | None]:
+    """Take the user and the password out of a URL, since messages and logs show it.
+
+    They come back as the header that they stand for.
+    """
+    found = _LOGIN.match(url)
+    if not found:
+        return url, None
+    address = (found[1] or "") + url[found.end() :]
+    user, colon, password = map(unquote, found[2].partition(":"))
+    if not colon or not (user or password):
+        return address, None
+    credentials = f"{user}:{password}"
+    try:
+        # Preserve Requests' Basic encoding for existing controller URLs.
+        raw = credentials.encode("latin-1")
+    except UnicodeEncodeError:
+        raw = credentials.encode("utf-8")
+    login = base64.b64encode(raw).decode()
+    return address, f"Basic {login}"
+
+
 @dataclass
 class PinotConfig:
     """Configuration container for Pinot connection settings"""
@@ -139,6 +169,12 @@ class PinotConfig:
     _token_file_failures: set[str] = field(
         default_factory=set, init=False, repr=False, compare=False
     )
+
+    def __post_init__(self) -> None:
+        # The login of a URL goes before all other credentials, as it does in requests.
+        address, login = _split_login(self.controller_url)
+        self.controller_url = address.rstrip("/")
+        self.controller_token = login or self.controller_token
 
     def current_token(self) -> str | None:
         """Return the Pinot token, re-reading token_filename if one is set.
@@ -195,6 +231,8 @@ class ServerConfig:
     # Exact browser Origin values accepted at the MCP endpoint. An empty tuple
     # rejects requests that send Origin while allowing clients that omit it.
     allowed_origins: tuple[str, ...] = ()
+    # A semantic model file, or a folder of them. None leaves the semantic tools out.
+    semantic_models: str | None = None
 
 
 # Default OAuth scopes advertised in the server's discovery metadata
@@ -237,6 +275,7 @@ class OAuthConfig:
 
 def _parse_broker_url(broker_url: str) -> tuple[str, int, str]:
     """Parse broker URL and return (host, port, scheme)"""
+    broker_url, _ = _split_login(broker_url)
     try:
         parsed = urlparse(broker_url)
 
@@ -596,6 +635,7 @@ def load_server_config() -> ServerConfig:
         auth_provider=_resolve_auth_provider(),
         allowed_hosts=allowed_hosts,
         allowed_origins=_parse_http_allowlist(os.getenv("MCP_ALLOWED_ORIGINS")),
+        semantic_models=os.getenv("MCP_SEMANTIC_MODELS", "").strip() or None,
     )
 
 

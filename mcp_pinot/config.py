@@ -130,7 +130,13 @@ def _split_login(url: str) -> tuple[str, str | None]:
     user, colon, password = map(unquote, found[2].partition(":"))
     if not colon or not (user or password):
         return address, None
-    login = base64.b64encode(f"{user}:{password}".encode()).decode()
+    credentials = f"{user}:{password}"
+    try:
+        # Preserve Requests' Basic encoding for existing controller URLs.
+        raw = credentials.encode("latin-1")
+    except UnicodeEncodeError:
+        raw = credentials.encode("utf-8")
+    login = base64.b64encode(raw).decode()
     return address, f"Basic {login}"
 
 

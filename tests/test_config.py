@@ -183,6 +183,16 @@ class TestLoadPinotConfig:
                 assert config.broker_port == 8000
                 assert config.broker_scheme == "http"
 
+    def test_controller_login_keeps_requests_encoding(self):
+        from requests import Request
+
+        url = "http://demo:caf%C3%A9@localhost:9000"
+        with patch("mcp_pinot.config.load_dotenv"):
+            with patch.dict(os.environ, {"PINOT_CONTROLLER_URL": url}, clear=True):
+                config = load_pinot_config()
+        expected = Request("GET", url).prepare().headers["Authorization"]
+        assert config.controller_token == expected
+
     @pytest.mark.parametrize(
         ("url", "address", "login"),
         [

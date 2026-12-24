@@ -448,8 +448,15 @@ def _exact(model: Model, metric: Metric) -> Iterator[str]:
         return
     if exact.aggregation in _ESTIMATES:
         yield f"{exact.id} is an estimate, too"
+    elif usual.aggregation != "distinct_count_hll":
+        yield f"{usual.aggregation} has no exact variant"
+    elif exact.aggregation != "distinct_count":
+        yield f"{exact.id} has to use distinct_count to count the same as {usual.id}"
     elif (exact.column, exact.filters) != (usual.column, usual.filters):
         yield f"{exact.id} has another column or other filters than {usual.id}"
+    # Where both measures can be bound, distinct counts skip missing values by default.
+    elif (exact.missing == "keep") != (usual.missing == "keep"):
+        yield f"{exact.id} has to handle missing values the same way as {usual.id}"
 
 
 def _expression(model: Model, start: str) -> Iterator[str]:

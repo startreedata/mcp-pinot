@@ -274,7 +274,7 @@ def _dimension(spec: Dimension, table: Table, zone: tzinfo) -> BoundDimension:
     if default_is_label:
         spec = spec.model_copy(update={"null_label": None})
     values = (
-        tuple(coerce(value, column.type) for value in spec.values)
+        tuple(coerce(value, column.type, zone) for value in spec.values)
         if spec.values is not None
         else None
     )
@@ -283,7 +283,7 @@ def _dimension(spec: Dimension, table: Table, zone: tzinfo) -> BoundDimension:
         column=column,
         values=values,
         aliases={
-            fold(alias): tuple(coerce(target, column.type) for target in targets)
+            fold(alias): tuple(coerce(target, column.type, zone) for target in targets)
             for alias, targets in spec.value_aliases.items()
         },
         zone=zone,
@@ -320,8 +320,6 @@ def condition(dimension: BoundDimension, item: ModelFilter | Filter) -> Conditio
     column = dimension.column
     if item.op in RANGES and column.type not in {*NUMBERS, "TIMESTAMP"}:
         raise ValueError(f"{item.op} needs a number or a time, not {column.type}")
-    if item.op in RANGES and len(item.values) > 1:
-        raise ValueError(f"{item.op} takes one value")
     values: list[Value] = []
     missing = False
     for value in item.values:
@@ -334,6 +332,8 @@ def condition(dimension: BoundDimension, item: ModelFilter | Filter) -> Conditio
             raise ValueError(f"{item.op} needs a value, not {value}")
         values.extend(meaning.values)
         missing = missing or meaning.missing
+    if item.op in RANGES and len(values) != 1:
+        raise ValueError(f"{item.op} takes one value")
     return Condition(column, item.op, tuple(dict.fromkeys(values)), missing)
 
 

@@ -1093,6 +1093,34 @@ def test_a_range_needs_one_number_or_time(op, data_type, values, said):
     assert codes(answer) == ["PARAMETER_INVALID"] and said in reasons(answer)
 
 
+@pytest.mark.parametrize("op", RANGES)
+def test_a_model_range_needs_one_value_even_after_expanding_an_alias(op):
+    dimension = {"id": "x", "column": "x", "value_aliases": {"band": [10, 20]}}
+    filters = [where(op, "band")]
+    measure = {"id": "some", "aggregation": "count", "filters": filters}
+    _, service = small(
+        [{"x": 15}], {"x": "INT"}, measures=[measure], dimensions=[dimension]
+    )
+    answer = ask(service, "some")
+    assert codes(answer) == ["STALE_MODEL"]
+    assert f"{op} takes one value" in reasons(answer)
+
+
+@pytest.mark.parametrize("value", ["launch", "2026-10-26T04:00:00Z"])
+def test_timestamp_values_and_aliases_use_the_dataset_zone(value):
+    day = "2026-10-26"
+    time = {"column": "x", "zone": "America/New_York", "range_required": False}
+    model = small_model(["x"], dataset={"table": "t", "time": time})
+    model["dimensions"][0].update(values=[day], value_aliases={"launch": day})
+    pinot = FakePinot()
+    pinot.add(table("t", times={"x": "TIMESTAMP"}), [{"x": ms("2026-10-26T04:00:00")}])
+    answer = ask(
+        serve(pinot, model), filters=[where("eq", value)], time={"zone": "UTC"}
+    )
+    assert answer["rows"] == [[1]]
+    assert "doesn't list" not in notices(answer)
+
+
 @pytest.mark.parametrize(
     ("data_type", "value", "says"),
     [

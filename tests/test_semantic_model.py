@@ -1365,12 +1365,26 @@ def test_an_exact_measure_is_not_an_estimate(problems):
                 {"dimension": "platform", "values": ["web"]}
             ]
         },
+        {"measures[users_exact].aggregation": "sum"},
+        {
+            "measures[users].missing": "skip",
+            "measures[users_exact].missing": "keep",
+        },
     ],
-    ids=["another column", "other rows"],
+    ids=["another column", "other rows", "different aggregate", "includes missing"],
 )
 def test_an_exact_measure_counts_the_same_as_the_estimate(change, problems):
     [problem] = problems(change)
     assert problem.startswith("metrics[active_users].exact_measure: users_exact has")
+
+
+def test_the_mean_is_not_an_exact_percentile(problems):
+    [problem] = problems({"metrics[p95_duration].exact_measure": "durations"})
+    assert problem.startswith("metrics[p95_duration].exact_measure: ")
+
+
+def test_an_explicit_skip_counts_the_same_as_the_default(problems):
+    assert problems({"measures[users_exact].missing": "skip"}) == []
 
 
 @pytest.mark.parametrize(

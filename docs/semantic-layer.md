@@ -350,7 +350,7 @@ What people ask for.
 | `synonyms` | none | Other names. If two metrics have the same one, the user is asked which is meant. |
 | `anti_synonyms` | none | Names of things that it is easily confused with, such as `profit` for revenue. |
 | `default_for` | none | Synonyms for which this metric is meant, although others have them, too. |
-| `exact_measure` | none | The exact variant of an approximate `measure`, for `exactness: exact`. It has the same column and filters. |
+| `exact_measure` | none | The `distinct_count` variant of a `distinct_count_hll` measure for `exactness: exact`. Both must use the same column, filters and treatment of missing values. |
 | `scale` | `1` | Factor for the result, such as `0.01` for cents, or `100` for a ratio in percent. |
 | `unit` | none | Such as `USD`, `minutes` or `ratio`. With `ratio`, `validate` checks that the value is at most 1. |
 

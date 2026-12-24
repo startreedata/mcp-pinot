@@ -1364,6 +1364,32 @@ def test_what_the_sql_says_for_no_rows_is_a_value(pinot, call, found):
         # A single row has no spread.
         ('ROUND(STDDEV_SAMP("amount"), 1) AS "x"', by("city"), ["COUNT(*) > 1"]),
         ('STDDEV_SAMP("amount") AS "x"', by("city"), []),
+        ('IFNOTFINITE(STDDEV_SAMP("amount"), 0) AS "x"', by("city"), []),
+        ('ISFINITE(VAR_SAMP("amount")) AS "x"', "", []),
+        ('ISINFINITE(COVAR_SAMP("amount", "amount")) AS "x"', "", []),
+        ('ISNAN(STDDEV_POP("amount")) AS "x"', "", []),
+        (
+            'IFNOTFINITE((STDDEV_SAMP("amount") FILTER (WHERE "amount" > 1)), 0) '
+            'AS "x"',
+            "",
+            [],
+        ),
+        ('IFNOTFINITE(ABS(STDDEV_SAMP("amount") + 1), 0) AS "x"', "", []),
+        ('IFNOTFINITE(SQRT(COUNT(*) / SUM("amount")), 0) AS "x"', "", []),
+        ('ISFINITE(CAST(AVG("amount") AS DOUBLE)) AS "x"', "", []),
+        # ROUND can hide an Infinity before the explicit check sees it.
+        (
+            'IFNOTFINITE(ROUND(STDDEV_SAMP("amount"), 1), 0) AS "x"',
+            "",
+            ["COUNT(*) > 1"],
+        ),
+        ('IFNOTFINITE(1 / AVG("amount"), 0) AS "x"', "", ["COUNT(*)"]),
+        ('IFNOTFINITE(MAXLONG("amount"), 0) AS "x"', "", ["COUNT(*)"]),
+        (
+            'IFNOTFINITE(1.0, ROUND(STDDEV_SAMP("amount"), 1)) AS "x"',
+            "",
+            ["CASE WHEN ISFINITE(1.0) = 0 THEN COUNT(*) > 1 ELSE 1 END"],
+        ),
     ],
 )
 def test_a_count_is_only_added_where_the_result_does_not_tell(

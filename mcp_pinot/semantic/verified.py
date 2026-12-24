@@ -62,7 +62,9 @@ _ESTIMATES = re.compile(
 # For no rows, these are right to be 0, and those below are Infinity or NaN. All others
 # give a number that can also be a real result, and so does what is computed from one.
 _ZERO_FOR_NOTHING = re.compile(r"COUNT|SUM|HISTOGRAM")
-_NO_NUMBER_FOR_NOTHING = re.compile(r"(MIN|MAX|AVG|MODE|PERCENTILE(TDIGEST)?)\d*")
+_NO_NUMBER_FOR_NOTHING = re.compile(
+    r"(MIN|MAX|AVG|MODE|PERCENTILE(TDIGEST)?|(STDDEV|COVAR|VAR)POP)\d*"
+)
 _DIVIDES = {"DIV", "DIVIDE", "INTDIV"}
 _HANDLES_NONFINITE = {"IFNOTFINITE", "ISFINITE", "ISINFINITE", "ISNAN"}
 # These give NaN or Infinity again if a part of them is one of the two.
@@ -479,10 +481,10 @@ class _Written:
     def _required(self, shown: exp.Expr, part: exp.Expr, proof: str) -> str:
         """Only require evidence for the values used to compute this output."""
         while part is not shown and (parent := part.parent) is not None:
-            if (
-                isinstance(parent, exp.Anonymous)
-                and function_name(parent) == "COALESCE"
-            ):
+            if isinstance(parent, exp.Anonymous) and function_name(parent) in {
+                "COALESCE",
+                "IFNOTFINITE",
+            }:
                 proof = self.template.when_selected(parent, part, proof)
                 if not proof:
                     return ""
@@ -510,14 +512,15 @@ class _Written:
             whole = call.parent if isinstance(call.parent, exp.Filter) else call
             is_filtered = whole is not call
             count = "COUNT(*)" + self.template.call_sql(call)[1]
-            if name.endswith("SAMP") and whole is not shown:
+            if name.endswith("SAMP"):
                 # Pinot has -Infinity for a single row, too.
-                yield call, f"{count} > 1"
+                if whole is not shown and not _handles_nonfinite(_propagated(whole)):
+                    yield call, f"{count} > 1"
             elif not (
                 _ZERO_FOR_NOTHING.search(name)
                 or (
                     _NO_NUMBER_FOR_NOTHING.fullmatch(name)
-                    and (whole is shown or _handles_nonfinite(whole))
+                    and (whole is shown or _handles_nonfinite(_propagated(whole)))
                 )
                 # Each group has rows.
                 or (is_grouped and not is_filtered)
@@ -633,8 +636,6 @@ def _is_aggregate(node: exp.Expr) -> bool:
 
 def _handles_nonfinite(node: exp.Expr) -> bool:
     """Does the SQL itself check for NaN or Infinity here?"""
-    while isinstance(node.parent, exp.Paren):
-        node = node.parent
     parent = node.parent
     return (
         isinstance(parent, exp.Anonymous)
@@ -643,27 +644,38 @@ def _handles_nonfinite(node: exp.Expr) -> bool:
     )
 
 
-def _can_hide(node: exp.Expr | None, shown: exp.Expr) -> bool:
+def _propagated(node: exp.Expr) -> exp.Expr:
+    """Follow a NaN or Infinity through operations that keep it nonfinite."""
+    while (parent := node.parent) is not None:
+        if isinstance(parent, _KEEPS_NAN):
+            # A number divided by Infinity is 0.
+            if isinstance(parent, exp.Div) and node.arg_key == "expression":
+                break
+        elif isinstance(parent, exp.Cast):
+            if parent.to.this not in {
+                exp.DataType.Type.FLOAT,
+                exp.DataType.Type.DOUBLE,
+            }:
+                break
+        elif isinstance(parent, exp.Anonymous):
+            name = function_name(parent)
+            if name in {"DIV", "DIVIDE"}:
+                if len(parent.expressions) != 2 or node.index != 0:
+                    break
+            elif name not in KEEPS_LEAST and name not in {"ABS", "SQRT"}:
+                break
+        else:
+            break
+        node = parent
+    return node
+
+
+def _can_hide(node: exp.Expr, shown: exp.Expr) -> bool:
     """Tell whether an output can be a number although a part of it is x / 0."""
-    while isinstance(node, _KEEPS_NAN) or (
-        isinstance(node, exp.Anonymous)
-        and (
-            function_name(node) in KEEPS_LEAST
-            or (function_name(node) in {"DIV", "DIVIDE"} and len(node.expressions) == 2)
-        )
-    ):
-        if node is shown or _handles_nonfinite(node):
-            return False
-        parent = node.parent
-        if (isinstance(parent, exp.Div) and node.arg_key == "expression") or (
-            isinstance(parent, exp.Anonymous)
-            and function_name(parent) in _DIVIDES
-            and node.index == 1
-        ):
-            # Divided by Infinity, a number is 0.
-            return True
-        node = node.parent
-    return True
+    if is_call(node, "INTDIV"):
+        return True  # This division itself can turn NaN into 0.
+    result = _propagated(node)
+    return result is not shown and not _handles_nonfinite(result)
 
 
 def _shown_column(shown: exp.Expr) -> str:

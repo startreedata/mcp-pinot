@@ -404,7 +404,11 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
                         ELSE 2147483647 END AS "boundary",
                    CASE WHEN COUNT(*) > 0
                         THEN ROUND(0.0 * COUNT(*) / (MAX("level") + 1), 1)
-                        ELSE 0 END AS "selected"
+                        ELSE 0 END AS "selected",
+                   IFNOTFINITE(STDDEV_SAMP("level") FILTER (WHERE "city" = 'Rome'),
+                               -1) AS "sample_fallback",
+                   IFNOTFINITE(1.0, ROUND(VAR_SAMP("level")
+                               FILTER (WHERE "city" = 'Rome'), 1)) AS "finite"
             FROM "semantic_events_plain"
             WHERE {{time_range}} AND "level" = -1
             LIMIT {{limit}}
@@ -423,4 +427,4 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
     )
     result = service.run_verified_query(request).content
     assert result["status"] == "complete", result
-    assert result["rows"] == [[1, None, None, -1, None, -1, -1, 2**31 - 1, None]]
+    assert result["rows"] == [[1, None, None, -1, None, -1, -1, 2**31 - 1, None, -1, 1]]

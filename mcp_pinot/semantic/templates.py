@@ -140,11 +140,16 @@ class Template:
         return ""
 
     def when_selected(self, call: exp.Anonymous, child: exp.Expr, proof: str) -> str:
-        """Require a proof only when COALESCE picks its argument.
+        """Require a proof only when the fallback function picks its argument.
 
         With null handling off even an empty MAX returns a non-null marker. An
         explicit NULL, NULLIF or CASE can still select a later argument.
         """
+        if is_call(call, "IFNOTFINITE"):
+            if child.index == 1:
+                first = self._argument(call, 0)
+                return f"CASE WHEN ISFINITE({first}) = 0 THEN {proof} ELSE 1 END"
+            return proof
         conditions = []
         for index, arg in enumerate(call.expressions):
             if isinstance(arg.unnest(), exp.Null):

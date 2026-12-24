@@ -20,6 +20,7 @@ from .syntax import (
     RANGES,
     function_name,
     group_conditions,
+    is_call,
     literal_value,
     plain,
     replaced,
@@ -40,8 +41,17 @@ _SIGNS: Mapping[type[exp.Expr], str] = {
     exp.Mul: "*",
     exp.Div: "/",
 }
-# Pinot has no NULL here, so each of these is 0 if its first argument is.
-_ZERO_OF_ZERO = {"ABS", "COALESCE", "NULLIF", "ROUND"}
+# Numeric calls whose exact value can be used as divisor evidence.
+_NUMERIC = {
+    "ABS",
+    "CEIL",
+    "CEILING",
+    "COALESCE",
+    "FLOOR",
+    "NULLIF",
+    "ROUND",
+    "ROUNDDECIMAL",
+}
 _STAND_IN = re.compile(rf"\bSLOT__([A-Za-z0-9_]+?)__END\b|\b{_LIMIT_NUMBER}\b")
 
 
@@ -78,8 +88,8 @@ class Template:
             text = f"{text[:at].rstrip()}, {', '.join(extra)} {text[at:]}"
         return _STAND_IN.sub(written, text)
 
-    def aggregate_sql(self, call: exp.Anonymous) -> tuple[str, str]:
-        """Copy an aggregate and its FILTER verbatim, including any parameter slots."""
+    def call_sql(self, call: exp.Anonymous) -> tuple[str, str]:
+        """Copy a call and its FILTER verbatim, including any parameter slots."""
         # Only single-table SQL without subqueries is accepted. The first pair
         # of parentheses encloses the arguments, the second the FILTER.
         text = self.text[call.meta["start"] :]
@@ -93,24 +103,83 @@ class Template:
             after = token.end()
             if not isinstance(call.parent, exp.Filter):
                 return text[:after], ""
-        raise ValueError("Cannot read an aggregate")
+        raise ValueError("Cannot read a function call")
 
     def total_sql(self, node: exp.Expr) -> str:
-        """Write what is 0 if this is, or nothing for what is not made of aggregates."""
+        """Copy the divisor, preserving operations that can change where it is zero."""
         node = node.unnest()
         if isinstance(node, exp.Literal):
             return "" if node.is_string else node.name
+        if isinstance(node, exp.Column) and slot_of(node):
+            return node.name
+        if isinstance(node, exp.Neg):
+            value = self.total_sql(node.this)
+            # Two minus signs in a row start a SQL comment.
+            if not value:
+                return ""
+            return f"-({value})" if value.startswith("-") else f"-{value}"
         if isinstance(node, exp.Cast):
-            return self.total_sql(node.this)
-        if isinstance(node, exp.Anonymous) and function_name(node) in _ZERO_OF_ZERO:
-            return self.total_sql(node.expressions[0])
+            value = self.total_sql(node.this)
+            if value == "COUNT(*)" and node.to.this == exp.DataType.Type.DOUBLE:
+                return value
+            return f"CAST({value} AS {node.to.sql()})" if value else ""
         if sign := _SIGNS.get(type(node)):
             sides = self.total_sql(node.this), self.total_sql(node.expression)
             return f"({f' {sign} '.join(sides)})" if all(sides) else ""
         call = node.this if isinstance(node, exp.Filter) else node
-        if isinstance(call, exp.Anonymous) and takes_values(call):
-            return "".join(self.aggregate_sql(call))
+        if isinstance(call, exp.Anonymous):
+            # NULLIF can turn a count into NULL, never into another number.
+            if (
+                is_call(call, "NULLIF")
+                and call.expressions
+                and self.total_sql(call.expressions[0]) == "COUNT(*)"
+            ):
+                return "COUNT(*)"
+            if takes_values(call) or function_name(call) in _NUMERIC:
+                return "".join(self.call_sql(call))
         return ""
+
+    def when_selected(self, call: exp.Anonymous, child: exp.Expr, proof: str) -> str:
+        """Require a proof only when COALESCE picks its argument.
+
+        With null handling off even an empty MAX returns a non-null marker. An
+        explicit NULL, NULLIF or CASE can still select a later argument.
+        """
+        conditions = []
+        for index, arg in enumerate(call.expressions):
+            if isinstance(arg.unnest(), exp.Null):
+                if arg is child:
+                    return ""
+                continue
+            nullable = arg.find(exp.Null, exp.Case) or any(
+                is_call(part, "NULLIF") for part in arg.find_all(exp.Anonymous)
+            )
+            if nullable and index < len(call.expressions) - 1:
+                text = self._argument(call, index)
+                test = "IS NOT NULL" if arg is child else "IS NULL"
+                conditions.append(f"({text}) {test}")
+            if arg is child:
+                break
+            if not nullable:
+                return ""
+        if not conditions:
+            return proof
+        return f"CASE WHEN {' AND '.join(conditions)} THEN {proof} ELSE 1 END"
+
+    def _argument(self, call: exp.Anonymous, index: int) -> str:
+        """Keep the owner's literal types, casts and parameter slots verbatim."""
+        text, _ = self.call_sql(call)
+        args = text.partition("(")[2]
+        depth = start = 0
+        for token in _tokens(args):
+            word = token[0]
+            if not depth and word in (",", ")"):
+                if not index:
+                    return args[start : token.start()].strip()
+                index -= 1
+                start = token.end()
+            depth += (word in ("(", "[")) - (word in (")", "]"))
+        raise ValueError("Cannot read a function argument")
 
     def filled(self, values: Mapping[str, Value]) -> exp.Select:
         """Copy the SELECT for a check that reads a value in some of the slots."""

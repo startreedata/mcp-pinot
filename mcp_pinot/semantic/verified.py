@@ -66,6 +66,7 @@ _NO_NUMBER_FOR_NOTHING = re.compile(r"(MIN|MAX|AVG|MODE|PERCENTILE(TDIGEST)?)\d*
 # What a whole number is then, unless more is computed from it.
 _ENDS = (-(2**31), 2**31 - 1, -(2**63), 2**63 - 1)
 _DIVIDES = {"DIV", "DIVIDE", "INTDIV"}
+_HANDLES_NONFINITE = {"IFNOTFINITE", "ISFINITE", "ISINFINITE", "ISNAN"}
 # These give NaN or Infinity again if a part of them is one of the two.
 _KEEPS_NAN = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Neg, exp.Paren)
 
@@ -200,15 +201,14 @@ class _Output:
     With ``is_plain``, it shows them as they are, and not only the largest one.
     ``evidence`` are the places in a row of what tells whether there is a value: the
     count of the rows that an aggregate had, what the SQL divides by, or a time in
-    milliseconds. It is 0 if there is none. With ``is_choice``, the SQL can say itself
-    what stands for no rows.
+    milliseconds. It is 0 if there is none. The flag on each proof says whether
+    a CASE around that expression may supply its own result for no rows.
     """
 
     spec: OutputColumn
     column: Column | None
     is_plain: bool
-    evidence: Sequence[int]
-    is_choice: bool
+    evidence: Sequence[tuple[int, bool]]
 
     def read(self, value: Any, kind: str, row: Sequence[Any]) -> Any:
         """Read a cell: a number in its unit, or nothing for a missing value."""
@@ -231,11 +231,14 @@ class _Output:
     def _is_missing(self, value: Any, kind: str, row: Sequence[Any]) -> bool:
         try:
             # Pinot writes a decimal, NaN and Infinity as text.
-            proofs = [float(row[place]) for place in self.evidence]
+            proofs = [
+                float(row[place])
+                for place, in_case in self.evidence
+                if not in_case or value in _ENDS
+            ]
         except (TypeError, ValueError):
             raise CheckFailedError(UNREADABLE) from None
-        has_value = all(proof and isfinite(proof) for proof in proofs)
-        if not has_value and (value in _ENDS or not self.is_choice):
+        if not all(proof and isfinite(proof) for proof in proofs):
             return True
         if kind == "OBJECT" and value in ("Infinity", "-Infinity", "NaN"):
             return True
@@ -462,7 +465,23 @@ class _Written:
             shown = item.unalias().unnest()
             is_plain = isinstance(shown, exp.Column)
             column = self.table.get(_shown_column(shown))
-            proofs = [*self._unclear(shown), *self._divisors(shown)]
+            proofs = []
+            for part, sql in (*self._unclear(shown), *self._divisors(shown)):
+                in_case = False
+                while part is not shown and (parent := part.parent) is not None:
+                    if (
+                        isinstance(parent, exp.Anonymous)
+                        and function_name(parent) == "COALESCE"
+                    ):
+                        sql = self.template.when_selected(parent, part, sql)
+                        if not sql:
+                            break
+                    # A CASE inside an aggregate only chooses for individual rows.
+                    if isinstance(parent, exp.Case):
+                        in_case = True
+                    part = parent
+                if sql:
+                    proofs.append((evidence(sql), in_case))
             if (
                 is_plain
                 and column
@@ -472,34 +491,33 @@ class _Written:
             ):
                 # The broker writes local time without a zone. The companion LONG is
                 # the stored epoch millisecond, independent of that zone.
-                proofs.append(f"CAST({quote(column.name)} AS LONG)")
-            # One in an aggregate chooses for a row, and there may be none.
-            parts = shown.walk(prune=_is_aggregate)
-            is_choice = any(isinstance(part, exp.Case) for part in parts)
-            found = tuple(map(evidence, proofs))
-            outputs.append(_Output(spec, column, is_plain, found, is_choice))
+                proofs.append((evidence(f"CAST({quote(column.name)} AS LONG)"), False))
+            outputs.append(_Output(spec, column, is_plain, proofs))
         return outputs
 
-    def _unclear(self, shown: exp.Expr) -> Iterator[str]:
+    def _unclear(self, shown: exp.Expr) -> Iterator[tuple[exp.Expr, str]]:
         """Count the rows of each aggregate whose result doesn't tell if it had any."""
         is_grouped = self.template.select.args.get("group") is not None
         for call in filter(_is_aggregate, shown.find_all(exp.Anonymous)):
             name = function_name(call)
-            is_filtered = isinstance(call.parent, exp.Filter)
-            whole = call.parent if is_filtered else call
-            count = "COUNT(*)" + self.template.aggregate_sql(call)[1]
+            whole = call.parent if isinstance(call.parent, exp.Filter) else call
+            is_filtered = whole is not call
+            count = "COUNT(*)" + self.template.call_sql(call)[1]
             if name.endswith("SAMP") and whole is not shown:
                 # Pinot has -Infinity for a single row, too.
-                yield f"{count} > 1"
+                yield call, f"{count} > 1"
             elif not (
                 _ZERO_FOR_NOTHING.search(name)
-                or (whole is shown and _NO_NUMBER_FOR_NOTHING.fullmatch(name))
+                or (
+                    _NO_NUMBER_FOR_NOTHING.fullmatch(name)
+                    and (whole is shown or _handles_nonfinite(whole))
+                )
                 # Each group has rows.
                 or (is_grouped and not is_filtered)
             ):
-                yield count
+                yield call, count
 
-    def _divisors(self, shown: exp.Expr) -> Iterator[str]:
+    def _divisors(self, shown: exp.Expr) -> Iterator[tuple[exp.Expr, str]]:
         """List what the SQL divides by, if the result doesn't tell whether that is 0.
 
         Pinot has NaN or Infinity then, and ROUND, a CAST or a comparison makes a real
@@ -515,7 +533,7 @@ class _Written:
                 and _can_hide(node, shown)
                 and (total := self.template.total_sql(divisor))
             ):
-                yield total
+                yield node, total
 
     def _rows(self, found: Answer) -> list[list[Any]]:
         """Read the cells, and put a label in place of a missing value."""
@@ -606,14 +624,35 @@ def _is_aggregate(node: exp.Expr) -> bool:
     return isinstance(node, exp.Filter)
 
 
+def _handles_nonfinite(node: exp.Expr) -> bool:
+    """Does the SQL itself check for NaN or Infinity here?"""
+    while isinstance(node.parent, exp.Paren):
+        node = node.parent
+    parent = node.parent
+    return (
+        isinstance(parent, exp.Anonymous)
+        and function_name(parent) in _HANDLES_NONFINITE
+        and parent.expressions[0] is node
+    )
+
+
 def _can_hide(node: exp.Expr | None, shown: exp.Expr) -> bool:
     """Tell whether an output can be a number although a part of it is x / 0."""
     while isinstance(node, _KEEPS_NAN) or (
-        isinstance(node, exp.Anonymous) and function_name(node) in KEEPS_LEAST
+        isinstance(node, exp.Anonymous)
+        and (
+            function_name(node) in KEEPS_LEAST
+            or (function_name(node) in {"DIV", "DIVIDE"} and len(node.expressions) == 2)
+        )
     ):
-        if node is shown:
+        if node is shown or _handles_nonfinite(node):
             return False
-        if isinstance(node.parent, exp.Div) and node.arg_key == "expression":
+        parent = node.parent
+        if (isinstance(parent, exp.Div) and node.arg_key == "expression") or (
+            isinstance(parent, exp.Anonymous)
+            and function_name(parent) in _DIVIDES
+            and node.index == 1
+        ):
             # Divided by Infinity, a number is 0.
             return True
         node = node.parent

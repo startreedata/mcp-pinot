@@ -26,7 +26,7 @@ from mcp_pinot.config import PinotConfig
 from mcp_pinot.pinot_client import PinotClient
 from mcp_pinot.semantic.cli import main
 from mcp_pinot.semantic.loader import load_models
-from mcp_pinot.semantic.request import QueryRequest
+from mcp_pinot.semantic.request import QueryRequest, VerifiedRequest
 from mcp_pinot.semantic.service import Service
 
 pytestmark = pytest.mark.skipif(
@@ -378,3 +378,43 @@ def test_estimates_are_close(pinot, tables):
         durations = [row["duration_ms"] for row in rows if row["duration_ms"]]
         below = sum(duration < slowest for duration in durations) / len(durations)
         assert below == pytest.approx(0.95, abs=0.01)
+
+
+def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
+    # Pinot turns division by zero into a finite long under ROUND, and uses
+    # -Infinity for an empty MAX even as the first argument of COALESCE.
+    query = {
+        "id": "ratios",
+        "question": "Which ratios have a value?",
+        "verified": {"by": "growth-data", "at": "2026-10-01"},
+        "parameters": [{"name": "x", "type": "number", "minimum": -5, "maximum": 5}],
+        "sql": """
+            SELECT ROUND(2.0 / (ABS(MAX("level")) + 1), 1) AS "compound",
+                   ROUND(1.0 / ROUND(ABS(MAX("level")), 5), 1) AS "rounded",
+                   ROUND(1.0 / (MAX("level") - {{x}}), 1) AS "difference",
+                   COALESCE(MAX("level"),
+                            MAX("level") FILTER (WHERE "city" = 'Rome')) AS "used",
+                   COALESCE(MAX("level") FILTER (WHERE "city" = 'Rome'),
+                            MAX("level")) AS "empty",
+                   COALESCE(MAX("level"),
+                            ROUND(1.0 / (MAX("level") + 1), 1)) AS "unused",
+                   COALESCE(NULLIF(COUNT(*), COUNT(*)), MAX("level")) AS "fallback"
+            FROM "semantic_events_plain"
+            WHERE {{time_range}} AND "level" = -1
+            LIMIT {{limit}}
+        """,
+    }
+    model = events_model(verified_queries=[query])
+    model["dataset"] |= {"table": tables[False], "default_filters": []}
+    service = serve(pinot, model, now=END + 1)
+    request = VerifiedRequest.model_validate(
+        {
+            "dataset": "events",
+            "id": "ratios",
+            "time": {"last": 7, "unit": "day"},
+            "parameters": {"x": -1},
+        }
+    )
+    result = service.run_verified_query(request).content
+    assert result["status"] == "complete", result
+    assert result["rows"] == [[1, None, None, -1, None, -1, -1]]

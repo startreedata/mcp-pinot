@@ -1344,12 +1344,22 @@ def test_what_the_sql_says_for_no_rows_is_a_value(pinot, call, found):
         ),
         # Here, x / 0 is Infinity, and a number divided by that is 0.
         ('COUNT(*) / (COUNT(*) / SUM("amount")) AS "x"', "", ['SUM("amount")']),
-        # This doesn't help, because the sum is never NULL here. The next one does.
+        # Pinot compares the DOUBLE sum differently with 0 and 0.0 in NULLIF.
         (
             'ROUND(COUNT(*) / COALESCE(NULLIF(SUM("amount"), 0), 1), 1) AS "x"',
             "",
-            ['SUM("amount")'],
+            ['COALESCE(NULLIF(SUM("amount"), 0), 1)'],
         ),
+        (
+            'ROUND(COUNT(*) / COALESCE(NULLIF(SUM("amount"), 0.0), 1), 1) AS "x"',
+            "",
+            ['COALESCE(NULLIF(SUM("amount"), 0.0), 1)'],
+        ),
+        ('IFNOTFINITE(COUNT(*) / SUM("amount"), -1) AS "x"', "", []),
+        ('ISFINITE(COUNT(*) / SUM("amount")) AS "x"', "", []),
+        ('IFNOTFINITE((AVG("amount")), 0) AS "x"', "", []),
+        ('IFNOTFINITE(DIV(COUNT(*), SUM("amount")), -1) AS "x"', "", []),
+        ('DIV(COUNT(*), DIV(COUNT(*), SUM("amount"))) AS "x"', "", ['SUM("amount")']),
         ('ROUND(SUM("amount") / GREATEST(COUNT(*), 1), 1) AS "x"', "", []),
         # A single row has no spread.
         ('ROUND(STDDEV_SAMP("amount"), 1) AS "x"', by("city"), ["COUNT(*) > 1"]),
@@ -1367,6 +1377,78 @@ def test_a_count_is_only_added_where_the_result_does_not_tell(
     more = selected.removeprefix(f"SELECT {items}")
     assert re.findall(r', (.+?) AS "__pinot_evidence_\d+"', more) == added
     assert more.count(" AS ") == len(added)
+
+
+def test_a_compound_divisor_keeps_the_sign_change_inside_it():
+    rows = [
+        {"ts": FIRST, "amount": 3, "is_bot": False},
+        {"ts": FIRST + 1, "amount": -4, "is_bot": False},
+        {"ts": LAST},
+    ]
+    # SUM is -1, so removing ABS would turn the divisor from 2 into 0.
+    item = 'ROUND(COUNT(*) / (ABS(SUM("amount")) + 1), 1) AS "each"'
+    assert ask(holding(rows), checked(select(item)))["rows"] == [[1]]
+
+
+@pytest.mark.parametrize(
+    "divisor",
+    [
+        'ROUND(SUM("amount"), 5)',
+        'CAST(AVG("amount") AS INT)',
+        'FLOOR(AVG("amount"))',
+        '(-SUM("amount") + 1)',
+        '(SUM("amount") - {{x}})',
+    ],
+)
+def test_the_divisor_itself_can_be_zero(pinot, divisor):
+    item = f'ROUND(COUNT(*) / {divisor}, 1) AS "each"'
+    params = [{"name": "x", "type": "number", "minimum": 0, "maximum": 9}]
+    query = checked(
+        select(item, 'AND "amount" <> 0'),
+        parameters=params if "{{x}}" in divisor else [],
+    )
+    values = {"x": 1} if "{{x}}" in divisor else {}
+    plan = ask(pinot, query, parameters=values, dry_run=True)["plan"]
+    assert plan["sql"].count(divisor.replace("{{x}}", "1")) == 2
+
+
+def test_only_the_selected_coalesce_argument_needs_rows():
+    rows = [
+        {"ts": FIRST, "amount": 3, "city": "Bonn", "is_bot": False},
+        {"ts": FIRST + 1, "amount": -3, "city": "Bonn", "is_bot": False},
+        {"ts": LAST},
+    ]
+    bonn = """MAX("amount") FILTER (WHERE "city" = 'Bonn')"""
+    rome = """MAX("amount") FILTER (WHERE "city" = 'Rome')"""
+    ratio = 'ROUND(COUNT(*) / SUM("amount"), 1)'
+    items = [
+        f'COALESCE({bonn}, {rome}) AS "first"',
+        f'COALESCE({rome}, {bonn}) AS "empty"',
+        f'COALESCE({bonn}, {ratio}) AS "unused"',
+        f'COALESCE(NULL, {bonn}, {rome}) AS "second"',
+        f'COALESCE(NULLIF(COUNT(*), COUNT(*)), {bonn}, {rome}) AS "later"',
+    ]
+    query = checked(select(", ".join(items), 'AND "amount" <> 0'))
+    # With null handling off, even an empty MAX supplies a non-null marker.
+    assert ask(holding(rows), query)["rows"] == [[3, None, 3, 3, 3]]
+
+
+def test_an_unrelated_case_cannot_hide_a_zero_divisor(pinot):
+    def answer(sql, payload):
+        if ' AS "ratio"' in sql:
+            schema = {
+                "columnNames": ["ratio", "__pinot_evidence_1"],
+                "columnDataTypes": ["DOUBLE", "DOUBLE"],
+            }
+            result = {"dataSchema": schema, "rows": [[0.0, 0.0]]}
+            payload |= {"exceptions": [], "resultTable": result}
+
+    pinot.tamper = answer
+    item = (
+        'ROUND(0.0 * COUNT(*) / SUM("amount"), 1) + '
+        'CASE WHEN COUNT(*) > 0 THEN 0 ELSE 1 END AS "ratio"'
+    )
+    assert ask(pinot, checked(select(item)))["rows"] == [[None]]
 
 
 def test_each_filter_needs_rows_of_its_own():

@@ -1,0 +1,517 @@
+"""Answer a question whose query the owner of the model has checked."""
+
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+import re
+from typing import Any
+
+from sqlglot import exp
+
+from . import resolver
+from .answers import number, scaled
+from .binding import condition
+from .budget import groups_limit
+from .engine import EVERY_GROUP, UNREADABLE, Answer
+from .findings import Findings, Reason
+from .model import OutputColumn, Parameter, SavedRequest, VerifiedQuery
+from .physical import (
+    NUMBERS,
+    WHOLE,
+    Column,
+    as_json,
+    is_writable,
+    literal,
+    shown_value,
+)
+from .question import (
+    DEFAULT_ROWS,
+    Outcome,
+    Question,
+    covered,
+    describe_batch,
+    last_complete,
+    settle_time,
+    time_content,
+)
+from .request import Filter, ParameterValue, QueryRequest, TimeSpec, VerifiedRequest
+from .results import clean
+from .source import CheckFailedError, Session
+from .syntax import function_name, leaves_out
+from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Template
+from .terms import closest
+from .windows import describe
+
+type Given = Mapping[str, tuple[int, ParameterValue]]
+
+# Aggregates that return one of the stored values, which may be the default.
+_ONE_OF_THEM = {"MIN", "MAX", "MODE", "FIRSTWITHTIME", "LASTWITHTIME"}
+_ESTIMATES = re.compile(
+    r"HLL|SKETCH|SMART|TDIGEST|KLL|(COUNT|RAW)ULL|PERCENTILE(RAW)?EST"
+)
+# Where there is no value and no Infinity for it, Pinot returns the end of a type: the
+# default of a column, or what MAXLONG, PERCENTILEEST and LASTWITHTIME make of no rows.
+_NO_VALUE = (-(2**31), -(2**63), 2**63 - 1)
+# The same for a CAST, a CASE or a COALESCE of an aggregate, whose type is OBJECT.
+_NO_OBJECT = (*_NO_VALUE, 2**31 - 1, "Infinity", "-Infinity", "NaN")
+# The first instant of 1970, wherever in the world the server is.
+_EPOCH = re.compile(r"(1969-12-31 [12]\d|1970-01-01 (0\d|1[0-4])):.*")
+
+
+def find(
+    session: Session, request: VerifiedRequest, findings: Findings
+) -> VerifiedQuery | None:
+    """Find the query that a caller names."""
+    bound = session.bound
+    known = bound.model.verified_query
+    query = known.get(request.id)
+    if query is None:
+        near = closest(request.id, known) or list(known)
+        hint = f" It has {resolver.listed(near)}." if near else ""
+        findings.refuse(
+            "QUERY_NOT_MODELED",
+            f"{bound.model.id} has no verified query {resolver.shown(request.id)}."
+            f"{hint}",
+        )
+    elif reason := bound.problems.get(f"verified_queries[{query.id}]"):
+        text = f"{query.id} can't be used: {reason.rstrip('.')}."
+        findings.refuse("STALE_MODEL", text)
+        return None
+    return query
+
+
+def answer(
+    session: Session,
+    query: VerifiedQuery,
+    request: VerifiedRequest,
+    findings: Findings,
+) -> Outcome:
+    """Run a verified query with the caller's parameters and range."""
+    given = _given(query, request, findings)
+    if query.request is not None:
+        found = _structured(session, query, query.request, request, given, findings)
+    else:
+        found = _Written(session, query, request, given, findings).answer()
+    if found.content is not None:
+        found.content["summary"] = _summary(query, found.content["summary"])
+    return found
+
+
+def _summary(query: VerifiedQuery, covers: str) -> str:
+    """Say the question, what this answer covers, and how the owner explains it."""
+    asks, explains = (
+        clean(text.strip(), 600) for text in (query.question, query.description)
+    )
+    return " ".join(
+        text if text.endswith((".", "!", "?")) else f"{text}."
+        for text in (asks, covers, explains)
+        if text
+    )
+
+
+def _given(query: VerifiedQuery, request: VerifiedRequest, findings: Findings) -> Given:
+    """Match the caller's parameters with those of the query."""
+    known = {item.name: item for item in query.parameters}
+    given: dict[str, tuple[int, ParameterValue]] = {}
+    for index, value in enumerate(request.parameters):
+        place = f"parameters[{index}]"
+        if value.name not in known:
+            has = f"only {', '.join(known)}" if known else "and takes none"
+            findings.refuse(
+                "PARAMETER_INVALID",
+                f"{place}: {query.id} has no parameter {resolver.shown(value.name)}, "
+                f"{has}.",
+            )
+        elif value.name in given:
+            findings.refuse(
+                "PARAMETER_INVALID",
+                f"{place}: {value.name} is there twice. Name each parameter once.",
+            )
+        else:
+            given[value.name] = index, value
+    for name, item in known.items():
+        if item.required and name not in given:
+            text = f" {item.description}" if item.description else ""
+            findings.ask(
+                "PARAMETER_REQUIRED",
+                ("parameters",),
+                f"{query.id} needs a value for {name}.{text}",
+            )
+    return given
+
+
+def _structured(
+    session: Session,
+    query: VerifiedQuery,
+    saved: SavedRequest,
+    request: VerifiedRequest,
+    given: Given,
+    findings: Findings,
+) -> Outcome:
+    """Run a query that is saved as a request, with parameters as further filters."""
+    dimensions = {item.name: item.dimension or "" for item in query.parameters}
+    filters = [
+        (
+            ("parameters", index),
+            Filter(dimension=dimensions[name], op="in", values=value.values),
+        )
+        for name, (index, value) in given.items()
+    ]
+    asked = QueryRequest(
+        dataset=session.bound.model.id,
+        metrics=saved.metrics,
+        dimensions=saved.dimensions,
+        time=TimeSpec(range=request.time, grain=saved.time.grain, zone=saved.time.zone),
+        order_by=saved.order_by,
+        having=saved.having,
+        limit=request.limit or saved.limit,
+        exactness=saved.exactness,
+        as_of=request.as_of,
+        dry_run=request.dry_run,
+    )
+    question = Question(session, asked, findings, filters, time_path=("time",))
+    # The owner wrote these, so they need no lookup.
+    for item in saved.filters:
+        chosen = session.bound.dimensions[item.dimension]
+        found = condition(chosen, item)
+        question.conditions.append(found)
+        question.kept.append(resolver.in_words(chosen, found))
+    question.used |= {item.dimension for item in saved.filters}
+    return question.answer()
+
+
+@dataclass(frozen=True, slots=True)
+class _Output:
+    """An output column of the SQL.
+
+    ``column`` is the column of the table whose stored values it shows, if it does.
+    With ``is_plain``, it shows them as they are, and not only the largest one.
+    """
+
+    spec: OutputColumn
+    kind: str
+    column: Column | None
+    is_plain: bool
+
+    def read(self, value: Any) -> Any:
+        """Read a cell: a number in its unit, or nothing for a missing value."""
+        if value is None or self._is_missing(value):
+            return None
+        is_number = self.kind in NUMBERS or (
+            self.kind == "OBJECT" and type(value) in {int, float}
+        )
+        if not is_number:
+            return value
+        found = number(value)
+        is_text = found is None or self.kind == "BIG_DECIMAL"
+        if is_text and self.is_plain and self.spec.scale == 1:
+            # A stored Infinity is a value, and a decimal keeps all of its digits.
+            return value
+        if found is not None and self.kind in WHOLE:
+            found = int(found)
+        return scaled(found, self.spec)
+
+    def _is_missing(self, value: Any) -> bool:
+        markers = _NO_OBJECT if self.kind == "OBJECT" else _NO_VALUE
+        if not self.is_plain and value in markers:
+            return True
+        column = self.column
+        if column is None or not column.marks_missing:
+            return False
+        if self.kind == "TIMESTAMP":
+            return _EPOCH.fullmatch(str(value)) is not None
+        return as_json(column.default) in (value, number(value))
+
+
+class _Written:
+    """A query that is written in SQL, with literals of the server in its slots."""
+
+    def __init__(
+        self,
+        session: Session,
+        query: VerifiedQuery,
+        request: VerifiedRequest,
+        given: Given,
+        findings: Findings,
+    ) -> None:
+        self.session, self.query, self.request = session, query, request
+        self.given, self.findings = given, findings
+        # The parameters with their values as they were read, for the summary.
+        self.said: list[str] = []
+        self.bound, self.policy = session.bound, session.bound.model.policy
+        self.template: Template = self.bound.templates[query.id]
+        # Pinot takes the name of a column in any case.
+        self.table = {
+            name.lower(): column for name, column in self.bound.table.columns.items()
+        }
+
+    def answer(self) -> Outcome:
+        """Fill the slots, run the SQL and read its rows."""
+        session, findings, request = self.session, self.findings, self.request
+        coverage, window = settle_time(
+            session, TimeSpec(range=request.time), request.as_of, findings, ("time",)
+        )
+        slots = {
+            TIME_RANGE: " AND ".join(filter(None, session.near)) or "1 = 1",
+            DEFAULT_FILTERS: " AND ".join(self.bound.default_conditions),
+        }
+        for item in self.query.parameters:
+            if item.name in self.given:
+                slots[item.name] = self._literal(item, *self.given[item.name])
+        if findings.stop:
+            unit = request.time.to_date
+            return Outcome(alternatives=last_complete(session, unit, window, findings))
+        most = min(self.policy.max_rows, session.broker_rules().rows - 1)
+        limit = min(request.limit or DEFAULT_ROWS, most)
+        if request.limit > most:
+            findings.notice(f"The limit was lowered to {most}, the most allowed.")
+        sql = self.template.render({**slots, LIMIT: str(limit + 1)})
+        options = [*EVERY_GROUP, f"numGroupsLimit={groups_limit(self.policy)}"]
+        covers = f"For {covered(coverage, window)}"
+        if self.said:
+            covers += f"{',' if window else ''} with {', and '.join(self.said)}"
+        content: dict[str, Any] = {
+            "summary": f"{covers}.",
+            "columns": self._columns(),
+            "approximation": self._approximation(),
+            **time_content(session, coverage, window),
+        }
+        if request.dry_run:
+            return Outcome("planned", content | {"plan": {"sql": sql}})
+        found = session.run(sql, options)
+        self._check(found, limit + 1)
+        if window and coverage:
+            describe(window, coverage, findings)
+        describe_batch(session, coverage, window, findings)
+        rows = self._rows(found)
+        more = len(rows) > limit
+        self._say_names(found.types, rows[:limit])
+        content |= {
+            "rows": rows[:limit],
+            "total_rows": None if more else len(rows),
+        }
+        self._repeat_rules()
+        return Outcome("truncated" if more else "complete", content, most=most)
+
+    # What goes into the SQL.
+
+    def _literal(self, item: Parameter, index: int, value: ParameterValue) -> str:
+        """Write the values of a parameter for the SQL, or say what is wrong."""
+        place = f"parameters[{index}]"
+        several = item.name in self.template.lists
+        if len(value.values) > 1 and not several:
+            self.findings.refuse(
+                "PARAMETER_INVALID", f"{place}: {item.name} takes one value."
+            )
+            return ""
+        if item.dimension is None:
+            try:
+                numbers = [_checked(item, text) for text in value.values]
+            except ValueError as error:
+                self.findings.refuse("PARAMETER_INVALID", f"{place}: {error}.")
+                return ""
+            texts = [f"{number:f}" for number in numbers]
+            self.said.append(f"{item.name} {resolver.either(texts)}")
+            return ", ".join(self._number(item.name, number) for number in numbers)
+        chosen = self.bound.dimensions[item.dimension]
+        found = resolver.condition(
+            chosen,
+            Filter(dimension=item.dimension, op="in", values=value.values),
+            ("parameters", index),
+            self.session,
+            self.findings,
+        )
+        if found is None:
+            return ""
+        if found.missing and self.template.is_end(item.name):
+            self.findings.refuse(
+                "PARAMETER_INVALID",
+                f"{place}: {item.name} is the end of a range, so it needs a value.",
+            )
+            return ""
+        texts = resolver.texts_of(chosen, found)
+        self.said.append(f"{item.name} {resolver.either(texts)}")
+        column, values = chosen.column, list(found.values)
+        if found.missing and column.default not in values:
+            if not column.marks_missing or column.default is None:
+                self.findings.refuse(
+                    "PARAMETER_INVALID",
+                    f"{place}: {item.name} needs a value. This query can't look for "
+                    "rows without one.",
+                )
+                return ""
+            values.append(column.default)
+        elif (
+            not found.missing
+            and (column.default in values or column.hides_default)
+            and not leaves_out(self.template.select, column)
+        ):
+            # The SQL compares with the value alone, and not with the null vector.
+            resolver.mind_missing(chosen, self.findings)
+        if len(values) > 1 and not several:
+            names = resolver.listed(map(str, values))
+            self.findings.refuse(
+                "PARAMETER_INVALID",
+                f"{place}: {item.name} takes one value, not {names}.",
+            )
+        return ", ".join(literal(value, column.type) for value in values)
+
+    def _number(self, parameter: str, value: Decimal) -> str:
+        """Write a number for the SQL, with all of its digits next to a decimal."""
+        columns = map(str.lower, self.template.partners(parameter))
+        if all(
+            name in self.table and self.table[name].type == "BIG_DECIMAL"
+            for name in columns
+        ):
+            return literal(value, "BIG_DECIMAL")
+        text = f"{value:f}"
+        # Pinot takes a whole number beyond 64 bits for another one that fits.
+        return text if "." in text or abs(value) < 2**63 else f"{text}.0"
+
+    # What comes back.
+
+    def _check(self, found: Answer, limit: int) -> None:
+        """Stop if there is no answer, or if it isn't the one to this SQL."""
+        if found.reason and found.reason.code == "INTERNAL_ERROR":
+            # Pinot can't run the SQL, and this server didn't write it.
+            said = found.reason.message.replace(
+                "SQL that this server wrote", f"the SQL of {self.query.id}"
+            )
+            raise CheckFailedError(Reason("STALE_MODEL", said))
+        if found.reason:
+            raise CheckFailedError(found.reason)
+        names = [str(name).lower() for name in found.columns]
+        if (
+            names != [name.lower() for name in self.template.columns]
+            or len(found.types) != len(names)
+            or not all(isinstance(kind, str) for kind in found.types)
+            or any(len(row) != len(names) for row in found.rows)
+            or len(found.rows) > limit
+        ):
+            raise CheckFailedError(UNREADABLE)
+
+    def _described(self) -> list[OutputColumn]:
+        """List the output columns with what the model says of them."""
+        known = {item.name: item for item in self.query.columns}
+        return [
+            known.get(name, OutputColumn(name=name)) for name in self.template.columns
+        ]
+
+    def _columns(self) -> list[dict[str, Any]]:
+        columns = []
+        for item in self._described():
+            about = {"unit": item.unit, "description": item.description}
+            written = {key: text for key, text in about.items() if text}
+            columns.append({"name": item.name, "kind": "column", **written})
+        return columns
+
+    def _outputs(self, kinds: Sequence[str]) -> Iterator[_Output]:
+        """Find out which columns of the table the answer shows."""
+        items = self.template.select.expressions
+        for spec, kind, item in zip(self._described(), kinds, items, strict=True):
+            shown = item.unalias()
+            is_plain = isinstance(shown, exp.Column)
+            if isinstance(shown, exp.Filter):
+                shown = shown.this
+            if isinstance(shown, exp.Anonymous) and shown.expressions:
+                is_one = function_name(shown) in _ONE_OF_THEM
+                shown = shown.expressions[0] if is_one else shown
+            name = shown.name.lower() if isinstance(shown, exp.Column) else ""
+            yield _Output(spec, kind, self.table.get(name), is_plain)
+
+    def _rows(self, found: Answer) -> list[list[Any]]:
+        """Read the cells, and put a label in place of a missing value."""
+        columns = []
+        for index, output in enumerate(self._outputs(found.types)):
+            stored = [row[index] for row in found.rows]
+            cells = [output.read(value) for value in stored]
+            label = self._label(output, stored, cells) if output.is_plain else None
+            columns.append([label if cell is None else cell for cell in cells])
+            if output.kind == "TIMESTAMP" and any(cells):
+                self.findings.notice(
+                    f"Pinot writes the times in {output.spec.name} in the time zone "
+                    "that it runs in, which is usually UTC."
+                )
+        return [list(row) for row in zip(*columns, strict=True)]
+
+    def _label(
+        self, output: _Output, stored: Sequence[Any], cells: Sequence[Any]
+    ) -> str | None:
+        """Return what stands for a missing value, and say if none can be told."""
+        column = output.column
+        if column is None:
+            return None
+        if not column.marks_missing and str(column.default) in map(str, stored):
+            default = shown_value(column.default)
+            self.findings.notice(
+                f"{output.spec.name} has {default} for rows without a value, too, "
+                "because Pinot stores that."
+            )
+        chosen = next(
+            (
+                item
+                for item in self.bound.dimensions.values()
+                if item.column is column and item.spec.null_label
+            ),
+            None,
+        )
+        return resolver.label(chosen, cells, self.findings) if chosen else None
+
+    # What to know about it.
+
+    def _say_names(self, kinds: Sequence[str], rows: Sequence[Sequence[Any]]) -> None:
+        """Say what the codes in the columns that show a dimension stand for."""
+        held = [
+            (output.spec.name, item, [row[index] for row in rows])
+            for index, output in enumerate(self._outputs(kinds))
+            for item in self.bound.dimensions.values()
+            if output.is_plain and item.column is output.column and not item.spec.hidden
+        ]
+        resolver.say_names(held, self.findings)
+
+    def _approximation(self) -> list[dict[str, str]]:
+        """Name the functions of the SQL that estimate."""
+        is_exact = self.session.broker_rules().exact_distinct
+        swapped = set() if is_exact else {"DISTINCTCOUNT", "PERCENTILE"}
+        found = []
+        for item in self.template.select.expressions:
+            calls = [function_name(call) for call in item.find_all(exp.Anonymous)]
+            names = [
+                name for name in calls if _ESTIMATES.search(name) or name in swapped
+            ]
+            if names:
+                how = ", ".join(dict.fromkeys(names))
+                found.append({"metric": item.alias_or_name, "method": how})
+        return found
+
+    def _repeat_rules(self) -> None:
+        """Repeat the rules for everything, and those for what the SQL reads."""
+        model = self.bound.model
+        read = {name.lower() for name in self.template.sources}
+        used = {item.id for item in model.dimensions if item.column.lower() in read}
+        used |= {item.dimension for item in self.query.parameters if item.dimension}
+        for metric in model.metrics:
+            measures = [model.measure[name] for name in model.measures_of(metric)]
+            if any((item.column or "").lower() in read for item in measures):
+                used.add(metric.id)
+        for rule in model.rules:
+            if not rule.applies_to or used & set(rule.applies_to):
+                self.findings.notice(rule.text)
+
+
+def _checked(item: Parameter, text: str) -> Decimal:
+    """Read a number that keeps within the limits of its parameter."""
+    is_whole = item.type == "integer"
+    kind = "a whole number" if is_whole else "a number"
+    try:
+        value = Decimal(text.strip())
+    except InvalidOperation:
+        value = Decimal("NaN")
+    if not is_writable(value) or (is_whole and value != value.to_integral_value()):
+        raise ValueError(f"{item.name} is {kind}, not {resolver.shown(text)}")
+    low, high = item.limits
+    if not Decimal(str(low)) <= value <= Decimal(str(high)):
+        raise ValueError(
+            f"{item.name} is from {low:.15g} to {high:.15g}, not {resolver.shown(text)}"
+        )
+    return Decimal(int(value)) if is_whole else value

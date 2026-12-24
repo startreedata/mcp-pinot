@@ -135,6 +135,9 @@ mcp:
   # Optional server-owned JSON policy mounted through volumes/volumeMounts.additional.
   # Empty leaves incident tools disabled.
   incidentProfilesFile: ""
+  # Optional path of a semantic model file, or of a folder of them, mounted in the
+  # same way. Empty leaves the semantic tools out.
+  semanticModels: ""
   # Exact Host authorities accepted at the MCP endpoint (MCP_ALLOWED_HOSTS).
   # REQUIRED whenever mcp.host is a wildcard bind such as 0.0.0.0: the server has
   # no way to infer its public authority and exits at startup rather than accepting

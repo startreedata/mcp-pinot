@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name or query as a plain string.
 
 ### Added
+- A semantic layer. The owner of a table defines its metrics, dimensions and checked
+  queries in a file, and agents ask for them by name with `find_metrics`,
+  `describe_dataset`, `lookup_values`, `query_metrics` and `run_verified_query`. The
+  server writes the SQL, leaves out missing values, checks the request against limits,
+  and says in every result whether it is whole. The tools appear only when the server
+  starts with `--semantic-models` or `MCP_SEMANTIC_MODELS`, or with `mcp.semanticModels`
+  in the Helm chart. `mcp-pinot semantic init`, `validate` and `query` help to write
+  models. See the [guide](docs/semantic-layer.md).
 - `read_query` results start with a `verdict`: whether the rows are the whole answer
   to the query (`complete`, `truncated`, `partial`, or `unknown`), why, and what to do
   next. It also covers two cases that Pinot does not always report: `GROUP BY` queries
@@ -56,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result of its subquery.
 - `read_query` gives Pinot slightly less time than the HTTP request has, so that Pinot
   can report a timeout itself.
+- A broker that closes the connection without an answer is reported as
+  `PINOT_UNAVAILABLE`, which can be retried, and no longer as `PINOT_INTERNAL_ERROR`.
 
 ### Fixed
 - `read_query` runs the statement as it was written, apart from comments and the outer
@@ -74,6 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as keywords.
 - On a server with `PINOT_DATABASE`, `list_tables` and the other table tools accept a
   filter pattern that leaves out that database. Only `read_query` did before.
+- A slash at the end of `PINOT_CONTROLLER_URL` no longer makes every request to the
+  controller fail with HTTP 404.
 
 ## [5.1.0]
 

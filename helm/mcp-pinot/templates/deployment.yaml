@@ -70,6 +70,10 @@ spec:
             - name: MCP_ALLOWED_ORIGINS
               value: {{ join "," .Values.mcp.allowedOrigins | quote }}
             {{- end }}
+            {{- with .Values.mcp.semanticModels }}
+            - name: MCP_SEMANTIC_MODELS
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.mcp.ssl.enabled }}
             - name: MCP_SSL_KEYFILE
               value: {{ .Values.mcp.ssl.keyFile | quote }}

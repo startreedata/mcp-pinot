@@ -693,7 +693,7 @@
     <div class="features-grid">
       <div class="feature-card">
         <div class="feature-icon">&#x1F50D;</div>
-        <h3>14 MCP Tools</h3>
+        <h3>19 MCP Tools</h3>
         <p>Query data, list tables, inspect schemas, and preview configuration changes through any compatible MCP client.</p>
       </div>
       <div class="feature-card">
@@ -728,7 +728,7 @@
   <section id="tools">
     <div class="section-header">
       <h2>Available Tools</h2>
-      <p>14 typed MCP tools with case-sensitive, underscore-separated identifiers.</p>
+      <p>19 typed MCP tools with case-sensitive, underscore-separated identifiers. Those marked * need <a href="https://github.com/startreedata/mcp-pinot/blob/main/docs/semantic-layer.md">semantic models</a>.</p>
     </div>
     <div class="tools-table-wrapper">
       <table class="tools-table">
@@ -748,6 +748,31 @@
           <tr>
             <td><code>read_query</code></td>
             <td>Execute read-only SELECT queries on Pinot tables</td>
+            <td><span class="tool-category cat-query">Query</span></td>
+          </tr>
+          <tr>
+            <td><code>find_metrics</code></td>
+            <td>Find the defined metrics that a question is about *</td>
+            <td><span class="tool-category cat-query">Query</span></td>
+          </tr>
+          <tr>
+            <td><code>describe_dataset</code></td>
+            <td>Read all definitions of one dataset *</td>
+            <td><span class="tool-category cat-query">Query</span></td>
+          </tr>
+          <tr>
+            <td><code>lookup_values</code></td>
+            <td>Check how a value is stored, or list the values of a dimension *</td>
+            <td><span class="tool-category cat-query">Query</span></td>
+          </tr>
+          <tr>
+            <td><code>query_metrics</code></td>
+            <td>Compute defined metrics by dimensions and time *</td>
+            <td><span class="tool-category cat-query">Query</span></td>
+          </tr>
+          <tr>
+            <td><code>run_verified_query</code></td>
+            <td>Run a query that the owner of the data has checked *</td>
             <td><span class="tool-category cat-query">Query</span></td>
           </tr>
           <tr>
@@ -1184,6 +1209,11 @@ helm upgrade mcp-pinot ./helm/mcp-pinot \
               <td><code>MCP_CONFIRMATION_TTL_SECONDS</code></td>
               <td>Lifetime of process-bound one-time confirmation tokens</td>
               <td><code>300</code></td>
+            </tr>
+            <tr>
+              <td><code>MCP_SEMANTIC_MODELS</code></td>
+              <td>Semantic model file, or a folder of them</td>
+              <td>&mdash;</td>
             </tr>
           </tbody>
         </table>

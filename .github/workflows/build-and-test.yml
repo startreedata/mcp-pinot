@@ -69,17 +69,22 @@ jobs:
           -e PINOT_CONTROLLER_URL=http://localhost:9000 \
           -e PINOT_BROKER_URL=http://localhost:8000 \
           -e FASTMCP_MCP_CAMELCASE_COMPAT=false \
+          -e MCP_SEMANTIC_MODELS=/app/config/models \
+          --mount "type=bind,source=$PWD/examples/semantic_models,target=/app/config/models,readonly" \
           --entrypoint python mcp-pinot:ci - <<'PY'
         import asyncio
         import os
+        from zoneinfo import ZoneInfo
         from fastmcp import Client
         from fastmcp.client.transports import StdioTransport
+
+        ZoneInfo("America/New_York")  # Semantic models can name any time zone.
 
         async def smoke():
             transport = StdioTransport(command="/app/run.sh", args=[], env=dict(os.environ))
             async with Client(transport, timeout=15, init_timeout=15) as client:
                 tools = await client.list_tools()
-                assert any(tool.name == "read_query" for tool in tools)
+                assert {"read_query", "query_metrics"} <= {tool.name for tool in tools}
                 assert all(tool.input_schema and tool.output_schema for tool in tools)
                 assert {prompt.name for prompt in await client.list_prompts()} == {
                     "pinot_query", "explore_table"

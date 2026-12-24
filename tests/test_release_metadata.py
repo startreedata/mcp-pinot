@@ -28,6 +28,11 @@ EXPECTED_TOOL_NAMES = {
     "query_incident",
     "get_trace",
     "finish_investigation",
+    "find_metrics",
+    "describe_dataset",
+    "lookup_values",
+    "query_metrics",
+    "run_verified_query",
     "list_tables",
     "get_table_size",
     "list_segments",
@@ -207,6 +212,13 @@ def test_manifest_tools_match_static_server_contract() -> None:
     for tool in tools:
         assert re.fullmatch(r"[a-z][a-z0-9_]*", tool["name"])
         assert tool["description"].strip().endswith(".")
+
+
+def test_the_wheel_has_every_package() -> None:
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    folders = {path.parent for path in (ROOT / "mcp_pinot").rglob("*.py")}
+    names = {".".join(folder.relative_to(ROOT).parts) for folder in folders}
+    assert set(data["tool"]["setuptools"]["packages"]) == names
 
 
 def test_every_tool_declares_least_privilege_authorization() -> None:

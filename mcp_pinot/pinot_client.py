@@ -1,4 +1,5 @@
 import base64
+from collections.abc import Sequence
 from fnmatch import fnmatch
 import hashlib
 import json
@@ -83,6 +84,12 @@ def broker_error_codes(exceptions: object) -> tuple[int, ...]:
     return tuple(codes)
 
 
+# How long the semantic layer waits for the facts about one table.
+_DEFINITION_SECONDS = 10
+# What the controller says about a table that isn't there, before Pinot 1.4 and since.
+_NO_TABLE = ("'schema' cannot be null", "Schema does not exist")
+
+
 class PinotBrokerQueryError(ValueError):
     """A Broker query failure with public numeric codes and sanitized text."""
 
@@ -100,6 +107,10 @@ class PinotBrokerQueryError(ValueError):
             in str(exception.get("message"))
             for exception in exceptions
         )
+
+
+class MalformedAnswerError(ValueError):
+    """An answer to a query that isn't in the form that Pinot documents."""
 
 
 def get_auth_credentials(config: PinotConfig) -> tuple[str | None, str | None]:
@@ -583,16 +594,8 @@ class PinotClient:
         remaining = deadline - time.monotonic() if deadline is not None else None
         if remaining is not None and remaining < 0.002:
             raise requests.Timeout("Query budget expired before submission.")
-        # Let the SDK create and close its own request-local HTTP client.
-        # This keeps credentials and options isolated across concurrent calls.
         headers = self._create_auth_headers()
-        with connect(
-            host=self.config.broker_host,
-            port=self.config.broker_port,
-            scheme=self.config.broker_scheme,
-            path="/query/sql",
-            verify_ssl=True,
-        ) as cursor:
+        with self._connect_for_one_query() as cursor:
             # Session/TLS setup consumes the same call budget as SQL work.
             remaining = deadline - time.monotonic() if deadline is not None else None
             if remaining is not None and remaining < 0.002:
@@ -620,17 +623,12 @@ class PinotClient:
                 options.append(f"numGroupsLimit={overrides.num_groups_limit}")
             if application_name is not None:
                 options.append(f"applicationName={application_name}")
-            # Both httpx (pinotdb 9) and httpx2 (10) accept a tuple in
-            # connect, read, write, pool order.
-            timeout = (connect_timeout, read_timeout, read_timeout, connect_timeout)
-            # Post through the SDK's session, not execute_native(): that formats the
-            # SQL with % even without parameters, so '%%' would reach Pinot as '%'
-            # and '%(' would not reach it at all.
-            response = cursor.session.post(
-                cursor.url,
-                json={"sql": bounded.sql, "queryOptions": ";".join(options)},
+            response = self._post_sql(
+                cursor,
+                bounded.sql,
+                options,
                 headers={**headers, "X-Correlation-Id": request_id},
-                timeout=timeout,
+                timeouts=(connect_timeout, read_timeout),
             )
             # BrokerReduceService rejects a nested FROM with this specific message.
             # A 500 alone can be a service failure, even for a nested query.
@@ -643,18 +641,128 @@ class PinotClient:
             ):
                 raise PinotBrokerQueryError([], needs_multi_stage_engine=True)
             response.raise_for_status()
-            try:
-                native = decode_query_response(response.json(), sql=bounded.sql)
-            except (DataError, ValueError, RecursionError) as exc:
-                raise ValueError(
-                    "Pinot returned malformed query execution evidence."
-                ) from exc
+            native = self._decode_answer(response, bounded.sql)
         if deadline is not None and time.monotonic() >= deadline:
             raise requests.Timeout("Query budget expired before response validation.")
         result = self._project_native_result(native, request_id, bounded, multi_stage)
         if deadline is not None and time.monotonic() >= deadline:
             raise requests.Timeout("Query budget expired during response validation.")
         return result
+
+    def run_generated_query(
+        self,
+        sql: str,
+        *,
+        table: str,
+        options: Sequence[str],
+        timeout_ms: int,
+        request_id: str,
+    ) -> NativeQueryResult:
+        """Run SQL that the server wrote for one table, and return all Pinot says.
+
+        A partial answer and Pinot's own errors are part of the result, because the
+        caller decides what they are worth. This never retries.
+        """
+        self._validate_table_name_access(table)
+        connect_timeout, read_timeout = self._request_timeouts(None)
+        # Pinot stops first, so that it can say which part of it did not finish.
+        seconds = min(
+            timeout_ms / 1000,
+            self.config.query_timeout,
+            read_timeout - min(1, read_timeout / 10),
+        )
+        headers = self._create_auth_headers()
+        with self._connect_for_one_query() as cursor:
+            response = self._post_sql(
+                cursor,
+                sql,
+                [
+                    f"timeoutMs={int(seconds * 1000)}",
+                    f"clientQueryId={request_id}",
+                    "sqlOptionsMode=REJECT",
+                    *options,
+                ],
+                headers={**headers, "X-Correlation-Id": request_id},
+                timeouts=(
+                    min(connect_timeout, seconds),
+                    min(read_timeout, seconds + 5),
+                ),
+            )
+            response.raise_for_status()
+            return self._decode_answer(response, sql)
+
+    @property
+    def database(self) -> str:
+        """Name the database that the server reads, or nothing for the default one."""
+        return self.config.database
+
+    def is_table_visible(self, table_name: str) -> bool:
+        """Tell whether the table filter lets this server show a table."""
+        return bool(self._filter_tables([table_name]))
+
+    def get_table_definition(self, table_name: str) -> dict[str, Any] | None:
+        """Return a table's schema and configs, or None if there is no such table."""
+        try:
+            definition = self.get_tableconfig_schema_detail(
+                table_name, timeout_seconds=_DEFINITION_SECONDS
+            )
+        except requests.HTTPError as exc:
+            response = exc.response
+            # The status is 500 then. A 404 can also mean that the address is wrong.
+            if (
+                response is not None
+                and response.status_code in {404, 500}
+                and any(text in response.text for text in _NO_TABLE)
+            ):
+                return None
+            raise
+        if not isinstance(definition, dict):
+            raise requests.exceptions.InvalidJSONError(
+                "The controller's answer about a table is not an object."
+            )
+        return definition
+
+    def _connect_for_one_query(self) -> Any:
+        # Let the SDK create and close its own request-local HTTP client.
+        # This keeps credentials and options isolated across concurrent calls.
+        return connect(
+            host=self.config.broker_host,
+            port=self.config.broker_port,
+            scheme=self.config.broker_scheme,
+            path="/query/sql",
+            verify_ssl=True,
+        )
+
+    @staticmethod
+    def _post_sql(
+        cursor: Any,
+        sql: str,
+        options: Sequence[str],
+        *,
+        headers: dict[str, str],
+        timeouts: tuple[float, float],
+    ) -> Any:
+        connect_timeout, read_timeout = timeouts
+        # Post through the SDK's session, not execute_native(): that formats the SQL
+        # with % even without parameters, so '%%' would reach Pinot as '%' and '%('
+        # would not reach it at all.
+        return cursor.session.post(
+            cursor.url,
+            json={"sql": sql, "queryOptions": ";".join(options)},
+            headers=headers,
+            # Both httpx (pinotdb 9) and httpx2 (10) accept a tuple in
+            # connect, read, write, pool order.
+            timeout=(connect_timeout, read_timeout, read_timeout, connect_timeout),
+        )
+
+    @staticmethod
+    def _decode_answer(response: Any, sql: str) -> NativeQueryResult:
+        try:
+            return decode_query_response(response.json(), sql=sql)
+        except (DataError, ValueError, RecursionError) as exc:
+            raise MalformedAnswerError(
+                "Pinot returned malformed query execution evidence."
+            ) from exc
 
     @staticmethod
     def _project_native_result(
@@ -1046,12 +1154,14 @@ class PinotClient:
         self,
         tableName: str,
         params: dict[str, Any] | None = None,
+        *,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         table_path = self._encode_authorized_path_component(tableName)
         endpoint = PinotEndpoints.TABLE_CONFIG.format(table_path)
         url = f"{self.config.controller_url}/{endpoint}"
         logger.debug(f"Fetching table config for {tableName} from: {url}")
-        response = self.http_request(url)
+        response = self.http_request(url, timeout_seconds=timeout_seconds)
         return response.json()
 
     def create_schema(

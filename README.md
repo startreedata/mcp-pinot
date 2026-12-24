@@ -43,6 +43,9 @@ It allows you to
   guarantee that Pinot will accept the later write.
 - Single-purpose schema and table-config inspection tools avoid ambiguous combined
   operations: use `get_schema` and `get_table_config` independently.
+- An optional [semantic layer](docs/semantic-layer.md) lets the owner of a table define
+  its metrics once. Agents then ask for them by name, and every result says whether it
+  is whole.
 
 ## MCP Tool Contract
 
@@ -61,6 +64,9 @@ update their calls.
 | `list_segment_metadata` | Page through metadata for a table's segments. |
 | `get_segment_index_metadata` | Inspect per-column indexes for one exact segment. |
 | `read_query` | Run one read-only Pinot SQL query. |
+| `find_metrics` / `describe_dataset` | Find defined metrics and read their definitions. Needs [semantic models](docs/semantic-layer.md). |
+| `lookup_values` | Check how a value is stored, or list the values of a dimension. Needs semantic models. |
+| `query_metrics` / `run_verified_query` | Compute defined metrics, or run a query that the data's owner has checked. Needs semantic models. |
 | `begin_investigation` / `query_incident` | Open and query an opt-in scoped evidence run. |
 | `get_trace` / `finish_investigation` | Fetch recorded span edges and close with citations. |
 | `create_schema` / `update_schema` | Preview or apply schema changes. |
@@ -237,6 +243,27 @@ timing envelope is added; it excludes the added observability metadata.
 Cancellation is audit-only when no response is returned and does not prove that
 Pinot execution stopped.
 
+## Semantic layer
+
+An agent that writes SQL gets some numbers wrong without any error: it averages the
+default that Pinot stores for a missing value, forgets to leave out test traffic, or takes
+the first rows for a total. A semantic model says once what the numbers of a table mean.
+The server then writes the SQL for a metric, checks the request against limits, and says
+whether the result is whole.
+
+```bash
+mcp-pinot semantic init my_table --output models/my_table.yaml  # write a draft
+mcp-pinot semantic validate models                              # try all of it on Pinot
+mcp-pinot --semantic-models models                              # serve approved models
+```
+
+The tools `find_metrics`, `describe_dataset`, `lookup_values`, `query_metrics` and
+`run_verified_query` appear only when the server has a model. See the
+[guide](docs/semantic-layer.md) and the
+[example model](examples/semantic_models/airline_stats.yaml) of the Pinot quickstart.
+
+## Incident evidence
+
 Incident tools are disabled until the server starts with `--incident-profiles`.
 See [the incident evidence guide](docs/incident-evidence.md) and
 [example profile](examples/incident-profiles.example.json) for configuration and a
@@ -350,6 +377,7 @@ by a checked-out file.
 | `MCP_RATE_LIMIT_MAX_CLIENTS` | `10000` | Maximum in-memory client buckets; least-recently-used buckets are evicted. |
 | `MCP_RATE_LIMIT_IDLE_TTL_SECONDS` | `600` | Idle time before a rate-limit bucket can be evicted. |
 | `MCP_CONFIRMATION_TTL_SECONDS` | `300` | Confirmation-token lifetime, constrained to 30–3600 seconds. Tokens are process-bound and intentionally fail after restart. |
+| `MCP_SEMANTIC_MODELS` | unset | Semantic model file, or a folder of them, read once at startup. The option `--semantic-models` takes precedence. See the [semantic layer guide](docs/semantic-layer.md). |
 
 ### Authentication
 
@@ -611,6 +639,8 @@ endpoint.
 
 - MCP tool definitions live in `mcp_pinot/server.py`; Pinot HTTP/DB operations
   live in `mcp_pinot/pinot_client.py`.
+- The semantic layer lives in `mcp_pinot/semantic`. The docstring of its `__init__.py`
+  says how the modules fit together.
 - See [MCP SDK compatibility and migration](docs/mcp-compatibility.md) for the
   dependency policy, SDK 2 integration changes, validation, and rollback.
 

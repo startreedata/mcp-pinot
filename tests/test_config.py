@@ -1,3 +1,4 @@
+import base64
 import logging
 import os
 import sys
@@ -81,6 +82,15 @@ class TestParseBrokerUrl:
         assert host == "broker.example.com"
         assert port == 8443
         assert scheme == "https"
+
+    def test_parse_url_does_not_log_the_password(self, caplog):
+        """Test that the warning about a URL shows only its address"""
+        with caplog.at_level("WARNING", logger="mcp-pinot"):
+            _parse_broker_url("http://admin:s3/cr3t@broker.example.com:80x")
+        assert "'http://broker.example.com:80x'" in caplog.text
+        assert "admin" not in caplog.text
+        assert "s3" not in caplog.text
+        assert "cr3t" not in caplog.text
 
 
 class TestLoadPinotConfig:
@@ -172,6 +182,61 @@ class TestLoadPinotConfig:
                 assert config.broker_host == "localhost"
                 assert config.broker_port == 8000
                 assert config.broker_scheme == "http"
+
+    @pytest.mark.parametrize(
+        ("url", "address", "login"),
+        [
+            ("http://admin:s3cr3t@host:9000", "http://host:9000", "admin:s3cr3t"),
+            ("https://admin:p%40ss@host/pinot", "https://host/pinot", "admin:p@ss"),
+            ("http://:token@host", "http://host", ":token"),
+            ("http://admin:@host/of/me@x", "http://host/of/me@x", "admin:"),
+            ("http://admin:s3cr3t@[::1]:9000", "http://[::1]:9000", "admin:s3cr3t"),
+            # These should be written with codes such as %40, but aren't always.
+            ("http://admin:p@ss@host:9000", "http://host:9000", "admin:p@ss"),
+            ("http://admin:s/3#cr?@host:9000", "http://host:9000", "admin:s/3#cr?"),
+            ("admin:s3cr3t@host:9000", "host:9000", "admin:s3cr3t"),
+            # Without a password there is nothing to log in with.
+            ("http://admin@host:9000", "http://host:9000", None),
+            ("http://:@host:9000", "http://host:9000", None),
+            # Every request adds a slash of its own, and Pinot doesn't take two.
+            ("http://admin:s3cr3t@host:9000/", "http://host:9000", "admin:s3cr3t"),
+            ("http://host/pinot//", "http://host/pinot", None),
+        ],
+    )
+    def test_login_in_controller_url_becomes_a_header(self, url, address, login):
+        """Test that the URL, which messages show, has no user and no password"""
+        env_vars = {"PINOT_CONTROLLER_URL": url, "PINOT_CONTROLLER_TOKEN": "Bearer x"}
+        with patch("mcp_pinot.config.load_dotenv"):  # Disable .env loading
+            with patch.dict(os.environ, env_vars, clear=True):
+                config = load_pinot_config()
+        assert config.controller_url == address
+        kind, _, content = (config.controller_token or "").partition(" ")
+        if login is None:
+            assert (kind, content) == ("Bearer", "x")
+        else:
+            assert (kind, base64.b64decode(content).decode()) == ("Basic", login)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://host/of/me@host",
+            "http://host/of:8/me@host",
+            "http://host:9000/of/me@host",
+            "http://host:9000?of=a:b@host",
+            "http://host?of=a:b@host",
+            "http://[::1]/of/me@host",
+            "http://[::1]:9000/of/me@host",
+            "host:9000/of/me@host",
+        ],
+    )
+    def test_controller_url_without_a_login_stays_as_it_is(self, url):
+        """Test that an @ behind the address isn't taken for the end of a login"""
+        env_vars = {"PINOT_CONTROLLER_URL": url, "PINOT_CONTROLLER_TOKEN": "Bearer x"}
+        with patch("mcp_pinot.config.load_dotenv"):  # Disable .env loading
+            with patch.dict(os.environ, env_vars, clear=True):
+                config = load_pinot_config()
+        assert config.controller_url == url
+        assert config.controller_token == "Bearer x"
 
     def test_broker_url_default_ports(self):
         """Test that URL parsing uses correct default ports"""

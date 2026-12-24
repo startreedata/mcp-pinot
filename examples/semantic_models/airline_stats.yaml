@@ -1,0 +1,195 @@
+# A semantic model for the airlineStats table of Pinot's batch quickstart:
+#
+#   mcp-pinot --semantic-models examples/semantic_models
+#
+# docs/semantic-layer.md explains every key.
+format: pinot.semantic/v0
+id: airline_stats
+version: 1.0.0
+status: approved
+owner: flight-data-team
+description: US domestic flights in January 2014, one row per scheduled flight.
+
+dataset:
+  table: airlineStats
+  time:
+    column: DaysSinceEpoch
+    zone: UTC
+    # The table is loaded day by day, so an answer says so if its last day looks as if
+    # it were still loading.
+    batch_grain: day
+
+# Columns to group and filter by.
+dimensions:
+  - id: carrier
+    column: Carrier
+    description: Two-letter IATA code of the airline.
+    synonyms: [airline]
+    lookup: true
+    value_aliases:
+      AirTran: FL
+      Alaska: AS
+      American: AA
+      Delta: DL
+      Envoy: MQ
+      ExpressJet: EV
+      Frontier: F9
+      Hawaiian: HA
+      JetBlue: B6
+      SkyWest: OO
+      Southwest: WN
+      United: UA
+      US Airways: US
+      Virgin America: VX
+  - id: origin
+    column: Origin
+    description: IATA code of the airport where the flight starts.
+    synonyms: [origin airport, departure airport]
+    lookup: true
+  - id: dest
+    column: Dest
+    description: IATA code of the airport where the flight ends.
+    synonyms: [destination, destination airport, arrival airport]
+    lookup: true
+  - id: origin_state
+    column: OriginState
+    description: Two-letter code of the state where the flight starts.
+    lookup: true
+  - id: cancellation_reason
+    column: CancellationCode
+    description: Why a flight was cancelled.
+    synonyms: [reason, reason for cancellation]
+    values: [A, B, C, D]
+    value_aliases:
+      carrier: A
+      weather: B
+      national air system: C
+      security: D
+    null_label: not cancelled
+  # For filters of measures only. Callers don't see hidden dimensions.
+  - {id: cancelled, column: Cancelled, hidden: true}
+  - {id: arrived_late, column: ArrDel15, hidden: true}
+
+# What Pinot computes.
+measures:
+  - {id: flights, aggregation: count}
+  - id: cancellations
+    aggregation: count
+    filters: [{dimension: cancelled, values: [1]}]
+  # ArrDel15 is 1 for 15 minutes or more, and has no value without an arrival.
+  - id: late_arrivals
+    aggregation: count
+    filters: [{dimension: arrived_late, values: [1]}]
+  - id: arrivals
+    aggregation: count
+    filters: [{dimension: arrived_late, op: in, values: [0, 1]}]
+  - {id: arrival_delay, aggregation: avg, column: ArrDelay}
+  - {id: arrival_delay_p95, aggregation: percentile_tdigest, percentile: 95, column: ArrDelay}
+  - {id: departure_delay, aggregation: avg, column: DepDelay}
+  - {id: tail_numbers, aggregation: distinct_count, column: TailNum}
+
+# What people ask for.
+metrics:
+  - id: total_flights
+    description: Scheduled flights, including the cancelled and diverted ones.
+    synonyms: [flights, flight count, number of flights]
+    anti_synonyms: [passengers]
+    measure: flights
+  - id: cancelled_flights
+    description: Flights that were cancelled.
+    synonyms: [cancellations, cancelled, canceled, canceled flights]
+    measure: cancellations
+  - id: flown_flights
+    description: Scheduled flights that weren't cancelled.
+    synonyms: [operated flights]
+    expression: total_flights - cancelled_flights
+  - id: cancellation_rate
+    description: Share of the scheduled flights that were cancelled.
+    synonyms: [cancel rate]
+    numerator: cancellations
+    denominator: flights
+    unit: ratio
+  - id: late_flights
+    description: Flights that arrived at least 15 minutes late.
+    synonyms: [late arrivals]
+    measure: late_arrivals
+  - id: late_arrival_rate
+    description: Share of the arrivals that were at least 15 minutes late.
+    synonyms: [late rate, share of late arrivals]
+    numerator: late_arrivals
+    denominator: arrivals
+    unit: ratio
+  # "Delay" alone could be either of the next two, so the user is asked.
+  - id: avg_arrival_delay
+    description: Average arrival delay. Early arrivals count as negative.
+    synonyms: [arrival delay, delay]
+    measure: arrival_delay
+    unit: minutes
+  - id: avg_departure_delay
+    description: Average departure delay. Early departures count as negative.
+    synonyms: [departure delay, delay]
+    measure: departure_delay
+    unit: minutes
+  - id: p95_arrival_delay
+    description: The arrival delay that 95 % of the arrivals stay below.
+    synonyms: [95th percentile of the arrival delay]
+    measure: arrival_delay_p95
+    unit: minutes
+  - id: aircraft
+    description: Different aircraft that were scheduled, by tail number.
+    synonyms: [planes, tail numbers]
+    measure: tail_numbers
+
+# Questions whose answers the owner has checked.
+verified_queries:
+  - id: busiest_routes
+    question: Which are the busiest routes of a carrier?
+    parameters:
+      - {name: carrier, dimension: carrier}
+    request:
+      metrics: [total_flights]
+      dimensions: [origin, dest]
+      order_by: [{metric: total_flights}]
+      limit: 10
+    verified: {by: flight-data-team, at: 2026-12-18}
+  - id: flights_by_distance
+    question: How do the flights to an airport split by distance?
+    description: Groups of 250 miles. Group 1 is below 250 miles, 11 is 2,500 and more.
+    parameters:
+      - {name: dest, dimension: dest, description: One airport or several.}
+      - name: min_miles
+        description: Shortest distance to count.
+        type: integer
+        minimum: 0
+        maximum: 5000
+    sql: |
+      SELECT "DistanceGroup" AS "distance_group", COUNT(*) AS "flights"
+      FROM "airlineStats"
+      WHERE {{time_range}} AND "Dest" IN ({{dest}}) AND "Distance" >= {{min_miles}}
+      GROUP BY "DistanceGroup"
+      ORDER BY "DistanceGroup"
+      LIMIT {{limit}}
+    columns:
+      - {name: flights, description: Scheduled flights in the group.}
+    verified: {by: flight-data-team, at: 2026-12-18}
+
+rules:
+  - id: arrivals_only
+    text: Cancelled and diverted flights have no arrival delay, so they don't count here.
+    applies_to: [avg_arrival_delay, p95_arrival_delay]
+  - id: cancelled_before_departure
+    text: >-
+      Flights that were cancelled before they left have no departure delay, so they
+      don't count here.
+    applies_to: [avg_departure_delay]
+  - id: reason_only_if_cancelled
+    text: >-
+      Only cancelled flights have a reason, so cancellation_rate is always 1 for flights
+      with a reason. To get the share of all flights, divide cancelled_flights with the
+      reason by total_flights without it.
+    applies_to: [cancellation_reason]
+
+policy:
+  max_time_range: P92D
+  # SQL for read_query that would count missing values, or all time, is sent back.
+  read_query: check

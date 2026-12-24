@@ -64,6 +64,11 @@
           "name": "AUTH_PROVIDER",
           "description": "Inbound auth provider for HTTP transport (e.g. 'oauth'); required to bind a non-loopback host.",
           "format": "string"
+        },
+        {
+          "name": "MCP_SEMANTIC_MODELS",
+          "description": "Optional path of a semantic model file, or of a folder with several.",
+          "format": "string"
         }
       ]
     },

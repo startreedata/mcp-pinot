@@ -21,6 +21,9 @@ _TAKES_VALUES = re.compile(
 )
 # The functions that give the least value of a type back as it is, and NaN and Infinity.
 KEEPS_LEAST = {"COALESCE", "ROUNDDECIMAL", "FLOOR", "CEIL", "CEILING"}
+_HANDLES_NONFINITE = {"IFNOTFINITE", "ISFINITE", "ISINFINITE", "ISNAN"}
+# These give NaN or Infinity again if a part of them is one of the two.
+_KEEPS_NAN = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Neg, exp.Paren)
 # The functions that take a unit first, such as DAY, and without quotes.
 _TAKES_UNIT = re.compile(r"(DATE|TIMESTAMP)(ADD|DIFF|TRUNC)")
 QUERIES = (exp.Select, exp.SetOperation)
@@ -566,6 +569,42 @@ def function_name(call: exp.Expr) -> str:
 def is_call(node: exp.Expr, name: str) -> bool:
     """Tell whether an expression calls a function."""
     return isinstance(node, exp.Anonymous) and function_name(node) == name
+
+
+def handles_nonfinite(node: exp.Expr, shown: exp.Expr | None = None) -> bool:
+    """Does a NaN or Infinity reach an explicit test or the given output?
+
+    Follow only operations that keep a nonfinite input nonfinite.
+    """
+    while (parent := node.parent) is not None:
+        if isinstance(parent, _KEEPS_NAN):
+            # A number divided by Infinity is 0.
+            if isinstance(parent, exp.Div) and node.arg_key == "expression":
+                break
+        elif isinstance(parent, exp.Cast):
+            if parent.to.this not in {
+                exp.DataType.Type.FLOAT,
+                exp.DataType.Type.DOUBLE,
+            }:
+                break
+        elif isinstance(parent, exp.Anonymous):
+            name = function_name(parent)
+            if name in {"DIV", "DIVIDE"}:
+                if len(parent.expressions) != 2 or node.index != 0:
+                    break
+            elif name not in KEEPS_LEAST and name not in {"ABS", "SQRT"}:
+                break
+        else:
+            break
+        node = parent
+    if node is shown:
+        return True
+    parent = node.parent
+    return (
+        isinstance(parent, exp.Anonymous)
+        and function_name(parent) in _HANDLES_NONFINITE
+        and parent.expressions[0] is node
+    )
 
 
 def own_columns(node: exp.Expr) -> list[exp.Column]:

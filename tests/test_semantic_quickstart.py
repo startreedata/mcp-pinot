@@ -408,7 +408,10 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
                    IFNOTFINITE(STDDEV_SAMP("level") FILTER (WHERE "city" = 'Rome'),
                                -1) AS "sample_fallback",
                    IFNOTFINITE(1.0, ROUND(VAR_SAMP("level")
-                               FILTER (WHERE "city" = 'Rome'), 1)) AS "finite"
+                               FILTER (WHERE "city" = 'Rome'), 1)) AS "finite",
+                   IFNOTFINITE(MAX("score") FILTER (WHERE "city" = 'Rome'), 0)
+                       AS "missing_score",
+                   ISFINITE(MAX("score")) AS "has_score"
             FROM "semantic_events_plain"
             WHERE {{time_range}} AND "level" = -1
             LIMIT {{limit}}
@@ -427,4 +430,6 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
     )
     result = service.run_verified_query(request).content
     assert result["status"] == "complete", result
-    assert result["rows"] == [[1, None, None, -1, None, -1, -1, 2**31 - 1, None, -1, 1]]
+    assert result["rows"] == [
+        [1, None, None, -1, None, -1, -1, 2**31 - 1, None, -1, 1, 0, 1]
+    ]

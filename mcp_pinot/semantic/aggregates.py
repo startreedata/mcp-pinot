@@ -20,6 +20,7 @@ from .syntax import (
     columns_in,
     conditions_of,
     function_name,
+    handles_nonfinite,
     is_call,
     is_least,
     judge,
@@ -222,6 +223,15 @@ class _Aggregate:
         if not self.name.startswith("MAX"):
             return False
         node = self.call.parent
+        whole = node if isinstance(node, exp.Filter) else self.call
+        if self.name == "MAX" and handles_nonfinite(whole):
+            # Only a floating column with a -Infinity marker is safe here.
+            # An integer marker, even in a DOUBLE result, is still finite.
+            name = self.view.column(self.call.expressions[0])
+            if name in self.view.defaults:
+                column = self.view.defaults[name][0]
+                if column.marks_missing and column.type in {"FLOAT", "DOUBLE"}:
+                    return False
         while isinstance(node, exp.Filter | exp.Paren | exp.Cast) or (
             isinstance(node, exp.Anonymous) and function_name(node) in KEEPS_LEAST
         ):

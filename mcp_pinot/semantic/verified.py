@@ -39,7 +39,14 @@ from .question import (
 from .request import Filter, ParameterValue, QueryRequest, TimeSpec, VerifiedRequest
 from .results import clean
 from .source import CheckFailedError, Session
-from .syntax import KEEPS_LEAST, function_name, is_call, leaves_out, takes_values
+from .syntax import (
+    KEEPS_LEAST,
+    function_name,
+    handles_nonfinite,
+    is_call,
+    leaves_out,
+    takes_values,
+)
 from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Template
 from .terms import closest
 from .windows import describe
@@ -66,9 +73,6 @@ _NO_NUMBER_FOR_NOTHING = re.compile(
     r"(MIN|MAX|AVG|MODE|PERCENTILE(TDIGEST)?|(STDDEV|COVAR|VAR)POP)\d*"
 )
 _DIVIDES = {"DIV", "DIVIDE", "INTDIV"}
-_HANDLES_NONFINITE = {"IFNOTFINITE", "ISFINITE", "ISINFINITE", "ISNAN"}
-# These give NaN or Infinity again if a part of them is one of the two.
-_KEEPS_NAN = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Neg, exp.Paren)
 
 
 def find(
@@ -514,13 +518,13 @@ class _Written:
             count = "COUNT(*)" + self.template.call_sql(call)[1]
             if name.endswith("SAMP"):
                 # Pinot has -Infinity for a single row, too.
-                if whole is not shown and not _handles_nonfinite(_propagated(whole)):
+                if whole is not shown and not handles_nonfinite(whole):
                     yield call, f"{count} > 1"
             elif not (
                 _ZERO_FOR_NOTHING.search(name)
                 or (
                     _NO_NUMBER_FOR_NOTHING.fullmatch(name)
-                    and (whole is shown or _handles_nonfinite(_propagated(whole)))
+                    and (whole is shown or handles_nonfinite(whole))
                 )
                 # Each group has rows.
                 or (is_grouped and not is_filtered)
@@ -540,7 +544,8 @@ class _Written:
             if (
                 divisor
                 and any(map(_is_aggregate, divisor.find_all(exp.Anonymous)))
-                and _can_hide(node, shown)
+                # INTDIV itself can turn NaN into 0.
+                and (is_call(node, "INTDIV") or not handles_nonfinite(node, shown))
                 and (total := self.template.total_sql(divisor))
             ):
                 yield node, total
@@ -632,50 +637,6 @@ def _is_aggregate(node: exp.Expr) -> bool:
         # A default changes nothing in BOOL_OR, so that doesn't count as taking it.
         return takes_values(node) or function_name(node) == "BOOLOR"
     return isinstance(node, exp.Filter)
-
-
-def _handles_nonfinite(node: exp.Expr) -> bool:
-    """Does the SQL itself check for NaN or Infinity here?"""
-    parent = node.parent
-    return (
-        isinstance(parent, exp.Anonymous)
-        and function_name(parent) in _HANDLES_NONFINITE
-        and parent.expressions[0] is node
-    )
-
-
-def _propagated(node: exp.Expr) -> exp.Expr:
-    """Follow a NaN or Infinity through operations that keep it nonfinite."""
-    while (parent := node.parent) is not None:
-        if isinstance(parent, _KEEPS_NAN):
-            # A number divided by Infinity is 0.
-            if isinstance(parent, exp.Div) and node.arg_key == "expression":
-                break
-        elif isinstance(parent, exp.Cast):
-            if parent.to.this not in {
-                exp.DataType.Type.FLOAT,
-                exp.DataType.Type.DOUBLE,
-            }:
-                break
-        elif isinstance(parent, exp.Anonymous):
-            name = function_name(parent)
-            if name in {"DIV", "DIVIDE"}:
-                if len(parent.expressions) != 2 or node.index != 0:
-                    break
-            elif name not in KEEPS_LEAST and name not in {"ABS", "SQRT"}:
-                break
-        else:
-            break
-        node = parent
-    return node
-
-
-def _can_hide(node: exp.Expr, shown: exp.Expr) -> bool:
-    """Tell whether an output can be a number although a part of it is x / 0."""
-    if is_call(node, "INTDIV"):
-        return True  # This division itself can turn NaN into 0.
-    result = _propagated(node)
-    return result is not shown and not _handles_nonfinite(result)
 
 
 def _shown_column(shown: exp.Expr) -> str:

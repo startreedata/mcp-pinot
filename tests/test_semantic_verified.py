@@ -1201,6 +1201,50 @@ def test_a_cast_must_keep_what_stands_for_a_missing_value(top, is_kept):
         assert "would also take rows without a value" in reason["message"]
 
 
+@pytest.mark.parametrize(
+    ("item", "accepted"),
+    [
+        ('IFNOTFINITE(MAX("score"), 0)', True),
+        ('ISFINITE(MAX("score"))', True),
+        ('ISNAN((MAX("score")))', True),
+        ('ISINFINITE(MAX("score") FILTER (WHERE "level" > 0))', True),
+        ('IFNOTFINITE(FLOOR(MAX("score")), 0)', True),
+        ('IFNOTFINITE(MAX("score") + 1, 0)', True),
+        ('IFNOTFINITE(CAST(MAX("score") AS DOUBLE), 0)', True),
+        # A finite marker or a conversion to one cannot be detected this way.
+        ('IFNOTFINITE(MAX("level"), 0)', False),
+        ('ISFINITE(MAX("user_id"))', False),
+        ('ISFINITE(MAX("amount"))', False),
+        ('IFNOTFINITE(CAST(MAX("score") AS LONG), 0)', False),
+        ('IFNOTFINITE(MAX(CAST("score" AS LONG)), 0)', False),
+        ('IFNOTFINITE(MAXLONG("score"), 0)', False),
+        ('IFNOTFINITE(ROUND(MAX("score"), 1), 0)', False),
+        ('IFNOTFINITE(1 / MAX("score"), 0)', False),
+        # Only the first argument is checked, and missing scores can change a MIN.
+        ('IFNOTFINITE(1, MAX("score"))', False),
+        ('ISFINITE(MIN("score"))', False),
+    ],
+)
+def test_an_explicit_nonfinite_check_can_handle_a_missing_maximum(
+    pinot, item, accepted
+):
+    query = checked(select(f'{item} AS "best"'))
+    result = ask(pinot, query, dry_run=True)
+    assert result["status"] == ("planned" if accepted else "refused")
+    if not accepted:
+        [reason] = result["refusal"]["reasons"]
+        assert "would also take rows without a value" in reason["message"]
+
+
+def test_a_finite_double_default_is_not_an_infinity(pinot):
+    fields = pinot.definitions["events"]["schema"]["dimensionFieldSpecs"]
+    score = next(field for field in fields if field["name"] == "score")
+    score["defaultNullValue"] = -42.0
+    query = checked(select('IFNOTFINITE(MAX("score"), 0) AS "best"'))
+    [reason] = ask(pinot, query, dry_run=True)["refusal"]["reasons"]
+    assert "MAX(score) would also take rows without a value" in reason["message"]
+
+
 def test_the_most_of_no_rows_stays_no_value_if_something_is_computed_from_it():
     rows = [row | {"level": row["platform"] == "web" or None} for row in FEW]
     known = 'MAX("level") FILTER (WHERE "level" IS NOT NULL) / 60'

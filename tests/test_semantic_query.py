@@ -1229,6 +1229,28 @@ def test_groups_are_not_counted_if_there_can_not_be_too_many():
     assert not any(STATEMENTS["number of groups"] in q.sql for q in pinot.queries)
 
 
+@pytest.mark.parametrize("single_value", [True, False])
+def test_only_single_value_groups_cap_distinct_entries_at_the_row_count(single_value):
+    # The same probe sees 100 rows, 100 users and 10 cities. A user can contribute
+    # to all ten sets if one event can name several cities.
+    rows = [
+        row | {"city": str(i % 10), "user_id": i, "is_bot": False}
+        for i, row in enumerate(events(100))
+    ]
+    pinot, service = start(rows=rows, policy={"max_sketch_state_bytes": 2048})
+    columns = pinot.definitions["events"]["schema"]["dimensionFieldSpecs"]
+    city = next(column for column in columns if column["name"] == "city")
+    city["singleValueField"] = single_value
+    asked = BY_CITY | {"metrics": "active_users", "exactness": "exact"}
+    reply = ask(service, **asked, dry_run=True)
+    if single_value:
+        assert reply["plan"]["memory"] == "up to 1.56 KB of 2 KB allowed"
+    else:
+        [reason] = reply["refusal"]["reasons"]
+        assert reason["code"] == "SKETCH_STATE_EXCEEDED"
+        assert reason["requested"] == "up to 15.6 KB"
+
+
 def test_memory_is_not_overstated():
     needed = 16 * sum(map(users, CITIES.values()))
     _, service = start(policy={"max_sketch_state_bytes": needed})

@@ -1481,6 +1481,33 @@ def test_a_list_says_whether_it_has_all_values(service, limit):
         assert "limit" in answer["next_step"]
 
 
+@pytest.mark.parametrize("search", ["", "Ber"])
+def test_a_lookup_list_respects_the_row_limit_of_the_dataset(search):
+    names = {"Berlin": 3, "Bern": 2, "Bergen": 2}
+    service = small(names, policy={"max_rows": 2})
+    answer = look(service, "name", search=search)
+    assert answer["status"] == "truncated"
+    assert answer["rows"] == [["Berlin", 3], ["Bergen", 2]]
+    assert "same number of rows" in notes(answer)
+    assert "raise limit" not in answer["next_step"]
+    step = look(service, "name", search=search, limit=1)["next_step"]
+    assert "raise limit to up to 2," in step
+
+
+@pytest.mark.parametrize("values", [["Berlin", "Bern"], ["both"]])
+def test_a_lookup_limits_rows_after_expanding_the_requested_values(values):
+    dimension = NAME | {"value_aliases": {"both": ["Berlin", "Bern"]}}
+    names = {"Berlin": 3, "Bern": 2}
+    service = small(names, dimension, policy={"max_rows": 1})
+    answer = look(service, "name", values=values)
+    assert answer["status"] == "truncated"
+    assert answer["verdict"].startswith("TRUNCATED")
+    assert answer["total_rows"] == 2
+    assert [row[2:] for row in answer["rows"]] == [["Berlin", 3]]
+    assert "values" in answer["next_step"]
+    assert look(service, "name", values=["Bern"])["status"] == "complete"
+
+
 @pytest.mark.parametrize(("limit", "is_top"), [(1, True), (2, False), (3, True)])
 def test_a_list_says_if_it_ends_between_equally_common_values(limit, is_top):
     stored = {"Bern": 4, "Oslo": 2, "Rome": 2, "Wien": 1}
@@ -1616,6 +1643,16 @@ def test_a_value_without_rows_in_the_time_exists_all_the_same():
 def test_rows_without_a_value_can_be_looked_up(service, asked):
     [row] = look(service, "platform", values=[asked])["rows"]
     assert row[:3] == [asked, "no value", None]
+
+
+@pytest.mark.parametrize("old_missing", [True, False])
+def test_a_lookup_checks_whether_any_row_is_missing_a_value(old_missing):
+    rows = [{"name": "Rome"}]
+    if old_missing:
+        rows.append({"name": None, "ts": NOON - 30 * DAY})
+    answer = look(small(rows), "name", values=["null"])
+    assert answer["rows"] == [["null", "no value", None, 0]]
+    assert answer["verdict"] == f"COMPLETE. {int(old_missing)} of 1 values exist."
 
 
 def test_rows_without_a_value_are_counted_when_they_are_looked_up(service):

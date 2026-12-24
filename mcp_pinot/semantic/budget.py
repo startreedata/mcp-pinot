@@ -77,15 +77,18 @@ def estimate(
         sizes.append(max(1, counts.values[name] if known is None else known))
     probed = [counts.values.get(item.column.name, 1) for item in dimensions]
     at_most = math.prod(sizes) * (window.buckets if window else 1)
-    if counts.rows is not None and all(item.column.single_value for item in dimensions):
-        at_most = min(at_most, max(1, counts.rows))
+    # A row with several values can add an entry to each group's distinct set.
+    one_group_per_row = all(item.column.single_value for item in dimensions)
+    row_cap = counts.rows if one_group_per_row else None
+    if row_cap is not None:
+        at_most = min(at_most, max(1, row_cap))
     distinct = 0
     for name in measures:
         measure = bound.measures[name]
         if measure.spec.aggregation == "distinct_count" and measure.column:
             entries = at_most * counts.values[measure.column.name]
-            if counts.rows is not None:
-                entries = min(entries, counts.rows)
+            if row_cap is not None:
+                entries = min(entries, row_cap)
             size = _VALUE_BYTES.get(measure.column.type, _OTHER_BYTES)
             distinct += entries * size
     return Size(

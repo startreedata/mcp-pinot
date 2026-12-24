@@ -534,13 +534,18 @@ class Session:
         return found
 
     def stored(
-        self, dimension: BoundDimension, values: Sequence[Value]
-    ) -> Mapping[Value, bool]:
+        self, dimension: BoundDimension, values: Sequence[Value | None]
+    ) -> Mapping[Value | None, bool]:
         """Find out whether some values are stored. What can't be told is left out."""
-        found: dict[Value, bool] = {}
+        found: dict[Value | None, bool] = {}
         for rules in self._places():
             waiting = [value for value in values if value not in found]
-            items = [Condition(dimension.column, "eq", (value,)) for value in waiting]
+            items = [
+                Condition(dimension.column, "eq", (), missing=True)
+                if value is None
+                else Condition(dimension.column, "eq", (value,))
+                for value in waiting
+            ]
             try:
                 counts = self.tally(items, rules)
             except CheckFailedError:

@@ -112,8 +112,10 @@ def _list(
     label = fold(chosen.spec.null_label or "")
     with_missing = column.marks_missing and label.startswith(fold(search))
     most = session.broker_rules().rows
+    max_rows = session.bound.model.policy.max_rows
+    take = min(request.limit, max_rows)
     # The search of Pinot finds other values, too, so ask for more than the limit.
-    limit = most if search else min(request.limit + 1, most)
+    limit = most if search else min(take + 1, most)
     rules = [starts_with(column, search)] if search else []
     if rules and label and with_missing:
         rules.append(Condition(column, "in", (), missing=True).sql)
@@ -146,7 +148,7 @@ def _list(
     ]
     for text in others:
         findings.assume(f"{text}.")
-    values = [stored_value(column, value) for value, _ in found[: request.limit]]
+    values = [stored_value(column, value) for value, _ in found[:take]]
     shown = resolver.label(chosen, values, findings)
     resolver.mind_default(chosen, values, findings)
     name = chosen.spec.id
@@ -157,10 +159,10 @@ def _list(
             [shown if value is None else as_json(value), row[1]]
             for value, row in zip(values, found, strict=False)
         ],
-        "next_row": found[request.limit] if len(found) > request.limit else None,
+        "next_row": found[take] if len(found) > take else None,
         "sorted_by": "rows desc",
     }
-    if len(found) <= request.limit and len(rows) < limit and are_counted:
+    if len(found) <= take and len(rows) < limit and are_counted:
         if others and not found:
             does = "another name does" if len(others) == 1 else "other names do"
             content["verdict"] = (
@@ -168,9 +170,11 @@ def _list(
                 f"{does}: {resolver.listed(others)}."
             )
         return Outcome("complete", content)
-    highest = min(MOST_VALUES, most - 1)
+    highest = min(MOST_VALUES, most - 1, max_rows)
     more = f"raise limit to up to {highest}, " if len(values) < highest else ""
-    other = "use search" if column.type == "STRING" else "ask for them in values"
+    other = "use a longer search" if search else "use search"
+    if column.type != "STRING":
+        other = "ask for them in values"
     content["next_step"] = f"For the other values, {more}{more and 'or '}{other}."
     return Outcome("truncated", content)
 
@@ -245,13 +249,13 @@ def _compare(
     if findings.stop:
         return Outcome()
     counts = _tally(session, chosen, lines)
-    idle = [line.value for line in lines if line.value is not None and not counts[line]]
+    idle = [line.value for line in lines if not counts[line]]
     stored = session.stored(chosen, list(dict.fromkeys(idle))) if idle else {}
     found, exist, unchecked = [], set(), set()
     for line in lines:
         how, value = line.how, line.value
         # A value without rows in this time may have some at another. None: not known.
-        is_stored = counts[line] > 0 or value is None or stored.get(value)
+        is_stored = counts[line] > 0 or stored.get(value)
         is_known = how == "other name" or value in (chosen.values or ())
         if is_stored:
             exist.add(line.text)
@@ -263,6 +267,8 @@ def _compare(
                 f"No row in this range has {shown_value(value)}. It could not be "
                 "checked whether other rows have it."
             )
+        elif value is None:
+            findings.notice(f"Every row has a value for {chosen.spec.id}.")
         elif is_known:
             findings.notice(f"No row has {shown_value(value)}.")
         else:
@@ -276,17 +282,25 @@ def _compare(
     found += [
         [line.text, line.how, as_json(line.value), counts.get(line)] for line in similar
     ]
-    codes = [value for _, how, value, _ in found if how != "other name"]
+    # One alias or spelling can produce several rows.
+    rows = found[: session.bound.model.policy.max_rows]
+    codes = [value for _, how, value, _ in rows if how != "other name"]
     resolver.say_names([(chosen.spec.id, chosen, codes)], findings)
     names = ["asked for", "match", chosen.spec.id, "rows"]
+    content: dict[str, Any] = {
+        "columns": [{"name": name, "kind": "text"} for name in names],
+        "rows": rows,
+    }
+    if len(rows) < len(found):
+        content["total_rows"] = len(found)
+        content["next_step"] = (
+            "Check fewer values at a time, or give the stored values of an alias."
+        )
+        return Outcome("truncated", content)
     verdict = f"COMPLETE. {len(exist)} of {len(texts)} values exist."
     if unchecked:
         verdict += f" {len(unchecked)} could not be checked."
-    content = {
-        "verdict": verdict,
-        "columns": [{"name": name, "kind": "text"} for name in names],
-        "rows": found,
-    }
+    content["verdict"] = verdict
     return Outcome("complete", content)
 
 

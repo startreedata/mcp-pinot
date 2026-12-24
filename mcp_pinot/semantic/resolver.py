@@ -48,8 +48,8 @@ class Values(Protocol):
         """Find out how texts are stored."""
 
     def stored(
-        self, dimension: BoundDimension, values: Sequence[Value]
-    ) -> Mapping[Value, bool]:
+        self, dimension: BoundDimension, values: Sequence[Value | None]
+    ) -> Mapping[Value | None, bool]:
         """Find out whether some values are stored. What can't be told is left out."""
 
     def candidates(

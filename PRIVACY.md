@@ -5,7 +5,7 @@
 > legal/security team and host the final version at a stable HTTPS URL before
 > submitting.
 
-_Last updated: 2026-12-23_
+_Last updated: 2026-12-24_
 
 The Apache Pinot MCP Server (`mcp-pinot-server`, "the Server") is open-source
 software that an operator self-hosts to let an MCP client (e.g. Claude) query and

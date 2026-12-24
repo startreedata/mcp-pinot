@@ -19,6 +19,8 @@ _TAKES_VALUES = re.compile(
     r"|HISTOGRAM|KURTOSIS|LASTWITHTIME|MAX(?!BY)|MIN(?!US|UTE|BY)|MODE$|PERCENTILE"
     r"|SEGMENTPARTITIONED|SKEWNESS|STDDEV|SUM|VARPOP|VARSAMP"
 )
+# The functions that give the least value of a type back as it is, and NaN and Infinity.
+KEEPS_LEAST = {"COALESCE", "ROUNDDECIMAL", "FLOOR", "CEIL", "CEILING"}
 # The functions that take a unit first, such as DAY, and without quotes.
 _TAKES_UNIT = re.compile(r"(DATE|TIMESTAMP)(ADD|DIFF|TRUNC)")
 QUERIES = (exp.Select, exp.SetOperation)
@@ -108,7 +110,8 @@ class View:
         node = node.unnest()
         if isinstance(node, exp.Column):
             is_here = not node.table or node.table.lower() == self.source
-            return self.names.get(node.name.lower()) if is_here else None
+            is_named = is_here and _is_column(node)
+            return self.names.get(node.name.lower()) if is_named else None
         if is_call(node, "MAX") and len(node.expressions) == 1:
             name = self.column(node.expressions[0])
             name = name if name.startswith("max(") else f"max({name})"

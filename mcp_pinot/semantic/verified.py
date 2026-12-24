@@ -1,8 +1,9 @@
 """Answer a question whose query the owner of the model has checked."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from math import isfinite
 import re
 from typing import Any
 
@@ -38,7 +39,7 @@ from .question import (
 from .request import Filter, ParameterValue, QueryRequest, TimeSpec, VerifiedRequest
 from .results import clean
 from .source import CheckFailedError, Session
-from .syntax import function_name, is_call, leaves_out
+from .syntax import KEEPS_LEAST, function_name, is_call, leaves_out, takes_values
 from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Template
 from .terms import closest
 from .windows import describe
@@ -58,31 +59,15 @@ _ONE_OF_THEM = {
 _ESTIMATES = re.compile(
     r"HLL|SKETCH|SMART|TDIGEST|KLL|(COUNT|RAW)ULL|PERCENTILE(RAW)?EST"
 )
-# Finite empty-input results are ambiguous until we know the input count.
-_LONG_EMPTY = {"MINLONG": 2**63 - 1, "MAXLONG": -(2**63), "PERCENTILEEST": -(2**63)}
-
-
-def _empty_marker(
-    call: exp.Anonymous, cast: exp.Cast | None, coalesced: bool
-) -> tuple[str, int] | None:
-    """Which result type and integer can this expression return for no rows?"""
-    name = function_name(call)
-    if cast is not None:
-        # Casting +/-Infinity saturates at the corresponding integer bound.
-        bits = {"INT": 32, "BIGINT": 64}.get(cast.to.this.value)
-        if bits and name in {"MIN", "MAX", "AVG"}:
-            limit = 2 ** (bits - 1)
-            return "OBJECT", limit - 1 if name == "MIN" else -limit
-    if name in _LONG_EMPTY:
-        kind, marker = "LONG", _LONG_EMPTY[name]
-    elif name in {"FIRSTWITHTIME", "LASTWITHTIME"} and call.expressions:
-        kind = call.expressions[-1].name.upper()
-        if kind not in WHOLE:
-            return None
-        marker = -(2 ** (WHOLE[kind] - 1))
-    else:
-        return None
-    return ("OBJECT" if cast is not None or coalesced else kind), marker
+# For no rows, these are right to be 0, and those below are Infinity or NaN. All others
+# give a number that can also be a real result, and so does what is computed from one.
+_ZERO_FOR_NOTHING = re.compile(r"COUNT|SUM|HISTOGRAM")
+_NO_NUMBER_FOR_NOTHING = re.compile(r"(MIN|MAX|AVG|MODE|PERCENTILE(TDIGEST)?)\d*")
+# What a whole number is then, unless more is computed from it.
+_ENDS = (-(2**31), 2**31 - 1, -(2**63), 2**63 - 1)
+_DIVIDES = {"DIV", "DIVIDE", "INTDIV"}
+# These give NaN or Infinity again if a part of them is one of the two.
+_KEEPS_NAN = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Neg, exp.Paren)
 
 
 def find(
@@ -213,13 +198,17 @@ class _Output:
 
     ``column`` is the column of the table whose stored values it shows, if it does.
     With ``is_plain``, it shows them as they are, and not only the largest one.
+    ``evidence`` are the places in a row of what tells whether there is a value: the
+    count of the rows that an aggregate had, what the SQL divides by, or a time in
+    milliseconds. It is 0 if there is none. With ``is_choice``, the SQL can say itself
+    what stands for no rows.
     """
 
     spec: OutputColumn
     column: Column | None
     is_plain: bool
-    evidence: int | None
-    marker: tuple[str, int] | None
+    evidence: Sequence[int]
+    is_choice: bool
 
     def read(self, value: Any, kind: str, row: Sequence[Any]) -> Any:
         """Read a cell: a number in its unit, or nothing for a missing value."""
@@ -240,16 +229,14 @@ class _Output:
         return scaled(found, self.spec)
 
     def _is_missing(self, value: Any, kind: str, row: Sequence[Any]) -> bool:
-        if self.evidence is not None:
-            proof = row[self.evidence]
-            if type(proof) is not int:
-                raise CheckFailedError(UNREADABLE)
-            if self.is_plain:
-                # The broker writes local time without a zone. The companion
-                # LONG is the stored epoch millisecond, independent of that zone.
-                return proof == 0
-            if proof == 0 and self.marker == (kind, value):
-                return True
+        try:
+            # Pinot writes a decimal, NaN and Infinity as text.
+            proofs = [float(row[place]) for place in self.evidence]
+        except (TypeError, ValueError):
+            raise CheckFailedError(UNREADABLE) from None
+        has_value = all(proof and isfinite(proof) for proof in proofs)
+        if not has_value and (value in _ENDS or not self.is_choice):
+            return True
         if kind == "OBJECT" and value in ("Infinity", "-Infinity", "NaN"):
             return True
         column = self.column
@@ -389,7 +376,7 @@ class _Written:
             # The SQL compares with the value alone, and not with the null vector.
             resolver.mind_missing(chosen, self.findings)
         if len(values) > 1 and not several:
-            names = resolver.listed(map(str, values))
+            names = resolver.listed(texts)
             self.findings.refuse(
                 "PARAMETER_INVALID",
                 f"{place}: {item.name} takes one value, not {names}.",
@@ -474,24 +461,8 @@ class _Written:
         for spec, item in zip(self._described(), items, strict=True):
             shown = item.unalias().unnest()
             is_plain = isinstance(shown, exp.Column)
-            coalesced = is_call(shown, "COALESCE")
-            if coalesced and shown.expressions:
-                shown = shown.expressions[0].unnest()
-            cast = shown if isinstance(shown, exp.Cast) else None
-            if cast is not None:
-                shown = cast.this.unnest()
-            if isinstance(shown, exp.Filter):
-                shown = shown.this
-            marker = None
-            proof = None
-            if isinstance(shown, exp.Anonymous) and shown.expressions:
-                marker = _empty_marker(shown, cast, coalesced)
-                if marker is not None:
-                    proof = evidence("COUNT(*)" + self.template.filter_sql(shown))
-                if function_name(shown) in _ONE_OF_THEM:
-                    shown = shown.expressions[0].unnest()
-            name = shown.name.lower() if isinstance(shown, exp.Column) else ""
-            column = self.table.get(name)
+            column = self.table.get(_shown_column(shown))
+            proofs = [*self._unclear(shown), *self._divisors(shown)]
             if (
                 is_plain
                 and column
@@ -499,9 +470,52 @@ class _Written:
                 and column.marks_missing
                 and column.single_value
             ):
-                proof = evidence(f"CAST({quote(column.name)} AS LONG)")
-            outputs.append(_Output(spec, column, is_plain, proof, marker))
+                # The broker writes local time without a zone. The companion LONG is
+                # the stored epoch millisecond, independent of that zone.
+                proofs.append(f"CAST({quote(column.name)} AS LONG)")
+            # One in an aggregate chooses for a row, and there may be none.
+            parts = shown.walk(prune=_is_aggregate)
+            is_choice = any(isinstance(part, exp.Case) for part in parts)
+            found = tuple(map(evidence, proofs))
+            outputs.append(_Output(spec, column, is_plain, found, is_choice))
         return outputs
+
+    def _unclear(self, shown: exp.Expr) -> Iterator[str]:
+        """Count the rows of each aggregate whose result doesn't tell if it had any."""
+        is_grouped = self.template.select.args.get("group") is not None
+        for call in filter(_is_aggregate, shown.find_all(exp.Anonymous)):
+            name = function_name(call)
+            is_filtered = isinstance(call.parent, exp.Filter)
+            whole = call.parent if is_filtered else call
+            count = "COUNT(*)" + self.template.aggregate_sql(call)[1]
+            if name.endswith("SAMP") and whole is not shown:
+                # Pinot has -Infinity for a single row, too.
+                yield f"{count} > 1"
+            elif not (
+                _ZERO_FOR_NOTHING.search(name)
+                or (whole is shown and _NO_NUMBER_FOR_NOTHING.fullmatch(name))
+                # Each group has rows.
+                or (is_grouped and not is_filtered)
+            ):
+                yield count
+
+    def _divisors(self, shown: exp.Expr) -> Iterator[str]:
+        """List what the SQL divides by, if the result doesn't tell whether that is 0.
+
+        Pinot has NaN or Infinity then, and ROUND, a CAST or a comparison makes a real
+        result of it, such as 0.
+        """
+        for node in shown.find_all(exp.Div, exp.Anonymous):
+            divisor = node.args.get("expression")
+            if function_name(node) in _DIVIDES and len(node.expressions) == 2:
+                divisor = node.expressions[1]
+            if (
+                divisor
+                and any(map(_is_aggregate, divisor.find_all(exp.Anonymous)))
+                and _can_hide(node, shown)
+                and (total := self.template.total_sql(divisor))
+            ):
+                yield total
 
     def _rows(self, found: Answer) -> list[list[Any]]:
         """Read the cells, and put a label in place of a missing value."""
@@ -582,6 +596,40 @@ class _Written:
         for rule in model.rules:
             if not rule.applies_to or used & set(rule.applies_to):
                 self.findings.notice(rule.text)
+
+
+def _is_aggregate(node: exp.Expr) -> bool:
+    """Tell whether something is computed from many rows, together with its FILTER."""
+    if isinstance(node, exp.Anonymous):
+        # A default changes nothing in BOOL_OR, so that doesn't count as taking it.
+        return takes_values(node) or function_name(node) == "BOOLOR"
+    return isinstance(node, exp.Filter)
+
+
+def _can_hide(node: exp.Expr | None, shown: exp.Expr) -> bool:
+    """Tell whether an output can be a number although a part of it is x / 0."""
+    while isinstance(node, _KEEPS_NAN) or (
+        isinstance(node, exp.Anonymous) and function_name(node) in KEEPS_LEAST
+    ):
+        if node is shown:
+            return False
+        if isinstance(node.parent, exp.Div) and node.arg_key == "expression":
+            # Divided by Infinity, a number is 0.
+            return True
+        node = node.parent
+    return True
+
+
+def _shown_column(shown: exp.Expr) -> str:
+    """Name the column that an output shows, also if that is only one of its values."""
+    while not isinstance(shown, exp.Column):
+        if isinstance(shown, exp.Filter | exp.Paren | exp.Cast):
+            shown = shown.this
+        elif shown.expressions and function_name(shown) in _ONE_OF_THEM | KEEPS_LEAST:
+            shown = shown.expressions[0]
+        else:
+            return ""
+    return shown.name.lower()
 
 
 def _checked(item: Parameter, text: str) -> Decimal:

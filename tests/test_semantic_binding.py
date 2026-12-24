@@ -1121,6 +1121,24 @@ def test_timestamp_values_and_aliases_use_the_dataset_zone(value):
     assert "doesn't list" not in notices(answer)
 
 
+def test_timestamp_values_are_shown_and_offered_as_times():
+    days = {"launch": "2026-10-26", "relaunch": "2026-10-28"}
+    time = {"column": "x", "zone": "America/New_York", "range_required": False}
+    model = small_model(["x"], dataset={"table": "t", "time": time})
+    model["dimensions"][0].update(values=[*days.values()], value_aliases=days)
+    pinot = FakePinot()
+    pinot.add(table("t", times={"x": "TIMESTAMP"}), [{"x": ms("2026-10-26T04:00:00")}])
+    service = serve(pinot, model)
+    answer = ask(service, filters=[where("eq", "launch")])
+    assert "'launch' stands for 2026-10-26T00:00:00-04:00." in answer["assumptions"]
+    [item] = ask(service, filters=[where("eq", "2026-10-27")])["clarification"][
+        "open_items"
+    ]
+    offered = [choice["value"] for choice in item["choices"]]
+    assert offered[0] == "2026-10-26T00:00:00-04:00"
+    assert ask(service, filters=[where("eq", offered[0])])["rows"] == [[1]]
+
+
 @pytest.mark.parametrize(
     ("data_type", "value", "says"),
     [

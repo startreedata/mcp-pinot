@@ -108,7 +108,7 @@ class Match:
     ``filler`` are the words that change nothing, and ``times`` those of them that say
     which time a request has to cover.
     ``causes`` are the dimensions that say why, if the question asks for that.
-    ``by`` are the words right after a "by" that name a dimension.
+    ``by`` are the words after a "by" that name a dimension, but not what is counted.
     """
 
     mentions: list[Mention] = field(default_factory=list)
@@ -249,7 +249,9 @@ def match(model: Model, question: Sequence[Word], bound: Bound | None = None) ->
             found.is_open = True
             found.mentions += here
             continue
-        if part == "dimensions" and "by" in question[start - 1 : start]:
+        # In "by store, how many customers", only the stores are what to split by.
+        before = question[:start]
+        if part == "dimensions" and "by" in before and _COUNTED.isdisjoint(before[-2:]):
             found.by |= set(range(start, end))
         meant = {item.id: item for item in here if item.part == part}
         usual = [

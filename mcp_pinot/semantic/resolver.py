@@ -506,7 +506,7 @@ def _say(
 
     ``is_wanted`` says that a filter keeps the rows with it.
     """
-    name, targets = chosen.spec.id, [str(value) for value in reading.values]
+    name, targets = chosen.spec.id, [_text(chosen, value) for value in reading.values]
     if len(reading.values) == 1 and reading.how == "exact":
         _say_time(chosen, text, reading.values[0], findings)
     if reading.how == "no value":
@@ -570,8 +570,8 @@ def _unlisted(
         others = [value for value in others if rows.get(value)]
     if others:
         findings.notice(
-            f"The model doesn't list {listed(map(str, others))} as a value of "
-            f"{chosen.spec.id}, but there are rows with it."
+            f"The model doesn't list {listed(_text(chosen, it) for it in others)} as a "
+            f"value of {chosen.spec.id}, but there are rows with it."
         )
     return [
         (index, text)
@@ -595,7 +595,7 @@ def similar(
     A text is left out if nothing was found, but not every value was compared.
     """
     names = values.closest(texts, chosen.spec.value_aliases, 2)
-    known = [str(value) for value in chosen.values or ()]
+    known = [_text(chosen, value) for value in chosen.values or ()]
     if known or not chosen.spec.lookup:
         stored = values.closest(texts, known)
     else:

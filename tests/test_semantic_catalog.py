@@ -559,19 +559,23 @@ def test_the_dimension_that_has_the_cause_is_named(question, hidden, said):
 
 
 @pytest.mark.parametrize(
-    ("dataset", "said"),
-    [("visits", "'Why'"), ("returns", "'Why', beyond what is in return_reason")],
+    ("of", "said"),
+    [
+        ("of our orders", "'Why'"),
+        ("of our returns", "'Why', beyond what is in return_reason"),
+        # Both fit equally well.
+        ("", "'Why', beyond what is in return_reason"),
+    ],
 )
-def test_the_cause_is_in_the_dataset_that_fits_best(dataset, said):
+def test_the_cause_is_in_a_dataset_that_fits_best(of, said):
     pinot, models = FakePinot(), []
-    for name in ("returns", "visits"):
+    for name in ("orders", "returns"):
         pinot.definitions[name] = events_table(name)
         models.append(events_model(id=name))
         models[-1]["dataset"]["table"] = name
-    models[0]["dimensions"].append({"id": "return_reason", "column": "city"})
-    question = f"Why did the revenue of our {dataset} drop?"
-    found = find(serve(pinot, *models), question)
-    assert notes(found).endswith(f"They can't answer {said}.")
+    models[1]["dimensions"].append({"id": "return_reason", "column": "city"})
+    found = find(serve(pinot, *models), f"Why did the revenue {of} drop?")
+    assert f"They can't answer {said}." in notes(found)
 
 
 def test_a_dimension_can_be_named_like_a_cause():
@@ -734,6 +738,7 @@ def test_datasets_that_match_equally_well_are_asked_about():
         ("What was our revenue yesterday?", "visits"),
         ("revenue in 2026", "visits"),
         ("revenue over time", "visits"),
+        ("revenue in that time", "visits"),
         # The other one has a column of months.
         ("revenue this month", ""),
         ("revenue by country", ""),
@@ -1459,14 +1464,13 @@ def test_a_list_for_a_time_that_nobody_asked_for_says_so(service, request_, is_s
     assert ("Values without rows in this time are left out." in said) == is_said
 
 
-@pytest.mark.parametrize(
-    ("ages", "is_said"),
-    [([], False), ([0], False), ([3, 0], False), ([9], True), ([9, 0], True)],
-)
-def test_a_list_only_sends_back_to_a_time_that_has_rows(ages, is_said):
+@pytest.mark.parametrize("ages", [[], [0], [3], [3, 0], [9], [9, 3], [9, 3, 0]])
+def test_a_list_says_if_values_are_left_out_and_if_older_rows_can_have_them(ages):
     now = NOON + DAY
-    service = small([{"name": "Bern", "ts": now - days * DAY} for days in ages])
-    assert ("look further back" in notes(look(service, "name"))) == is_said
+    rows = [{"name": f"{days} days old", "ts": now - days * DAY} for days in ages]
+    answer = look(small(rows), "name")
+    assert ("are left out" in notes(answer)) == (answer["row_count"] < len(ages))
+    assert ("look further back" in notes(answer)) == (9 in ages)
 
 
 @pytest.mark.parametrize("limit", [1, 5, 6, 7])
@@ -1653,6 +1657,34 @@ def test_a_lookup_checks_whether_any_row_is_missing_a_value(old_missing):
     answer = look(small(rows), "name", values=["null"])
     assert answer["rows"] == [["null", "no value", None, 0]]
     assert answer["verdict"] == f"COMPLETE. {int(old_missing)} of 1 values exist."
+
+
+@pytest.mark.parametrize(("ago", "exist"), [(0, 1), (30, 1), (None, 0)])
+def test_a_label_like_the_default_also_stands_for_older_rows_without_a_value(
+    ago, exist
+):
+    rows = [{"name": "Rome"}]
+    if ago is not None:
+        rows.append({"name": None, "ts": NOON - ago * DAY})
+    columns = {"name": {"dataType": "STRING", "defaultNullValue": "unknown"}}
+    service = small(rows, NAME | {"null_label": "unknown"}, columns=columns)
+    answer = look(service, "name", values=["unknown"])
+    assert answer["verdict"] == f"COMPLETE. {exist} of 1 values exist."
+    # Once it is found, it isn't said to be unknown.
+    assert (answer["rows"][0][1] == "exact") == bool(exist)
+
+
+def test_it_is_said_if_older_rows_were_not_checked_for_a_missing_value():
+    service = small([{"name": "Rome"}])
+
+    def time_out(sql, payload):
+        if '"name" = ' in sql and '"ts"' not in sql:
+            payload["exceptions"] = [{"errorCode": 250, "message": "Too slow"}]
+
+    service.source.pinot.tamper = time_out
+    answer = look(service, "name", values=["null"])
+    assert answer["verdict"].endswith("1 could not be checked.")
+    assert "Every row in this range has a value for name. It could" in notes(answer)
 
 
 def test_rows_without_a_value_are_counted_when_they_are_looked_up(service):

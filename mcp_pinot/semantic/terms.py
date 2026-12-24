@@ -166,8 +166,10 @@ def _is_special(question: Sequence[Word], index: int) -> bool:
     word = question[index]
     before, after = question[index - 1 : index], question[index + 1 : index + 3]
     if word == "time":
-        # Neither "by time of day" nor "flights that time out" is about any time.
-        return _ANY_TIME.isdisjoint(before) or not {"of", "out"}.isdisjoint(after[:1])
+        # Neither "by time of day" nor "flights that time out" is about any time, but
+        # "over time out of Rome" is.
+        is_verb = "out" in after[:1] and ("that" in before or "of" not in after)
+        return _ANY_TIME.isdisjoint(before) or "of" in after[:1] or is_verb
     if word not in {"first", "last"}:
         return False
     # At the end, it can be the order of the answer, as in "highest first".
@@ -211,12 +213,14 @@ def is_year(word: Word) -> bool:
 
 
 def about_time(question: Sequence[Word]) -> set[int]:
-    """Find the words about time, also the one in "over time"."""
+    """Find the words about time, also the one in "over time" and "that time"."""
     before = ("", *question)
     return {
         index
         for index, word in enumerate(question)
-        if is_time(word) or is_year(word) or (before[index], word) == ("over", "time")
+        if is_time(word)
+        or is_year(word)
+        or (word == "time" and before[index] in {"over", "that"})
     }
 
 

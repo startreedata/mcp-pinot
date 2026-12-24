@@ -9,6 +9,7 @@ from sqlglot import exp
 
 from .physical import Column
 from .syntax import (
+    KEEPS_LEAST,
     QUERIES,
     Judged,
     View,
@@ -37,6 +38,22 @@ _COUNTS = re.compile(r"COUNT|DISTINCTCOUNT|SEGMENTPARTITIONED")
 _SUMS = re.compile(r"(DISTINCT)?SUM")
 # A default that is less than any value is never the largest one, nor in a histogram.
 _IGNORES_LEAST = re.compile(r"EXPRMAX|HISTOGRAM|MAX")
+# The types to which a CAST changes the least value of a column, by its type.
+_LOST_IN = {
+    "INT": {"FLOAT", "BOOLEAN"},
+    "LONG": {"INT", "FLOAT", "BOOLEAN"},
+    "FLOAT": {"INT", "BIGINT", "TIMESTAMP", "BOOLEAN"},
+    "DOUBLE": {"INT", "BIGINT", "TIMESTAMP", "BOOLEAN"},
+}
+_DIFFERENCES = {"DATEDIFF", "TIMESTAMPDIFF"}
+# With one of these functions around it, a stored default still looks like a value.
+# Nobody knows here what others make of it.
+_LOOKS_LIKE_A_VALUE = _DIFFERENCES | {
+    *("ABS", "CEIL", "CEILING", "FLOOR", "GREATEST", "LEAST", "MOD", "ROUND"),
+    *("ROUNDDECIMAL", "SIGN", "SQRT", "TRUNCATE"),
+    *("LENGTH", "LOWER", "LTRIM", "REVERSE", "RTRIM", "SUBSTR", "SUBSTRING", "UPPER"),
+    *("DATETIMECONVERT", "DATETRUNC", "TODATETIME"),
+}
 # Which arguments of an aggregate are values, if it isn't only the first one.
 _VALUES = {
     "COVARPOP": slice(2),
@@ -200,15 +217,29 @@ class _Aggregate:
         """Tell whether the SQL calculates with the largest value.
 
         If no row has a value, the default is the largest one. As it is, it shows as a
-        missing value, but not divided by 60.
+        missing value, but not divided by 60, nor as a day.
         """
+        if not self.name.startswith("MAX"):
+            return False
         node = self.call.parent
-        while isinstance(node, exp.Filter | exp.Paren | exp.Cast):
+        while isinstance(node, exp.Filter | exp.Paren | exp.Cast) or (
+            isinstance(node, exp.Anonymous) and function_name(node) in KEEPS_LEAST
+        ):
+            if isinstance(node, exp.Cast) and self._loses_least(node):
+                return True
             node = node.parent
-        return (
-            self.name.startswith("MAX")
-            and isinstance(node, exp.Binary | exp.Neg)
-            and not isinstance(node, exp.Predicate)
+        if isinstance(node, exp.Predicate):
+            # Those of a CASE and a HAVING are judged as conditions.
+            return node.find_ancestor(exp.Case, exp.Having) is None
+        return isinstance(node, exp.Binary | exp.Neg | exp.Anonymous)
+
+    def _loses_least(self, cast: exp.Cast) -> bool:
+        """Tell whether the least value of a column is another one in a type."""
+        names = set(map(self.view.column, columns_in(self.call)))
+        return any(
+            cast.to.this.value in _LOST_IN.get(column.type, ())
+            for name, (column, _) in self.view.defaults.items()
+            if name in names
         )
 
     def _split(self, part: _Part) -> list[_Part]:
@@ -225,8 +256,7 @@ class _Aggregate:
                 for value, judged in branches
             ]
         children = list(node.iter_expressions())
-        if isinstance(node, exp.Anonymous):
-            # Nobody knows here what a function makes of a default.
+        if isinstance(node, exp.Anonymous) and not self._is_known(node):
             gone = self.view.defaults.keys()
         elif isinstance(node, exp.Mul):
             children = list(node.flatten())
@@ -249,7 +279,16 @@ class _Aggregate:
             return self.is_sum and child is node.this
         if isinstance(node, exp.Mul | exp.Neg):
             return self.is_sum
-        return isinstance(node, exp.Anonymous | exp.Cast | exp.Distinct)
+        if isinstance(node, exp.Anonymous):
+            name = function_name(node)
+            return name not in _DIFFERENCES if self.is_sum else name in KEEPS_LEAST
+        return isinstance(node, exp.Cast | exp.Distinct)
+
+    def _is_known(self, call: exp.Anonymous) -> bool:
+        """Tell whether a function takes a default for a value, too."""
+        name = function_name(call)
+        # GREATEST(x, 0) adds nothing to a sum, but it is one more value in an average.
+        return name in _LOOKS_LIKE_A_VALUE and not (self.is_sum and name == "GREATEST")
 
     def _is_harmless(self, name: str) -> bool:
         """Tell whether a default can change nothing: 0 in a sum, or the least value."""

@@ -4,8 +4,10 @@ The text is checked once, when the model loads. After that, only its slots chang
 each slot takes literals that the server wrote.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain, product
+from math import isfinite, nan
 import re
 
 from sqlglot import exp
@@ -13,7 +15,17 @@ from sqlglot import exp
 from ..query_shape import needs_multi_stage
 from ..sql_text import _tokens, _words, bound_rows, read_statement
 from .physical import Value
-from .syntax import GIVEN, RANGES, literal_value, plain
+from .syntax import (
+    GIVEN,
+    RANGES,
+    function_name,
+    group_conditions,
+    literal_value,
+    plain,
+    replaced,
+    row_conditions,
+    takes_values,
+)
 
 TIME_RANGE, DEFAULT_FILTERS, LIMIT = "time_range", "default_filters", "limit"
 RESERVED = (TIME_RANGE, DEFAULT_FILTERS, LIMIT)
@@ -22,6 +34,14 @@ _SLOT = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 # The LIMIT has to be a number for the check. No one writes this one by chance.
 _LIMIT_NUMBER = "918273645"
 _NOT_ONE_TABLE = {"lookup", "insubquery", "inpartitionedsubquery"}
+_SIGNS: Mapping[type[exp.Expr], str] = {
+    exp.Add: "+",
+    exp.Sub: "-",
+    exp.Mul: "*",
+    exp.Div: "/",
+}
+# Pinot has no NULL here, so each of these is 0 if its first argument is.
+_ZERO_OF_ZERO = {"ABS", "COALESCE", "NULLIF", "ROUND"}
 _STAND_IN = re.compile(rf"\bSLOT__([A-Za-z0-9_]+?)__END\b|\b{_LIMIT_NUMBER}\b")
 
 
@@ -58,25 +78,39 @@ class Template:
             text = f"{text[:at].rstrip()}, {', '.join(extra)} {text[at:]}"
         return _STAND_IN.sub(written, text)
 
-    def filter_sql(self, call: exp.Anonymous) -> str:
-        """Copy this aggregate's FILTER verbatim, including any parameter slots."""
-        if not isinstance(call.parent, exp.Filter):
-            return ""
+    def aggregate_sql(self, call: exp.Anonymous) -> tuple[str, str]:
+        """Copy an aggregate and its FILTER verbatim, including any parameter slots."""
         # Only single-table SQL without subqueries is accepted. The first pair
         # of parentheses encloses the arguments, the second the FILTER.
-        start = call.meta["start"]
-        depth = 0
-        after = None
-        for token in _tokens(self.text[start:]):
-            if token[0] == "(":
-                depth += 1
-            elif token[0] == ")":
-                depth -= 1
-                if not depth:
-                    if after is not None:
-                        return " " + self.text[after : start + token.end()].strip()
-                    after = start + token.end()
-        raise ValueError("Cannot read aggregate FILTER")
+        text = self.text[call.meta["start"] :]
+        depth, after = 0, 0
+        for token in _tokens(text):
+            depth += (token[0] == "(") - (token[0] == ")")
+            if token[0] != ")" or depth:
+                continue
+            if after:
+                return text[:after], " " + text[after : token.end()].strip()
+            after = token.end()
+            if not isinstance(call.parent, exp.Filter):
+                return text[:after], ""
+        raise ValueError("Cannot read an aggregate")
+
+    def total_sql(self, node: exp.Expr) -> str:
+        """Write what is 0 if this is, or nothing for what is not made of aggregates."""
+        node = node.unnest()
+        if isinstance(node, exp.Literal):
+            return "" if node.is_string else node.name
+        if isinstance(node, exp.Cast):
+            return self.total_sql(node.this)
+        if isinstance(node, exp.Anonymous) and function_name(node) in _ZERO_OF_ZERO:
+            return self.total_sql(node.expressions[0])
+        if sign := _SIGNS.get(type(node)):
+            sides = self.total_sql(node.this), self.total_sql(node.expression)
+            return f"({f' {sign} '.join(sides)})" if all(sides) else ""
+        call = node.this if isinstance(node, exp.Filter) else node
+        if isinstance(call, exp.Anonymous) and takes_values(call):
+            return "".join(self.aggregate_sql(call))
+        return ""
 
     def filled(self, values: Mapping[str, Value]) -> exp.Select:
         """Copy the SELECT for a check that reads a value in some of the slots."""
@@ -89,6 +123,24 @@ class Template:
         """List the columns that a parameter is compared with, and "" for other uses."""
         return set(map(_partner, self._places(parameter)))
 
+    def near(self) -> Mapping[str, set[str | None]]:
+        """List for each column the slots in the same condition or output.
+
+        A condition without a column holds for all rows or none, so it is near each one.
+        """
+        select = self.select
+        parts = [*select.expressions, *row_conditions(select)]
+        parts += [*group_conditions(select), *map(select.args.get, ("group", "order"))]
+        found: dict[str, set[str | None]] = {
+            name.lower(): set() for name in self.sources
+        }
+        for part in filter(None, parts):
+            columns = list(part.find_all(exp.Column))
+            names = found.keys() & {column.name.lower() for column in columns}
+            for name in names or found:
+                found[name].update(map(slot_of, columns))
+        return found
+
     def is_end(self, parameter: str) -> bool:
         """Tell whether a parameter is only the end of a range, such as in x < {{x}}."""
         return all(
@@ -96,11 +148,25 @@ class Template:
             for column in self._places(parameter)
         )
 
-    def numbers_near(self, parameter: str) -> set[float]:
-        """List the numbers in the comparisons with a parameter, as in {{x}} <> 2."""
-        tests = [item.find_ancestor(exp.Predicate) for item in self._places(parameter)]
-        found = [literal_value(part) for test in tests if test for part in test.walk()]
-        return {value for value in found if isinstance(value, float)}
+    def turns(self, parameter: str, defaults: Mapping[str, Value | None]) -> set[float]:
+        """List where a comparison with a parameter turns around, as 2 in {{x}} <> 2.
+
+        A column counts with its default there, and each other parameter as 1. The sides
+        of a comparison are lines, so two points tell where they meet.
+        """
+        gaps: list[list[float]] = []
+        for point in (0, 1):
+            select = self.select.copy()
+            for column in select.find_all(exp.Column):
+                slot = slot_of(column)
+                given = defaults.get(column.name.lower()) if slot is None else 1
+                column.meta[GIVEN] = plain(point if slot == parameter else given)
+            tests = select.find_all(exp.Predicate, exp.Case)
+            gaps.append([gap for test in tests for gap in _gaps(test)])
+        pairs = zip(*gaps, strict=True)
+        found = [one / (one - other) for one, other in pairs if one != other]
+        # With decimals, a 4 can come out as 4.000000000000001.
+        return {round(turn, 9) for turn in found if isfinite(turn)}
 
     def _places(self, parameter: str) -> list[exp.Column]:
         columns = self.select.find_all(exp.Column)
@@ -290,6 +356,21 @@ def _partner(slot: exp.Column) -> str:
     names = {side.name for side in sides if isinstance(side, exp.Column)}
     others = [name for name in names if not _STAND_IN.fullmatch(name)]
     return others[0] if len(others) == 1 else ""
+
+
+def _gaps(test: exp.Expr) -> Iterator[float]:
+    """Tell how far the first side of a comparison or a CASE is from each other one."""
+    sides = list(test.iter_expressions())
+    if isinstance(test, exp.Case):
+        sides = [test.this or exp.Null(), *(branch.this for branch in test.args["ifs"])]
+    first, *others = [
+        [literal_value(part) for part in replaced(side) if part] for side in sides
+    ]
+    for one, other in product(first, chain(*others)):
+        if isinstance(one, float) and isinstance(other, float):
+            yield one - other
+        else:
+            yield nan
 
 
 def _is_top_level_condition(column: exp.Column, select: exp.Select) -> bool:

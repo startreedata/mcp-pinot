@@ -1229,26 +1229,60 @@ def test_groups_are_not_counted_if_there_can_not_be_too_many():
     assert not any(STATEMENTS["number of groups"] in q.sql for q in pinot.queries)
 
 
-@pytest.mark.parametrize("single_value", [True, False])
-def test_only_single_value_groups_cap_distinct_entries_at_the_row_count(single_value):
-    # The same probe sees 100 rows, 100 users and 10 cities. A user can contribute
-    # to all ten sets if one event can name several cities.
+def ask_for_users_by_city(room, name="active_users", tags=None):
+    """Ask for 100 users in 10 cities. With ``tags``, an event is in so many on average.
+
+    Returns the reply, and how often the cities of each event were counted.
+    """
     rows = [
         row | {"city": str(i % 10), "user_id": i, "is_bot": False}
         for i, row in enumerate(events(100))
     ]
-    pinot, service = start(rows=rows, policy={"max_sketch_state_bytes": 2048})
+    pinot, service = start(rows=rows, policy={"max_sketch_state_bytes": room})
     columns = pinot.definitions["events"]["schema"]["dimensionFieldSpecs"]
     city = next(column for column in columns if column["name"] == "city")
-    city["singleValueField"] = single_value
-    asked = BY_CITY | {"metrics": "active_users", "exactness": "exact"}
-    reply = ask(service, **asked, dry_run=True)
-    if single_value:
-        assert reply["plan"]["memory"] == "up to 1.56 KB of 2 KB allowed"
+    city["singleValueField"] = tags is None
+
+    def with_tags(sql, payload):
+        if "ARRAYLENGTH" in sql:
+            payload["resultTable"]["rows"][0][0] *= tags
+
+    pinot.tamper = with_tags
+    exact = {"exactness": "exact"} if name == "active_users" else {}
+    reply = ask(service, **BY_CITY | {"metrics": name} | exact, dry_run=True)
+    return reply, sum("ARRAYLENGTH" in query.sql for query in pinot.queries)
+
+
+@pytest.mark.parametrize(
+    ("tags", "needed", "is_allowed"),
+    [(None, "1.56 KB", True), (1.2, "1.88 KB", True), (3, "4.69 KB", False)],
+)
+def test_a_row_counts_for_each_of_its_groups_in_the_memory(tags, needed, is_allowed):
+    # An event can be in several cities, so its user is in the set of each of them, but
+    # not in those of all ten.
+    reply, looks = ask_for_users_by_city(2048, tags=tags)
+    assert looks == (0 if tags is None else 1)
+    if is_allowed:
+        assert reply["plan"]["memory"] == f"up to {needed} of 2 KB allowed"
     else:
         [reason] = reply["refusal"]["reasons"]
         assert reason["code"] == "SKETCH_STATE_EXCEEDED"
-        assert reason["requested"] == "up to 15.6 KB"
+        assert reason["requested"] == f"up to {needed}"
+
+
+@pytest.mark.parametrize(
+    ("room", "name", "status"),
+    [
+        # There is room for all users in each city, or not even for one city per event.
+        (16_000, "active_users", "planned"),
+        (1_599, "active_users", "refused"),
+        (2_048, "revenue", "planned"),
+    ],
+)
+def test_the_groups_of_each_row_are_only_counted_if_it_matters(room, name, status):
+    # Pinot has to read all of these rows for that.
+    reply, looks = ask_for_users_by_city(room, name, tags=2)
+    assert (reply["status"], looks) == (status, 0)
 
 
 def test_memory_is_not_overstated():
@@ -1880,6 +1914,7 @@ ORDERS = {
         {"id": "orders", "aggregation": "count"},
         a_sum("prices", "price"),
         a_sum("known_prices", "price", missing="skip", on_empty="zero"),
+        a_sum("unpaid", "price", filters=[{"dimension": "paid", "values": [False]}]),
         a_sum("costs", "cost"),
         a_sum("items", "items"),
         a_sum("numbers", "number"),
@@ -1890,6 +1925,7 @@ ORDERS = {
         a_metric("order_count", measure="orders"),
         a_metric("sales", measure="prices", unit="USD"),
         a_metric("known_sales", measure="known_prices"),
+        a_metric("unpaid_share", numerator="unpaid", denominator="prices"),
         a_metric("spent", measure="costs"),
         a_metric("margin", expression="sales - spent"),
         a_metric("margin_rate", expression="margin / sales", scale=100, unit="%"),
@@ -2011,6 +2047,14 @@ def test_rows_without_a_value_do_not_get_lost_without_a_word(more, note):
     assert said == ([whole] if note else [])
 
 
+def test_rows_without_a_value_can_be_cut_off_by_the_size_of_the_text(monkeypatch):
+    monkeypatch.setattr(results, "MAX_TABLE", 70)
+    _, service = orders(*SHOPS)
+    reply = ask_orders(service, "margin_rate", ["shop"], order_by="margin_rate")
+    assert reply["verdict"].startswith("TRUNCATED. The first 2 of 4 rows")
+    assert "2 of 4 rows have no value of margin_rate and come last." in reply.notes()
+
+
 def test_a_heading_has_the_unit():
     _, service = orders(*SHOPS)
     names = ["sales", "margin", "margin_rate", "item_price"]
@@ -2086,6 +2130,18 @@ def test_a_warning_names_the_columns_that_may_be_empty(row, values, columns):
     assert reply["rows"] == [values]
     first = reply["notices"][0]
     assert first.startswith(f"Every sum of {columns} behind margin is 0 although")
+
+
+@pytest.mark.parametrize(
+    ("price", "values", "which"),
+    [(None, [None, 0], "Every"), (5, [0, 5], "At least one")],
+)
+def test_a_warning_about_a_part_is_not_about_the_whole(price, values, which):
+    _, service = orders({"paid": False}, {"paid": True, "price": price}, nulls=False)
+    reply = ask_orders(service, ["unpaid_share", "sales"])
+    assert reply["rows"] == [values]
+    first = reply["notices"][0]
+    assert first.startswith(f"{which} sum of price behind unpaid_share is 0 although")
 
 
 @pytest.mark.parametrize(("limit", "is_warned"), [(1, False), (2, True)])

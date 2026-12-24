@@ -7,8 +7,8 @@ dropped column doesn't take every metric with it.
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import tzinfo
-from itertools import product
-from math import floor, inf, nextafter, prod
+from itertools import pairwise, product
+from math import floor, inf, prod
 from sys import maxunicode
 from typing import NamedTuple
 
@@ -27,6 +27,7 @@ from .model import (
 from .physical import (
     GROUPABLE,
     NUMBERS,
+    WHOLE,
     Clock,
     Column,
     Table,
@@ -483,69 +484,88 @@ def _query_problem(
     if missing:
         return f"the table {bound.table.name} has no column {', '.join(missing)}"
     found: dict[str, None] = {}
-    for values in _rounds(query, bound, template):
-        found |= dict.fromkeys(counted_defaults(template.filled(values), defaults))
+    for values, columns in _rounds(query, bound, template, defaults):
+        found |= dict.fromkeys(counted_defaults(template.filled(values), columns))
     return with_slots(" ".join(found)) or None
 
 
 def _rounds(
-    query: VerifiedQuery, bound: Bound, template: Template
-) -> Iterator[Mapping[str, Value]]:
+    query: VerifiedQuery,
+    bound: Bound,
+    template: Template,
+    defaults: Iterable[tuple[Column, str]],
+) -> Iterator[tuple[Mapping[str, Value], Sequence[tuple[Column, str]]]]:
     """Choose values for the parameters that can show a mistake in the SQL.
 
-    Only parameters for the same column can be wrong together, so the others keep their
-    largest value. Otherwise, each of them would double the work.
+    Only the parameters near a column decide about its rows without a value. So the
+    columns that have the same ones are judged with these. The others have no value
+    then, so a comparison with them can be true or false. To combine all parameters
+    would take far more rounds.
     """
     ends = {
         item.name: values
         for item in query.parameters
         if (values := _ends(item, bound, template))
     }
-    largest = {name: values[-1] for name, values in ends.items()}
-    columns = {
-        name: {column.lower() for column in template.partners(name) if column}
-        for name in ends
-    }
-    for column in sorted(set().union(*columns.values())) or [""]:
-        some = {
-            name: values
-            for name, values in ends.items()
-            if column in columns[name] or not columns[name]
-        }
+    near = template.near()
+    groups: dict[frozenset[str], list[tuple[Column, str]]] = {frozenset(): []}
+    for column, rule in defaults:
+        names = frozenset(ends.keys() & near.get(column.name.lower(), set()))
+        groups.setdefault(names, []).append((column, rule))
+    for names, columns in groups.items():
+        some = {name: values for name, values in ends.items() if name in names}
         if prod(map(len, some.values())) > 1024:
             # These would take seconds. The two ends of ten parameters are no more.
             some = {name: (values[0], values[-1]) for name, values in some.items()}
         for chosen in product(*some.values()):
-            yield largest | dict(zip(some, chosen, strict=True))
+            yield dict(zip(some, chosen, strict=True)), columns
 
 
 def _ends(parameter: Parameter, bound: Bound, template: Template) -> Sequence[Value]:
     """List the least and the largest value that a caller can give for a parameter.
 
     A range that is right with both is right with those in between. But {{x}} <> 2 can
-    hold for both and not for 2. So for each number that the SQL compares a parameter
-    with, the list also has this one and those next to it. The values of a dimension
+    hold for both and not for 2, and a range from {{x}} to {{x}} + 5 can leave out the
+    default of its column for both. So the list also has the values at which a
+    comparison turns around, and one between each two of them. The values of a dimension
     have no limits, but none is less than a default that only marks a missing one. Next
     to =, a caller can also mean the missing ones, so that isn't judged.
     """
+    defaults = {
+        name.lower(): column.default
+        for name, column in bound.table.columns.items()
+        if not is_least(column)
+    }
+    turns = template.turns(parameter.name, defaults)
     if parameter.dimension is None:
-        low, high = parameter.limits
-        numbers = {low, high}
-        for number in template.numbers_near(parameter.name):
-            if parameter.type == "number":
-                numbers |= {nextafter(number, -inf), number, nextafter(number, inf)}
-            elif low <= number <= high:
-                numbers |= {floor(number) + step for step in (-1, 0, 1)}
-        return sorted(number for number in numbers if low <= number <= high)
+        return _between(turns, *parameter.limits, is_whole=parameter.type == "integer")
     if not template.is_end(parameter.name):
         return ()
     dimension = bound.dimensions[parameter.dimension]
+    if dimension.column.type not in NUMBERS:
+        # For a text or a time, such a number means nothing.
+        turns = set()
     if dimension.values:
         values = sorted(dimension.values)  # type: ignore[type-var]
-        return values[0], values[-1]
+        # Without a turn, nothing changes between the first and the last one.
+        return values if turns else (values[0], values[-1])
     if dimension.column.type == "STRING":
         return "", chr(maxunicode)
-    return (inf,) if is_least(dimension.column) else (-inf, inf)
+    # This is before each turn, and still a value and not the default.
+    low = min(turns, default=inf) - 1 if is_least(dimension.column) else -inf
+    return _between(turns, low, inf, is_whole=dimension.column.type in WHOLE)
+
+
+def _between(
+    turns: Iterable[float], low: float, high: float, *, is_whole: bool
+) -> list[float]:
+    """List two limits, the turns between them, and one value between each two turns."""
+    inside = sorted(turn for turn in turns if low <= turn <= high)
+    if is_whole:
+        inside = [floor(turn) + step for turn in inside for step in (0, 1)]
+    else:
+        inside += [(one + other) / 2 for one, other in pairwise(inside)]
+    return sorted({low, high, *(value for value in inside if low <= value <= high)})
 
 
 def _request_problem(bound: Bound, request: SavedRequest) -> str | None:

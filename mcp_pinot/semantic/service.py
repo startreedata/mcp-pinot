@@ -344,7 +344,8 @@ class Service:
         for entry in chosen:
             found = matches[entry.model.id]
             known |= found.names.union(*found.parts.values())
-        causes = matches[chosen[0].model.id].causes if chosen else []
+        best = best_matches(matches) if matches else []
+        causes = dict.fromkeys(item for name in best for item in matches[name].causes)
         if beyond := beyond_the_data(question, known):
             but = ""
             if causes and has_cause(beyond):

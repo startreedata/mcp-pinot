@@ -2452,6 +2452,10 @@ UP_TO_9 = {"type": "number", "minimum": 0, "maximum": 9}
             False,
         ),
         ('{{x}} > {{y}} AND {{x}} < 1 AND "amount" < 3', UP_TO_9, False),
+        # At the lower and upper limits of y, x can be 1.5 and 7.5 respectively.
+        ('{{x}} > {{y}} + 1 AND {{x}} < 2 AND "amount" < 3', UP_TO_9, False),
+        ('{{x}} < {{y}} - 1 AND {{x}} > 7 AND "amount" < 3', UP_TO_9, False),
+        ('{{x}} > {{y}} + 1 AND {{x}} < 1 AND "amount" < 3', UP_TO_9, True),
         ('({{x}} = 0 OR {{x}} = 9 OR "amount" < 3)', UP_TO_9, False),
         ('({{x}} <= 2 OR {{x}} >= 3 OR "amount" < 3)', UP_TO_9, False),
         (
@@ -2593,11 +2597,12 @@ def test_each_parameter_can_keep_the_rows_without_a_value_out(small):
     assert validate(small, asking(query)) == []
 
 
-def test_independent_comparisons_keep_their_exact_samples(small):
+@pytest.mark.parametrize("value", ["5", "1.2345678901"])
+def test_independent_comparisons_keep_their_exact_samples(small, value):
     # Five samples each instead of three would exceed the 1,024-round limit
-    # and leave just the ends. Only five simultaneous 5s admit a missing row.
+    # and leave just the ends. All five must equal the literal to admit a missing row.
     names = "abcde"
-    tests = [f"{{{{{name}}}}} <> 5" for name in names]
+    tests = [f"{{{{{name}}}}} <> {value}" for name in names]
     rule = " OR ".join([*tests, '"amount" < 3'])
     parameters = [{"name": name} | UP_TO_9 for name in names]
     query = checked(select(COUNT, f"AND ({rule})"), parameters=parameters)

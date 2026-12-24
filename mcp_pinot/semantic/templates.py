@@ -225,40 +225,18 @@ class Template:
     ) -> set[float]:
         """List where a comparison with a parameter turns around, as 2 in {{x}} <> 2.
 
-        A column counts with its default there, and each other parameter as 1. The sides
-        of a comparison are lines, so two points tell where they meet.
+        A column counts with its default. Try the other parameters as 1 and at
+        their two limits, even inside arithmetic, as in {{x}} > {{y}} + 1.
         """
-        gaps: list[list[float]] = []
-        for point in (0, 1):
-            select = self.select.copy()
-            for column in select.find_all(exp.Column):
-                slot = slot_of(column)
-                given = defaults.get(column.name.lower()) if slot is None else 1
-                column.meta[GIVEN] = plain(point if slot == parameter else given)
-            tests = select.find_all(exp.Predicate, exp.Case)
-            gaps.append([gap for test in tests for gap in _gaps(test)])
-        pairs = zip(*gaps, strict=True)
-        found = [one / (one - other) for one, other in pairs if one != other]
-        # With decimals, a 4 can come out as 4.000000000000001. Keep the original
-        # comparison values too: rounding can lose digits, and for a large literal
-        # the two gaps can even be identical.
-        turns = {round(turn, 9) for turn in found if isfinite(turn)}
+        tests: dict[int, exp.Expr] = {}
         for place in self._places(parameter):
             if test := place.find_ancestor(exp.Predicate, exp.Case):
-                for side in _sides(test):
-                    # In x > y AND x < 1, y can be 0. Include its limits so we
-                    # try x between 0 and 1, too.
-                    side = side.unnest()
-                    if (
-                        limits
-                        and isinstance(side, exp.Column)
-                        and (other := slot_of(side))
-                        and other != parameter
-                    ):
-                        turns.update(limits.get(other, ()))
-                    value = literal_value(side)
-                    if isinstance(value, float) and isfinite(value):
-                        turns.add(value)
+                tests[id(test)] = test
+        turns: set[float] = set()
+        for comparison in tests.values():
+            turns.update(
+                _crossings(comparison.copy(), parameter, defaults, limits or {})
+            )
         return turns
 
     def _places(self, parameter: str) -> list[exp.Column]:
@@ -455,6 +433,57 @@ def _sides(test: exp.Expr) -> list[exp.Expr]:
     if isinstance(test, exp.Case):
         return [test.this or exp.Null(), *(branch.this for branch in test.args["ifs"])]
     return list(test.iter_expressions())
+
+
+def _crossings(
+    test: exp.Expr,
+    parameter: str,
+    defaults: Mapping[str, Value | None],
+    limits: Mapping[str, tuple[float, float]],
+) -> Iterator[float]:
+    """Find where the sides of a comparison meet, using a copy of the comparison."""
+    places: list[exp.Column] = []
+    others: list[tuple[exp.Column, tuple[float, float]]] = []
+    for column in test.find_all(exp.Column):
+        slot = slot_of(column)
+        if slot == parameter:
+            places.append(column)
+        elif slot is None:
+            column.meta[GIVEN] = plain(defaults.get(column.name.lower()))
+        elif slot in limits:
+            others.append((column, limits[slot]))
+        else:
+            column.meta[GIVEN] = 1.0
+
+    def gaps(point: float) -> list[float]:
+        for place in places:
+            place.meta[GIVEN] = point
+        return list(_gaps(test))
+
+    sides = _sides(test)
+    direct = len(places) == 1 and any(side.unnest() is places[0] for side in sides)
+    # Move all other slots together to avoid trying every combination.
+    for end in (None, 0, 1) if others else (None,):
+        for column, bounds in others:
+            column.meta[GIVEN] = 1.0 if end is None else plain(bounds[end])
+        # Keep the exact comparison values too. Rounding can lose digits, and
+        # for a large literal the two gaps can even be identical.
+        for place in places:
+            place.meta[GIVEN] = None
+        for side in sides:
+            for part in replaced(side):
+                value = literal_value(part) if part else None
+                if isinstance(value, float) and isfinite(value):
+                    yield value
+        # A direct comparison already gave its exact crossing. Adding a rounded
+        # copy can push a group of parameters over the sampling limit.
+        if direct:
+            continue
+        # Two points determine a line. With decimals, a 4 can come out as
+        # 4.000000000000001.
+        for one, other in zip(gaps(0.0), gaps(1.0), strict=True):
+            if one != other and isfinite(turn := one / (one - other)):
+                yield round(turn, 9)
 
 
 def _gaps(test: exp.Expr) -> Iterator[float]:

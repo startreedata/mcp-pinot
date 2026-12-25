@@ -186,6 +186,12 @@ def expected(rows: list[list[Any]], names: list[str] | None = None, **more: Any)
         (1e18, 10**18 + 1, 0, False),
         (1e18, 10**18 + 1, 0.5, False),
         (1e18, 10**18 + 1, 1, True),
+        (2.0, 2**54 + 2, 2**54, True),
+        (2.0, 2**54 + 3, 2**54, False),
+        (2.0, 2**54 + 4, 2**54, False),
+        (2.0, float(2**54 + 4), 2**54, False),
+        (2.0, 2**54 + 5, 2**54, False),
+        (1.0, 10**309, 1, False),
     ],
 )
 def test_cells_are_compared_by_type_and_by_value(want, got, tolerance, matches):

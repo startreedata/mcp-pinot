@@ -2872,6 +2872,55 @@ def test_greatest_checks_the_conditions_reaching_its_case_branch(small, choice, 
 
 
 @pytest.mark.parametrize(
+    ("item", "rule", "safe"),
+    [
+        ('GREATEST({}, GREATEST("day", 0))', '"day" <> -2147483648', True),
+        ('GREATEST((GREATEST("day", 0)), ({}))', '"day" <> -2147483648', True),
+        ('GREATEST({}, GREATEST("day", -3000000000))', '"day" > 0', True),
+        ('GREATEST({}, GREATEST("score", -3000000000))', '"score" > 0', True),
+        (
+            'GREATEST({}, GREATEST("score", -3000000000))',
+            '"score" > -3000000000',
+            False,
+        ),
+        ('GREATEST({}, -ABS(GREATEST("day", 0)))', '"day" > 0', False),
+        ('GREATEST(0, {}, "amount")', '"amount" <> 0', True),
+        ('GREATEST({}, GREATEST("day", "user_id"))', "1 = 1", False),
+    ],
+)
+def test_sibling_greatest_calls_share_bounds(small, item, rule, safe):
+    value = item.format('GREATEST("level", "user_id")')
+    guard = f'{rule} AND "user_id" <> -9223372036854775808'
+    sql = select(f'AVG({value}) FILTER (WHERE {guard}) AS "n"')
+    said = validate(small, asking(checked(sql)))
+    if safe:
+        assert said == []
+    else:
+        assert len(said) == 1 and "would also take" in said[0]
+
+
+@pytest.mark.parametrize(
+    ("item", "safe"),
+    [
+        ("{} * 0", True),
+        ("0 * ({})", True),
+        ("SIGN({}) + 1", True),
+        ("1 + SIGN(({}))", True),
+        ('GREATEST({}, GREATEST("day", 0))', True),
+        ("{} * 0 + 1", False),
+        ("SIGN({}) + 2", False),
+        ("SIGN({} + 2147483648)", False),
+        ("MOD({}, 2)", False),
+    ],
+)
+def test_a_sum_must_be_zero_also_for_displaced_values(small, item, safe):
+    value = item.format('GREATEST("level", "user_id")')
+    sql = select(f'SUM({value}) AS "n"')
+    said = " ".join(validate(small, asking(checked(sql))))
+    assert ("would also take" in said) is not safe
+
+
+@pytest.mark.parametrize(
     ("item", "rule", "is_right"),
     [
         # A missing INT beats a real LONG such as -3000000000, not vice versa.

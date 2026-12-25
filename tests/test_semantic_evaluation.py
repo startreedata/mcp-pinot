@@ -165,6 +165,8 @@ def expected(rows: list[list[Any]], names: list[str] | None = None, **more: Any)
         (False, 0, 0, False),
         (1, 1.0, 0, False),
         (1.0, 1, 0, True),
+        (0.3, 1, 0.7, True),
+        (0.3, 1.0, 0.7, True),
         (0.25, 0.2504, 0.001, True),
         (0.25, 0.26, 0.001, False),
         (0.25, 0.2504, 0, False),

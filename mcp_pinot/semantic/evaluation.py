@@ -264,8 +264,9 @@ def _same(want: Any, got: Any, tolerance: float, *, peers: bool = False) -> bool
         return False
     if not tolerance:
         return want == got
-    # Float subtraction would round a large integer before comparing it.
-    if isinstance(got, int):
+    # Score 1 and 1.0 alike at the tolerance boundary. Only use exact
+    # subtraction when conversion would round or overflow an integer.
+    if isinstance(got, int) and (abs(got) > sys.float_info.max or float(got) != got):
         return abs(Fraction(want) - got) <= tolerance
     return abs(want - got) <= tolerance
 

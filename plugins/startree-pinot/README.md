@@ -12,7 +12,7 @@ When you enable the plugin, Claude asks for the controller URL, broker URL and a
 
 ## What it runs and where data goes
 
-- On first use, `uvx` downloads the `mcp-pinot-server` package, pinned to version 5.1.0, from PyPI and runs it on your machine over stdio. The server needs Python 3.12, so uv also downloads it once if your machine has an older Python.
+- On first use, `uvx` downloads the `mcp-pinot-server` package, pinned to version 6.0.0, from PyPI and runs it on your machine over stdio. The server needs Python 3.12, so uv also downloads it once if your machine has an older Python.
 - The server talks only to the controller and broker URLs you configure, and sends your token or password only to them.
 - Query results come back into your Claude conversation. The plugin doesn't store your query results or cluster data and sends nothing anywhere else. Your credentials are kept in the system credential store, and uv keeps the downloaded package in its local cache. See [PRIVACY.md](https://github.com/startreedata/mcp-pinot/blob/main/PRIVACY.md).
 
@@ -20,6 +20,7 @@ When you enable the plugin, Claude asks for the controller URL, broker URL and a
 
 - **Explore:** `list_tables`, `get_schema`, `get_table_config`
 - **Query:** `read_query` runs one read-only `SELECT` (or `WITH ... SELECT`) and returns results a page at a time
+- **Defined metrics:** `find_metrics`, `describe_dataset`, `lookup_values`, `query_metrics` and `run_verified_query` answer from [semantic models](https://github.com/startreedata/mcp-pinot/blob/main/docs/semantic-layer.md). They appear only when you set the path of your models
 - **Storage:** `get_table_size`, `list_segments`, `list_segment_metadata`, `get_segment_index_metadata`
 - **Diagnose:** `test_connection` checks that the broker and controller are reachable
 - **Change:** `create_schema`, `update_schema`, `create_table_config` and `update_table_config` change the cluster. `reload_table_filters` reloads which tables the server exposes from its filter file and doesn't touch the cluster

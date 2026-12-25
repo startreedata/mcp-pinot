@@ -2769,12 +2769,87 @@ def test_having_can_not_compare_the_most_of_only_missing_values(small, most):
 
 
 @pytest.mark.parametrize(
+    ("rule", "safe"),
+    [
+        ('"user_id" > 0', True),
+        ('"user_id" = 4', True),
+        ('-2147483648 < "user_id"', True),
+        ('"user_id" >= -2147483648', True),
+        ('"user_id" > -2147483649', True),
+        ('"user_id" >= -2147483649', False),
+        ('"user_id" BETWEEN 1 AND 4', True),
+        ('"user_id" IN (4, 11)', True),
+        ('"user_id" IN (1, -3000000000)', False),
+        ('NOT "user_id" <= 0', True),
+        ('"level" <> -2147483648 OR "user_id" > 0', True),
+        ('"level" <> -2147483648 OR "user_id" <> -9223372036854775808', False),
+    ],
+)
+def test_a_long_can_keep_the_missing_int_out_of_greatest(rule, safe):
+    small = holding([row | {"user_id": 4} for row in FEW])
+    item = 'AVG(GREATEST("user_id", "level"))'
+    for sql in (
+        select(f'{item} FILTER (WHERE {rule}) AS "n"'),
+        select(f'{item} AS "n"', f"AND ({rule})"),
+    ):
+        said = validate(small, asking(checked(sql)))
+        if safe:
+            assert said == []
+        else:
+            assert len(said) == 1 and "without a value" in said[0]
+
+
+@pytest.mark.parametrize("aggregate", ["AVG", "MAX"])
+def test_tied_int_markers_can_beat_a_real_long(small, aggregate):
+    item = f'{aggregate}(GREATEST("level", "user_id", "day")) AS "n"'
+
+    def said(condition=""):
+        return validate(small, asking(checked(select(item, condition))))
+
+    either = '("level" <> -2147483648 OR "day" <> -2147483648)'
+    for condition in ("", 'AND "user_id" <> -9223372036854775808'):
+        [error] = said(condition)
+        assert f"Add the condition {either}." in error
+    assert said(f"AND {either}") == []
+    assert said('AND "day" > 0') == []
+    assert said('AND "user_id" > 0') == []
+
+
+@pytest.mark.parametrize(
+    ("item", "safe"),
+    [
+        ('GREATEST(0, GREATEST("level", "user_id"))', True),
+        ('GREATEST(GREATEST("level", "user_id"), -2147483648)', True),
+        ('GREATEST(-2147483649, GREATEST("level", "user_id"))', False),
+        ('GREATEST(0, ABS(GREATEST("level", "user_id")))', False),
+    ],
+)
+def test_only_an_adjacent_greatest_sets_a_floor(small, item, safe):
+    sql = select(f'AVG({item}) FILTER (WHERE "user_id" <> -9223372036854775808) AS "n"')
+    said = validate(small, asking(checked(sql)))
+    assert (said == []) is safe
+    if not safe:
+        assert "without a value" in said[0]
+
+
+@pytest.mark.parametrize(
     ("item", "rule", "is_right"),
     [
         # A missing INT beats a real LONG such as -3000000000, not vice versa.
         ('AVG(GREATEST("level", "user_id"))', f'"user_id" <> {-(2**63)}', False),
         ('AVG(GREATEST("level", "user_id"))', f'"level" <> {-(2**31)}', True),
         ('AVG(GREATEST("level", "user_id", 0))', '"user_id" > 0', True),
+        ('SUM(GREATEST("level", "user_id", 0))', "1 = 1", True),
+        (
+            'SUM(GREATEST("level", "user_id") + 2147483648)',
+            f'"user_id" <> {-(2**63)}',
+            False,
+        ),
+        (
+            'AVG(CASE WHEN "user_id" > 0 THEN GREATEST("level", "user_id") ELSE 0 END)',
+            "1 = 1",
+            True,
+        ),
         ('AVG(ABS("level"))', 'ABS("level") <= 2', True),
         ('AVG("level")', 'ABS("level") BETWEEN 1 AND 2', True),
         ('AVG(ABS("score"))', 'NOT ABS("score") >= 2', True),

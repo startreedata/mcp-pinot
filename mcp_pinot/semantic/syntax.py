@@ -12,7 +12,7 @@ from typing import TypeGuard
 
 from sqlglot import exp
 
-from .physical import Column, Value, quote, shown_value
+from .physical import WHOLE, Column, Value, quote, shown_value
 
 # The aggregates that give something else if a row has the default for a value.
 _TAKES_VALUES = re.compile(
@@ -420,6 +420,53 @@ def _compared(item: exp.Expr, view: View) -> tuple[str, exp.Expr, _Answer] | Non
     if now is None or meant is None:
         return None
     return name, node, (float(now), float(meant))
+
+
+def rules_out_marker(
+    item: exp.Expr, view: View, names: AnySet[str], marker: int | float
+) -> bool:
+    """Does a condition rule out a missing marker winning GREATEST?
+
+    Try a row with all the highest markers missing and every other argument
+    strictly below them. Only a condition that cannot hold rules that row out.
+    """
+
+    def holds(test: exp.Expr) -> bool | None:
+        found = _compared(test, view)
+        if not found:
+            return None
+        name, node, (now, _) = found
+        if name not in names:
+            return None
+        column = view.defaults[name][0]
+        if column.default == marker:
+            return bool(now)
+        # On a lower column, the answer for its default holds for *every*
+        # value below the marker if no comparison changes there. Require a
+        # direct comparison with literals, not e.g. ABS(user_id) > 0.
+        if not isinstance(test, (*_COMPARE, exp.Between, exp.In)) or (
+            node is not test.this and node is not test.args.get("expression")
+        ):
+            return None
+        for side in test.iter_expressions():
+            if side is node:
+                continue
+            value = value_like(0.0, side)
+            if not isinstance(value, float):
+                return None
+            if column.type in WHOLE and math.isfinite(value):
+                # x > 3 (or x <= 3) changes at 4 for a whole number.
+                strict = (exp.GT, exp.LTE) if node is test.this else (exp.LT, exp.GTE)
+                value = (
+                    math.floor(value) + 1
+                    if isinstance(test, strict)
+                    else math.ceil(value)
+                )
+            if value < marker:
+                return None
+        return bool(now)
+
+    return truth(item, holds) is False
 
 
 def _computed(item: exp.Expr, view: View) -> tuple[str, exp.Expr, _Answer] | None:

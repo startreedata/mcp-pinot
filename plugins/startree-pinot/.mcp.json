@@ -2,7 +2,7 @@
   "mcpServers": {
     "pinot": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "mcp-pinot-server==5.1.0", "mcp-pinot"],
+      "args": ["--python", "3.12", "--from", "mcp-pinot-server==6.0.0", "mcp-pinot"],
       "env": {
         "MCP_TRANSPORT": "stdio",
         "PINOT_CONTROLLER_URL": "${user_config.controller_url}",
@@ -10,7 +10,8 @@
         "PINOT_TOKEN": "${user_config.token}",
         "PINOT_USERNAME": "${user_config.username}",
         "PINOT_PASSWORD": "${user_config.password}",
-        "PINOT_DATABASE": "${user_config.database}"
+        "PINOT_DATABASE": "${user_config.database}",
+        "MCP_SEMANTIC_MODELS": "${user_config.semantic_models}"
       }
     }
   }

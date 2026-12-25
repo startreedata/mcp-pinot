@@ -1,7 +1,7 @@
 {
   "name": "startree-pinot",
   "displayName": "StarTree Pinot",
-  "version": "5.1.0",
+  "version": "6.0.0",
   "description": "Query and inspect Apache Pinot and StarTree Cloud: explore tables, schemas and segments, run validated read-only SQL, and preview schema and table-config changes before applying them.",
   "author": {
     "name": "StarTree",
@@ -50,6 +50,12 @@
       "type": "string",
       "title": "Database",
       "description": "For clusters with several databases. Leave empty for the default database",
+      "default": ""
+    },
+    "semantic_models": {
+      "type": "string",
+      "title": "Semantic models",
+      "description": "Path of a semantic model file, or of a folder of them. Claude then also gets tools for the metrics that these files define. Leave empty to go without",
       "default": ""
     }
   }

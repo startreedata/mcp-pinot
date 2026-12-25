@@ -10,6 +10,7 @@ docs/semantic-evaluation.md.
 import argparse
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -181,6 +182,7 @@ def _parse(data: bytes) -> Any:
             data.decode("utf-8-sig"),
             object_pairs_hook=_no_twice,
             parse_constant=_no_constant,
+            parse_float=_finite_float,
         )
     except (ValueError, RecursionError) as error:
         raise CasesError([f"not valid JSON: {error}"]) from None
@@ -212,6 +214,14 @@ def _no_twice(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return found
 
 
+def _finite_float(text: str) -> float:
+    # Exponents such as 1e999 overflow even though JSON accepts the syntax.
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("a number is outside the finite float range")
+    return value
+
+
 def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not a number in JSON")
 
@@ -231,7 +241,7 @@ def _at(content: Any, path: str) -> Any:
     return content
 
 
-def _same(want: Any, got: Any, tolerance: float) -> bool:
+def _same(want: Any, got: Any, tolerance: float, *, peers: bool = False) -> bool:
     """Compare by type: 1 isn't true, "1" isn't 1, and NaN is nothing."""
     if want is None or got is None:
         return want is got
@@ -240,18 +250,33 @@ def _same(want: Any, got: Any, tolerance: float) -> bool:
     if isinstance(want, str) or isinstance(got, str):
         is_text = isinstance(want, str) and isinstance(got, str)
         return is_text and want == got and got.casefold() not in _NOT_NUMBERS
-    if not isinstance(got, int | float) or not math.isfinite(got):
+    if not isinstance(got, int | float):
         return False
+    if isinstance(got, float) and not math.isfinite(got):
+        return False
+    # Neither recorded arm is a golden case. Apply the same tolerance regardless
+    # of which one supplied the float. Integer expectations stay strict.
+    if peers and isinstance(want, int) and isinstance(got, float):
+        want, got = got, want
     if isinstance(want, int):
         return isinstance(got, int) and want == got
+    if not math.isfinite(want):
+        return False
+    if not tolerance:
+        return want == got
+    # Float subtraction would round a large integer before comparing it.
+    if isinstance(got, int):
+        return abs(Fraction(want) - got) <= tolerance
     return abs(want - got) <= tolerance
 
 
-def _same_row(want: Sequence[Any], got: Any, tolerance: float) -> bool:
+def _same_row(want: Sequence[Any], got: Any, tolerance: float, peers: bool) -> bool:
     return (
         isinstance(got, list)
         and len(want) == len(got)
-        and all(_same(w, g, tolerance) for w, g in zip(want, got, strict=True))
+        and all(
+            _same(w, g, tolerance, peers=peers) for w, g in zip(want, got, strict=True)
+        )
     )
 
 
@@ -264,13 +289,18 @@ def _show(value: Any) -> str:
 
 
 def _row_problems(
-    want: Table, rows: list[Any], tolerance: float, ordered: bool
+    want: Table,
+    rows: list[Any],
+    tolerance: float,
+    ordered: bool,
+    *,
+    peers: bool = False,
 ) -> list[str]:
     """List the rows that are missing, extra or wrong."""
     found: list[str] = []
     if ordered:
         for at, (one, other) in enumerate(zip(want, rows, strict=False)):
-            if not _same_row(one, other, tolerance):
+            if not _same_row(one, other, tolerance, peers):
                 found.append(f"row {at} is {_show(other)}, expected {_show(one)}")
         found += [f"extra row {_show(row)}" for row in rows[len(want) :]]
         return found + [f"missing row {_show(row)}" for row in want[len(rows) :]]
@@ -285,7 +315,7 @@ def _row_problems(
         while pending and free:
             current = pending.popleft()
             row = want[current]
-            choices = (i for i in free if _same_row(row, rows[i], tolerance))
+            choices = (i for i in free if _same_row(row, rows[i], tolerance, peers))
             if (at := next(choices, None)) is not None:
                 del free[at]
                 owner[at] = current
@@ -295,7 +325,7 @@ def _row_problems(
                     owner[at] = current
                 return True
             for at, other in owner.items():
-                if other not in previous and _same_row(row, rows[at], tolerance):
+                if other not in previous and _same_row(row, rows[at], tolerance, peers):
                     previous[other] = (current, at)
                     pending.append(other)
         return False
@@ -600,7 +630,7 @@ def _tally(
         "coverage": round(coverage, 4),
         "below_floor": coverage < floor,
         "refused_when_answerable": due.count("refused"),
-        "failed": counts["failed"],
+        "failed": due.count("failed"),
         "silent_wrong": counts["silent_wrong"],
         "silent_wrong_rate": round(counts["silent_wrong"] / len(marks), 4),
         "correct_refusals": counts["refused"] - due.count("refused"),
@@ -624,7 +654,9 @@ def _pair(
         if first is not None and second is not None:
             expect = keys[key[0]].expect
             differ += bool(
-                _row_problems(first, second, expect.tolerance, expect.ordered)
+                _row_problems(
+                    first, second, expect.tolerance, expect.ordered, peers=True
+                )
             )
     return {
         "arms": [one, other],

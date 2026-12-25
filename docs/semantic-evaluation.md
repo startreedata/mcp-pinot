@@ -80,7 +80,7 @@ Status of these cases: the tests replay all of them on a stand-in table that has
 - A case that expects `refused` or `needs_clarification` has to be declined. Any answer to it is silently wrong.
 - Other cases have no final answer to score. A record for one of them is an error.
 
-It reports, for each arm, the answerable runs, how many are correct, `coverage` (correct over answerable), refusals and failures on answerable cases, silent wrong answers and their share of all runs, and correct refusals. For each pair of arms it reports, on the same cases and runs, how many are correct in both, in only one, or in neither, and how often both answered with different rows.
+It reports, for each arm, the answerable runs, how many are correct, `coverage` (correct over answerable), refusals and failures on answerable cases, silent wrong answers and their share of all runs, and correct refusals. For each pair of arms it reports, on the same cases and runs, how many are correct in both, in only one, or in neither, and how often both answered with different rows. For that comparison, two integers must match exactly. If either arm reports a floating-point value, the case tolerance applies regardless of arm order. Scoring each arm against an integer in the case still requires an exact integer.
 
 The score fails closed. It exits 2 if the hash doesn't match the case file, so the cases have changed since the runs. It also exits 2 if a record is malformed, a run is there twice, or an arm has other cases or runs than the rest. The inventory has to be equal: every arm has one record for every scored case in every run.
 

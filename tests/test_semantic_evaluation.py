@@ -181,6 +181,9 @@ def expected(rows: list[list[Any]], names: list[str] | None = None, **more: Any)
         ("2014-01-25", "2014-01-26", 0, False),
         (10**18, 10**18, 0, True),
         (10**18, 10**18 + 1, 0, False),
+        (1e18, 10**18 + 1, 0, False),
+        (1e18, 10**18 + 1, 0.5, False),
+        (1e18, 10**18 + 1, 1, True),
     ],
 )
 def test_cells_are_compared_by_type_and_by_value(want, got, tolerance, matches):
@@ -438,6 +441,14 @@ def test_a_file_that_is_not_json_without_nan_is_not_valid(tmp_path, text):
         load_cases(file)
 
 
+def test_overflowing_float_in_arguments_is_invalid_before_replay(tmp_path):
+    path = cases_file(tmp_path, one(arguments={"limit": 100}))
+    text = path.read_text(encoding="utf-8").replace('"limit": 100', '"limit": 1e999')
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(CasesError):
+        load_cases(path)
+
+
 def test_an_invalid_file_gives_exit_code_2_and_a_bounded_report(tmp_path, capsys):
     many = [one(id=f"case{n}", tool="nothing") for n in range(60)]
     file = cases_file(tmp_path, *many)
@@ -533,6 +544,58 @@ def test_scores_count_coverage_silent_wrong_and_refusals_by_arm(
             "answered_differently": 1,
         }
     ]
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+def test_pairwise_tolerance_does_not_depend_on_arm_names(tmp_path, capsys, ordered):
+    expect = {
+        "status": "complete",
+        "columns": ["a", "b"],
+        "rows": [[1.0, 2.0]],
+        "tolerance": 0.1,
+        "ordered": ordered,
+    }
+    file = cases_file(tmp_path, one(expect=expect))
+    scoring = file, hashlib.sha256(file.read_bytes()).hexdigest()
+    for left, right in [(1, 1.05), (1.05, 1)]:
+        runs = [
+            run("A", "one", "answered", [[left, 2.05]]),
+            run("B", "one", "answered", [[right, 2]]),
+        ]
+        code, report = scored(tmp_path, scoring, runs, capsys)
+        assert code == 0
+        assert report["pairs"][0]["both_correct"] == 1
+        assert report["pairs"][0]["answered_differently"] == 0
+
+
+def test_large_integers_are_scored_without_float_conversion(tmp_path, capsys):
+    huge = 10**309
+    expect = {"status": "complete", "columns": ["n"], "rows": [[huge]]}
+    file = cases_file(tmp_path, one(expect=expect))
+    scoring = file, hashlib.sha256(file.read_bytes()).hexdigest()
+    runs = [
+        run("A", "one", "answered", [[huge]]),
+        run("B", "one", "answered", [[huge + 1]]),
+    ]
+    code, report = scored(tmp_path, scoring, runs, capsys)
+    assert code == 1
+    assert report["arms"]["A"]["correct"] == 1
+    assert report["arms"]["B"]["silent_wrong"] == 1
+    assert report["pairs"][0]["answered_differently"] == 1
+
+
+def test_failures_only_count_answerable_runs(tmp_path, scoring, capsys):
+    runs = [
+        run("A", "count", "answered", [[10]]),
+        run("A", "ratio", "failed"),
+        run("A", "later", "failed"),
+    ]
+    code, report = scored(tmp_path, scoring, runs, capsys)
+    assert code == 0
+    arm = report["arms"]["A"]
+    assert arm["answerable_runs"] == 2
+    assert arm["correct"] == arm["failed"] == 1
+    assert arm["correct_refusals"] == 0
 
 
 def test_scoring_follows_the_ordered_flag_of_each_case_and_keeps_duplicates(

@@ -1828,6 +1828,15 @@ def test_advice_says_where_a_condition_goes(checked, sql, advice):
     assert found.endswith(advice)
 
 
+def test_greatest_sees_the_lower_bound_before_a_rename(checked):
+    sql = (
+        "SELECT AVG(GREATEST(l, u)) FROM (SELECT level AS l, user_id AS u "
+        "FROM events WHERE {ok} AND {where}) t"
+    )
+    assert kinds(checked, sql, "user_id > 0") == []
+    assert kinds(checked, sql, LONG_DEFAULT) == ["value"]
+
+
 RENAMED = {
     "a subquery": (
         "SELECT AVG(l) FROM (SELECT level AS l FROM events WHERE {ok}) t WHERE {where}"

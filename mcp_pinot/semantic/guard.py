@@ -100,7 +100,7 @@ def _taken_defaults(looks: Sequence[Look]) -> Iterator[str]:
         judged = judge_query(look.select, look.conditions, view, gone)
         yield from judged.lost.values()
         admitted = {**judged.admitted, **admitted}
-        yield from computed_defaults(look.select, look.view, judged.gone)
+        yield from computed_defaults(look, judged.gone)
         if look.is_last:
             yield from (
                 text for name, text in admitted.items() if name not in judged.gone

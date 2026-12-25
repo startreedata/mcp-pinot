@@ -7,6 +7,7 @@ import re
 
 from sqlglot import exp
 
+from .looks import Look
 from .physical import Column, Value
 from .syntax import (
     CALENDAR,
@@ -32,6 +33,7 @@ from .syntax import (
     plain,
     replaced,
     row_conditions,
+    rules_out_marker,
     table_view,
     takes_values,
     value_like,
@@ -86,22 +88,22 @@ def counted_defaults(
     the rows without a value, or nothing if there is none.
     """
     view = table_view(select, by_name(defaults))
-    judged = judge_query(select, row_conditions(select), view)
+    look = Look(select, view, row_conditions(select), None, is_last=True)
+    judged = judge_query(select, look.conditions, view)
     return [
-        *computed_defaults(select, view, judged.gone),
+        *computed_defaults(look, judged.gone),
         *judged.admitted.values(),
         *judged.lost.values(),
         *_shown_defaults(select, view, judged.gone),
     ]
 
 
-def computed_defaults(
-    select: exp.Select, view: View, gone: AnySet[str]
-) -> Iterator[str]:
+def computed_defaults(look: Look, gone: AnySet[str]) -> Iterator[str]:
     """Find what takes a default for a value: aggregates, FILTER, CASE and COALESCE.
 
     ``gone`` are the columns for which no row without a value gets there.
     """
+    select, view = look.select, look.view
     named = [
         # A CASE or a COALESCE can count the rows that another number has to leave out.
         set() if _has_choice(call) else set(map(view.column, columns_in(call)))
@@ -119,7 +121,7 @@ def computed_defaults(
             guarded = list(_branches(node, view, held))
             parts = [node.this, *(branch.this for branch in node.args["ifs"])]
         elif isinstance(node, exp.Anonymous):
-            yield from _Aggregate(node, view, named).mistakes(held)
+            yield from _Aggregate(node, look, named).mistakes(held)
             yield from _shown_coalesce(node, view, held)
         elif isinstance(node, QUERIES) and node is not select:
             continue
@@ -129,6 +131,16 @@ def computed_defaults(
         waiting += [(part, held) for part in parts if part is not None]
     if not view.is_multi_stage:
         yield from _unheeded_filters(select)
+
+
+def _when(operand: exp.Expr | None, when: exp.Expr) -> exp.Expr | None:
+    """Read a simple CASE on a column as a series of equality tests."""
+    if operand is None:
+        return when
+    # Anything longer than a column would be copied too often.
+    if isinstance(operand.unnest(), exp.Column):
+        return exp.EQ(this=operand.copy(), expression=when.copy())
+    return None
 
 
 def _branches(
@@ -149,12 +161,7 @@ def _branches(
     else:
         return
     for when, value in cases:
-        conditions = conditions_of(when)
-        if operand is not None:
-            # Anything longer than a column would be copied too often.
-            is_short = isinstance(operand.unnest(), exp.Column)
-            same = exp.EQ(this=operand.copy(), expression=when.copy())
-            conditions = [same] if is_short else []
+        conditions = conditions_of(_when(operand, when))
         judged = judge(conditions, view, gone)
         yield value, judged
         gone = gone | judged.kept
@@ -195,14 +202,24 @@ class _Part:
     is_neutral: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _Greatest:
+    """Arguments judged together, a literal floor and parts to check separately."""
+
+    nodes: list[exp.Expr]
+    floor: float | None
+    others: list[exp.Expr]
+
+
 class _Aggregate:
     """A call of an aggregate, and what it takes for a value although it is none."""
 
     def __init__(
-        self, call: exp.Expr, view: View, named: Collection[AnySet[str]]
+        self, call: exp.Expr, look: Look, named: Collection[AnySet[str]]
     ) -> None:
         """Look at a call. ``named`` has the columns of each one in its SELECT."""
-        self.call, self.view, self.named = call, view, named
+        self.call, self.look, self.named = call, look, named
+        self.view = look.view
         self.name = function_name(call)
         self.is_sum = _SUMS.match(self.name) is not None
 
@@ -220,6 +237,13 @@ class _Aggregate:
             waiting = [_Part(argument, gone, is_largest or is_last)]
             while waiting:
                 part = waiting.pop()
+                if group := self._greatest(part.node.unnest()):
+                    if group.nodes:
+                        yield from self._default(part, group)
+                    waiting += [
+                        _Part(it, part.gone, False) for it in reversed(group.others)
+                    ]
+                    continue
                 yield from self._default(part)
                 yield from self._null(part)
                 waiting += reversed(self._split(part))
@@ -278,10 +302,6 @@ class _Aggregate:
         if isinstance(node, exp.If | exp.Query) or is_call(node, "COALESCE"):
             # Pinot has no IF, and COALESCE is judged as a whole.
             return []
-        if either := self._either(node):
-            # Next to a missing x, GREATEST(x, y) is y. That is wrong only if y is also
-            # missing, or if x counts as 0, which is larger than -5.
-            return [_Part(it, gone, False) for it in either if not self._is_least(it)]
         if branches := list(_branches(node, self.view, gone)):
             # What a WHEN gets wrong is named there. The values are right after that.
             named = {name for _, it in branches for name in (*it.admitted, *it.lost)}
@@ -310,31 +330,117 @@ class _Aggregate:
         columns = self._columns(columns_in(node))
         return len({column.default for column in columns}) == 1
 
-    def _either(self, node: exp.Expr) -> list[exp.Expr]:
-        """List the columns in GREATEST(x, y), which has a value if one of them has."""
+    def _greatest(self, node: exp.Expr) -> _Greatest | None:
+        """Collect adjacent GREATEST arguments in order, stopping at other calls."""
         if not is_call(node, "GREATEST"):
+            return None
+        nodes, others, floors = [], [], []
+        pending = list(reversed(node.expressions))
+        plain = True
+        while pending:
+            item = pending.pop().unnest()
+            if is_call(item, "GREATEST"):
+                plain = False
+                pending.extend(reversed(item.expressions))
+            elif (value := literal_value(item)) is not None:
+                if isinstance(value, float):
+                    floors.append(value)
+            elif found := self.view.defaults.get(self.view.column(item)):
+                if is_least(found[0]):
+                    nodes.append(item)
+                else:
+                    others.append(item)
+            else:
+                plain = False
+                others.append(item)
+
+        # In a plain call with a non-minimum default, such as a metric's 0,
+        # keep the individual checks for those columns.
+        if plain and nodes and others:
+            return _Greatest([], None, others)
+        if len(nodes) < 2:
+            return None
+        # Only combine nested calls and expressions for mixed markers.
+        if not plain and len({col.default for col in self._columns(nodes)}) == 1:
+            return None
+        return _Greatest(nodes, max(floors, default=None), others)
+
+    def _markers(self, node: exp.Expr, group: _Greatest) -> list[exp.Expr]:
+        """Find which missing columns can change the result of GREATEST."""
+        nodes = group.nodes
+        markers = [column.default for column in self._columns(nodes)]
+        highest = max(m for m in markers if isinstance(m, int | float))
+        if len(set(markers)) == 1 or (
+            group.floor is not None and group.floor >= highest
+        ):
+            return nodes
+        # A LONG can be present yet smaller than the INT marker. Check the
+        # actual bounds here and before any renames in a subquery.
+        names = set(map(self.view.column, nodes))
+        for condition, view, skipped in self._conditions(node):
+            if rules_out_marker(condition, view, names, highest, skipped=skipped):
+                return []
+        if self.is_sum and self._always_zero(node, highest):
             return []
-        nodes = [item for item in node.expressions if literal_value(item) is None]
-        is_plain = 1 < len(nodes) == len(self._columns(nodes))
-        return nodes if is_plain and any(map(self._is_least, nodes)) else []
+        return [it for it, m in zip(nodes, markers, strict=True) if m == highest]
 
-    def _is_least(self, node: exp.Expr) -> bool:
-        return all(map(is_least, self._columns([node])))
+    def _always_zero(self, node: exp.Expr, highest: int | float) -> bool:
+        """Does a SUM add zero for the marker and every value it can displace?"""
+        while isinstance(node.parent, exp.Paren):
+            node = node.parent
+        whole = node.parent
+        # The first operation must collapse the entire range to a constant.
+        # Merely evaluating the marker misses e.g. MOD(x, 2) for odd LONGs.
+        if isinstance(whole, exp.Mul):
+            other = whole.expression if whole.this is node else whole.this
+            return literal_value(other) == 0 and self._adds(whole, 0.0) == 0
+        if whole is not None and is_call(whole, "SIGN") and highest < 0:
+            return self._adds(whole, -1.0) == 0
+        return False
 
-    def _default(self, part: _Part) -> Iterator[str]:
+    def _conditions(self, node: exp.Expr) -> Iterator[tuple[exp.Expr, View, bool]]:
+        """Give each condition, its scope and whether it is a skipped WHEN."""
+        while node is not self.call and node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, exp.Case):
+                # Reaching THEN skips only the earlier arms. ELSE skips them all.
+                for branch in parent.args["ifs"]:
+                    if condition := _when(parent.this, branch.this):
+                        yield condition, self.view, branch is not node
+                    if branch is node:
+                        break
+            node = parent
+        if isinstance(self.call.parent, exp.Filter):
+            yield self.call.parent.expression.this, self.view, False
+        look: Look | None = self.look
+        while look:
+            for condition in look.conditions:
+                yield condition, look.view, False
+            look = look.before
+
+    def _default(self, part: _Part, group: _Greatest | None = None) -> Iterator[str]:
         """Find a column whose default is taken, also one inside of COALESCE."""
         node, replacement = replaced(part.node)
-        nodes = ([] if replacement else self._either(node.unnest())) or [node]
-        if len(nodes) > 1 and not all(map(self._is_least, nodes)):
-            return
-        names = set(map(self.view.column, nodes))
+        nodes = group.nodes if group else [node]
+        checked = self._markers(node.unnest(), group) if group else nodes
+        floor = group.floor if group else None
+        names = set(map(self.view.column, checked))
+        # A tied marker can beat a real value of a different type, even in
+        # MAX or when the marker itself would add zero to a SUM.
         if (
-            not names <= self.view.defaults.keys()
+            not checked
+            or not names <= self.view.defaults.keys()
             or part.gone & {*names, one_of(names)}
-            or self._changes_nothing(part, nodes)
+            or (
+                len(checked) == len(nodes) and self._changes_nothing(part, nodes, floor)
+            )
         ):
             return
-        words = self.view.words(node) if len(nodes) == 1 else self._both(node, nodes)
+        words = (
+            self.view.words(checked[0])
+            if len(checked) == 1
+            else self._both(node, checked)
+        )
         if replacement is None:
             yield words.say(
                 f"{self.name}({words.name}) would also take {words.rows}",
@@ -356,15 +462,17 @@ class _Aggregate:
             hint="".join(dict.fromkeys(it.hint for it in each)),
         )
 
-    def _changes_nothing(self, part: _Part, nodes: Sequence[exp.Expr]) -> bool:
+    def _changes_nothing(
+        self, part: _Part, nodes: Sequence[exp.Expr], floor: float | None
+    ) -> bool:
         """Tell whether rows without a value make no difference in a sum or a MAX."""
-        node, replacement = replaced(part.node)
+        _, replacement = replaced(part.node)
         columns = self._columns(nodes)
         values = [plain(column.default) for column in columns]
         value = values[0]
         if len(nodes) > 1:
             # GREATEST can also have a number next to its columns.
-            values += map(literal_value, node.unnest().expressions)
+            values.append(floor)
             value = max(number for number in values if isinstance(number, float))
         if self.is_sum:
             adds = self._adds(part.node, value)

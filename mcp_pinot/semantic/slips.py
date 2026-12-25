@@ -9,7 +9,7 @@ from .binding import Bound, BoundTime
 from .model import VerifiedQuery
 from .physical import Column
 from .resolver import listed
-from .syntax import columns_in, function_name, is_call, literal_value
+from .syntax import CALENDAR, columns_in, function_name, is_call, literal_value
 from .templates import slot_of
 from .timeline import DAY, GRAIN_MS, HOUR, MINUTE, SECOND, is_instant, zone_offsets
 
@@ -17,14 +17,10 @@ _EQUALS = (exp.EQ, exp.NEQ, exp.In)
 _COMPARISONS = (*_EQUALS, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Between)
 # No comparison reaches beyond one of these.
 _ENDS = (exp.And, exp.Or, exp.If, exp.Where, exp.Select)
-_CALENDAR = (
-    "YEAR YEAROFWEEK YOW QUARTER MONTH MONTHOFYEAR WEEK WEEKOFYEAR DAY DAYOFYEAR DOY "
-    "DAYOFMONTH DAYOFWEEK DOW HOUR"
-)
 # How many arguments the functions that split a time have if they name no zone.
 # TIMECONVERT and TOEPOCHDAYS can't name one.
 _WITHOUT_ZONE = {
-    **dict.fromkeys([*_CALENDAR.split(), "TOEPOCHDAYS"], 1),
+    **dict.fromkeys([*CALENDAR, "TOEPOCHDAYS"], 1),
     "TODATETIME": 2,
     "DATETRUNC": 3,
     "TIMECONVERT": 3,
@@ -46,7 +42,8 @@ def compared_texts(select: exp.Select) -> Iterator[tuple[str, str]]:
 
 def slips(bound: Bound, query: VerifiedQuery, now: int) -> Iterator[str]:
     """Say where the SQL of a verified query goes against the rest of its model."""
-    select = _spelled_out(bound.templates[query.id].select)
+    template = bound.templates[query.id]
+    select = _spelled_out(template.select)
     for parameter in query.parameters:
         if dimension := bound.dimensions.get(parameter.dimension or ""):
             column = dimension.column.name
@@ -57,6 +54,12 @@ def slips(bound: Bound, query: VerifiedQuery, now: int) -> Iterator[str]:
                     f"it with {listed(others) if others else 'no column'}"
                 )
     yield from _roundings(select)
+    if template.select.find(exp.Filter) and template.has_not():
+        yield (
+            "WHERE has a NOT, and next to a FILTER, Pinot can also count some of the "
+            "rows that it leaves out. Write (...) = false in place of NOT (...), such "
+            "as (x LIKE 'A%') = false"
+        )
     if bound.time:
         yield from _fixed_times(select, bound.time)
         yield from _other_days(select, bound.time, now)
@@ -109,11 +112,12 @@ def _roundings(select: exp.Select) -> Iterator[str]:
         for call in select.find_all(exp.Anonymous)
         if is_call(call, "ROUND") and len(call.expressions) == 2
     ]
-    for places in range(1, 5):
+    for places in range(5):
         if any(literal_value(to) == places for _, to in rounds):
+            does = f"gives a multiple of {places}" if places else "divides by 0"
             yield (
-                f"ROUND(x, {places}) gives a multiple of {places}. To set the number "
-                f"of decimals, write ROUND_DECIMAL(x, {places})"
+                f"ROUND(x, {places}) {does}. To set the number of decimals, write "
+                f"ROUND_DECIMAL(x, {places})"
             )
 
 

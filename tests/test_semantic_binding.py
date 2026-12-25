@@ -1156,6 +1156,29 @@ def test_timestamp_values_are_shown_and_offered_as_times():
     assert ask(service, filters=[where("eq", offered[0])])["rows"] == [[1]]
 
 
+@pytest.mark.parametrize("zone", ["America/New_York", "Europe/Berlin", "Asia/Kolkata"])
+def test_a_marker_for_no_end_is_a_value_in_every_zone(zone):
+    # East of UTC, the first one is in the year 10000, for which Python has no dates.
+    day, end, never = "2026-10-26T00:00:00Z", "9999-12-31T23:59:59Z", 2**63 - 1
+    time = {"column": "ts", "zone": zone, "range_required": False}
+    model = small_model(["x"], dataset={"table": "t", "time": time})
+    names = {"open": end, "never": never}
+    model["dimensions"][0].update(values=[day, end, never], value_aliases=names)
+    pinot = FakePinot()
+    held = [ms("2026-10-26"), *[ms("9999-12-31T23:59:59")] * 2, *[never] * 3]
+    rows = [{"ts": ms("2026-10-26"), "x": value} for value in held]
+    pinot.add(table("t", times={"ts": "TIMESTAMP", "x": "TIMESTAMP"}), rows)
+    service = serve(pinot, model)
+    assert [count(service, op, end) for op in ("eq", "ne", "lt", "gte")] == [2, 4, 1, 5]
+    assert [count(service, "eq", name) for name in names] == [2, 3]
+    [item] = ask(service, filters=[where("eq", "2026-10-27")])["clarification"][
+        "open_items"
+    ]
+    # No caller could write the last one as a time.
+    times = [choice["value"] for choice in item["choices"]]
+    assert [count(service, "eq", text) for text in times] == [1, 2]
+
+
 @pytest.mark.parametrize(
     ("data_type", "value", "says"),
     [
@@ -1878,9 +1901,12 @@ def test_sql_comes_back_only_if_a_missing_row_can_count(
     (metrics if column == "delay" else columns)[column] = data_type
     _, service = small([], columns, metrics, nulls, measures=[measure], **CHECKED)
     literal = r"(?:-?\d+|'\w*'|true|false)"
+    # These only tell whether there is a value, because none is less than this one.
+    a_test = r'"x" (?:>|<=) -2147483648|-2147483648 (?:<|>=) "x"'
     a_range = re.compile(
-        rf'"{column}" (?:[<>]=?|(?:NOT )?BETWEEN {literal} AND) {literal}'
-        rf'|{literal} (?:<|>=) "{column}"'
+        rf"(?!{a_test})"
+        rf'(?:"{column}" (?:[<>]=?|(?:NOT )?BETWEEN {literal} AND) {literal}'
+        rf'|(?<![-\d]){literal} (?:<|>=) "{column}")'
     )
     chance = random.Random(3)  # noqa: S311
     for _ in range(60):

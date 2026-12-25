@@ -411,7 +411,15 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
                                FILTER (WHERE "city" = 'Rome'), 1)) AS "finite",
                    IFNOTFINITE(MAX("score") FILTER (WHERE "city" = 'Rome'), 0)
                        AS "missing_score",
-                   ISFINITE(MAX("score")) AS "has_score"
+                   ISFINITE(MAX("score")) AS "has_score",
+                   CASE WHEN CAST(COUNT(*) AS STRING) <> '0'
+                        THEN ROUND(MAX("level") FILTER (WHERE "city" = 'Rome'), 1)
+                        ELSE 0 END AS "text",
+                   ROUND(COUNT(*) / GREATEST(MAX("level") + 1, 0), 1) AS "greatest",
+                   ROUND(COUNT(*) / COALESCE(NULLIF(MAX("level") + 1, 0.0), 1), 1)
+                        AS "one",
+                   MAX(TIMESTAMPDIFF(HOUR, "ts", TIMESTAMPADD(DAY, 1, "ts")))
+                        AS "hours"
             FROM "semantic_events_plain"
             WHERE {{time_range}} AND "level" = -1
             LIMIT {{limit}}
@@ -430,6 +438,7 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
     )
     result = service.run_verified_query(request).content
     assert result["status"] == "complete", result
-    assert result["rows"] == [
-        [1, None, None, -1, None, -1, -1, 2**31 - 1, None, -1, 1, 0, 1]
-    ]
+    count = result["rows"][0][-2]
+    assert count > 0
+    first = [1, None, None, -1, None, -1, -1, 2**31 - 1, None, -1, 1, 0, 1]
+    assert result["rows"] == [[*first, None, None, count, 24]]

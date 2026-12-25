@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AnySet
 from dataclasses import dataclass, replace
+from fnmatch import translate
 from functools import reduce
 import math
 import operator
@@ -24,6 +25,12 @@ KEEPS_LEAST = {"COALESCE", "ROUNDDECIMAL", "FLOOR", "CEIL", "CEILING"}
 _HANDLES_NONFINITE = {"IFNOTFINITE", "ISFINITE", "ISINFINITE", "ISNAN"}
 # These give NaN or Infinity again if a part of them is one of the two.
 _KEEPS_NAN = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Neg, exp.Paren)
+# These return a part of a time, such as its year.
+CALENDAR = {
+    *("YEAR", "YEAROFWEEK", "YOW", "QUARTER", "MONTH", "MONTHOFYEAR", "WEEK"),
+    *("WEEKOFYEAR", "DAY", "DAYOFYEAR", "DOY", "DAYOFMONTH", "DAYOFWEEK", "DOW"),
+    "HOUR",
+}
 # The functions that take a unit first, such as DAY, and without quotes.
 _TAKES_UNIT = re.compile(r"(DATE|TIMESTAMP)(ADD|DIFF|TRUNC)")
 QUERIES = (exp.Select, exp.SetOperation)
@@ -36,11 +43,66 @@ _COMPARE: Mapping[type[exp.Expr], Callable[[Value, Value], bool]] = {
     exp.LT: operator.lt,  # type: ignore[dict-item]
     exp.LTE: operator.le,  # type: ignore[dict-item]
 }
-_COMPARISONS = (*_COMPARE, exp.Between, exp.In)
+_LIKES = (exp.Like, exp.ILike)
+# What stands in the pattern of a file name for these signs in that of a LIKE.
+_WILD = {"%": "*", "_": "?", r"\%": "%", r"\_": "_"}
+_WILD |= {"*": "[*]", "?": "[?]", "[": "[[]"}
+_COMPARISONS = (*_COMPARE, *_LIKES, exp.Between, exp.In)
 _COMPUTE: Mapping[type[exp.Expr], Callable[[float, float], float]] = {
     exp.Add: operator.add,
     exp.Sub: operator.sub,
     exp.Mul: operator.mul,
+}
+
+
+def _to_whole(rounded: Callable[[float], int]) -> Callable[[float], float]:
+    return lambda value: value if math.isinf(value) else float(rounded(value))
+
+
+def _to_quotient(value: float, by: float) -> float:
+    return value if math.isinf(value) else value // by
+
+
+def _to_multiple(value: float, step: float) -> float:
+    return value if math.isinf(value) else step * math.floor(value / step + 0.5)
+
+
+def _to_places(value: float, places: float = 0) -> float:
+    return value if math.isinf(value) else math.trunc(value * 10**places) / 10**places
+
+
+# What Pinot makes of a number or a text, also if that is a stored default. Those in
+# _ALIKE give the same for many values.
+_OPERATORS: Mapping[type[exp.Expr], Callable[..., Value]] = {
+    **_COMPUTE,
+    exp.Div: operator.truediv,
+    exp.Mod: math.fmod,
+    exp.Neg: operator.neg,
+}
+_ALIKE: Mapping[str, Callable[..., Value]] = {
+    "CEIL": _to_whole(math.ceil),
+    "CEILING": _to_whole(math.ceil),
+    "FLOOR": _to_whole(math.floor),
+    "GREATEST": max,
+    "INTDIV": _to_quotient,
+    "LEAST": min,
+    "LENGTH": lambda text: float(len(text)),
+    "MOD": math.fmod,
+    "ROUND": _to_multiple,
+    "ROUNDDECIMAL": lambda value, places=0: round(value, int(places)),
+    "SIGN": lambda value: float((value > 0) - (value < 0)),
+    "TRUNCATE": _to_places,
+}
+_FUNCTIONS: Mapping[str, Callable[..., Value]] = {
+    "ABS": abs,
+    "DIV": operator.truediv,
+    "DIVIDE": operator.truediv,
+    "EXP": math.exp,
+    "LOWER": str.lower,
+    "POW": math.pow,
+    "POWER": math.pow,
+    "UPPER": str.upper,
+    **_ALIKE,
 }
 # What can have a condition of its own, next to the WHERE of a SELECT.
 _CLAUSES = (exp.Filter, exp.Having, exp.Join)
@@ -225,6 +287,23 @@ def judge_query(
     )
 
 
+def one_of(names: Iterable[str]) -> str:
+    """Name what a row has if it has a value in one of these columns."""
+    return " or ".join(sorted(names))
+
+
+def _either(parts: Sequence[_Answers]) -> _Answers:
+    """Find the columns of which a row needs one, as in x > 0 OR y > 0."""
+    needs = [
+        {name for name, answers in part.items() if {now for now, _ in answers} == {0}}
+        for part in parts
+    ]
+    names = set[str]().union(*needs)
+    if not all(needs) or len(names) < 2:
+        return {}
+    return {one_of(names): frozenset({(0.0, 0.0)})}
+
+
 def _joined(parts: Sequence[_Answers], pick: Callable[..., float]) -> _Answers:
     """Judge conditions that are joined with AND, or with OR if ``pick`` is max."""
     found: dict[str, list[frozenset[_Answer]]] = {}
@@ -251,14 +330,20 @@ def _answers(item: exp.Expr, view: View) -> _Answers:
     What it says about anything else can be true or false.
     """
     item = item.unnest()
-    if isinstance(item, exp.Not):
+    if inner := _tested(item):
+        test, is_true = inner
+        found_there = _answers(test, view)
+        if is_true:
+            return found_there
         return {
             name: frozenset((1 - now, 1 - meant) for now, meant in answers)
-            for name, answers in _answers(item.this, view).items()
+            for name, answers in found_there.items()
         }
     if isinstance(item, exp.And | exp.Or):
         parts = [_answers(part, view) for part in item.flatten()]
-        return _joined(parts, min if isinstance(item, exp.And) else max)
+        if isinstance(item, exp.And):
+            return _joined(parts, min)
+        return {**_joined(parts, max), **_either(parts)}
     if found := _compared(item, view):
         name, _, answer = found
         return {name: frozenset({answer})}
@@ -269,12 +354,24 @@ def _answers(item: exp.Expr, view: View) -> _Answers:
     return dict.fromkeys(view.defaults, frozenset({(float(holds), float(holds))}))
 
 
+def _tested(item: exp.Expr) -> tuple[exp.Expr, bool] | None:
+    """Split NOT x > 5 and (x > 5) = false into x > 5 and what it has to be."""
+    if isinstance(item, exp.Not):
+        return item.this, False
+    if isinstance(item, exp.EQ | exp.NEQ) and isinstance(item.expression, exp.Boolean):
+        test = item.this.unnest()
+        if isinstance(test, exp.Predicate | exp.Connector | exp.Not):
+            return test, item.expression.this != isinstance(item, exp.NEQ)
+    return None
+
+
 def _compared(item: exp.Expr, view: View) -> tuple[str, exp.Expr, _Answer] | None:
     """Judge a comparison of a column with literals or NULL.
 
     This returns the name of the column, and what stands for it. Whoever compares with
     the default itself, or with NULL, means the rows without a value, and in "not 5",
-    they are among the others. A range doesn't mean them.
+    they are among the others. A range doesn't mean them. But if the default is the
+    least value of all, "x > least" only tells whether there is a value.
     """
     test, is_true = item, True
     if isinstance(item, exp.EQ | exp.NEQ | exp.Is):
@@ -293,7 +390,7 @@ def _compared(item: exp.Expr, view: View) -> tuple[str, exp.Expr, _Answer] | Non
         if (name := view.column(node)) in view.defaults:
             break
     else:
-        return None
+        return _computed(item, view)
     column = view.defaults[name][0]
     if view.is_padded and (replacement or isinstance(item, exp.Is)):
         return None
@@ -312,13 +409,106 @@ def _compared(item: exp.Expr, view: View) -> tuple[str, exp.Expr, _Answer] | Non
         return _holds(item, read)
 
     now = holds(default)
-    meant = 0.5 if isinstance(item, RANGES) else now
+    limits = [
+        value_like(default, it) for it in item.iter_expressions() if it is not side
+    ]
+    is_test = is_least(column) and limits == [default] and holds(math.inf) != now
+    meant = 0.5 if _is_range(item, now, default) and not is_test else now
     if replacement:
         meant = holds(value_like(default, replacement))
         now = meant if view.coalesces(column) else now
     if now is None or meant is None:
         return None
     return name, node, (float(now), float(meant))
+
+
+def _computed(item: exp.Expr, view: View) -> tuple[str, exp.Expr, _Answer] | None:
+    """Judge a comparison of what is computed from a column, such as ABS(x) > 60."""
+    columns = [node for node in columns_in(item) if view.column(node) in view.defaults]
+    if len(columns) != 1 or isinstance(item, exp.Is):
+        return None
+    [column] = columns
+    side: exp.Expr = column
+    name, is_alike = view.column(column), False
+    stored = view.defaults[name][0]
+    made = plain(stored.default)
+    while made is not None and side.parent is not item:
+        whole, before = side.parent or item, made
+        made = made_by(whole, side, made, view)
+        is_whole = side is column and stored.type in {"INT", "LONG"} and made == before
+        is_alike = (
+            is_alike
+            or function_name(whole) in _ALIKE
+            # As an INT, 0.5 is 0, too.
+            or (_cast_type(whole) in {"INT", "BIGINT"} and not is_whole)
+        )
+        side = whole
+    now = _holds(item, lambda it: made if it is side else value_like(made, it))
+    if now is None:
+        return None
+    # LENGTH(x) = 4 isn't about the rows without a value, although they have that, too.
+    is_by_chance = is_alike and now and not isinstance(item, exp.NEQ)
+    meant = 0.5 if _is_range(item, now, made) or is_by_chance else now
+    return name, column, (float(now), float(meant))
+
+
+def _is_range(item: exp.Expr, now: bool | None, default: Value | None) -> bool:
+    """Tell whether a comparison isn't about the default, even if it is true for it."""
+    if isinstance(item, _LIKES):
+        # LIKE '%null%' means the rows without a value, but LIKE 'N%' doesn't.
+        pattern = str(literal_value(item.expression)).lower()
+        is_met = now is not bool(item.args.get("negate"))
+        return is_met and str(default).lower() not in pattern
+    return isinstance(item, RANGES)
+
+
+def made_by(whole: exp.Expr, part: exp.Expr, value: Value, view: View) -> Value | None:
+    """Compute what an operator or a function makes of a value and of literals.
+
+    There is nothing if something else is in it, or if nobody knows here what it does.
+    """
+    if isinstance(whole, exp.Paren):
+        return value
+    if to := _cast_type(whole):
+        is_long = value == -(2**63) and view.column(part) in view.defaults
+        if to == "INT" and is_long:
+            # An INT gets the last 32 bits of a LONG that comes from the table.
+            return 0.0
+        return _cast(value, to, type(part.unnest()) in _OPERATORS)
+    compute = _OPERATORS.get(type(whole))
+    if isinstance(whole, exp.Anonymous):
+        compute = _FUNCTIONS.get(function_name(whole))
+    items = list(whole.iter_expressions())
+    values = [value if item is part else literal_value(item) for item in items]
+    # After a join, the multi-stage engine goes on from the least INT with the largest.
+    is_open = view.is_multi_stage and type(whole) in _OPERATORS and value != 0
+    if compute is None or None in values or is_open:
+        return None
+    try:
+        return compute(*values)
+    except (ArithmeticError, TypeError, ValueError):
+        # Such as a division by 0, or a text in place of a number.
+        return None
+
+
+def _cast_type(node: exp.Expr) -> str:
+    """Name the type of a CAST, or return nothing for anything else."""
+    return node.to.this.value if isinstance(node, exp.Cast) else ""
+
+
+def _cast(value: Value, to: str, is_computed: bool) -> Value | None:
+    """Compute what a CAST makes of a number, as far as that is known.
+
+    What ``is_computed`` with + - * / is a DOUBLE, so an INT gets the nearest number.
+    """
+    if not isinstance(value, float) or math.isnan(value):
+        return None
+    if to in {"FLOAT", "DOUBLE"} or math.isinf(value):
+        return value if to in {"INT", "BIGINT", "FLOAT", "DOUBLE"} else None
+    if to == "INT" and is_computed:
+        value = max(-(2.0**31), min(value, 2.0**31 - 1))
+    fits = to == "BIGINT" or (to == "INT" and abs(value) <= 2**31)
+    return float(math.trunc(value)) if fits else None
 
 
 def _holds(item: exp.Expr, read: Callable[[exp.Expr], Value | None]) -> bool | None:
@@ -331,7 +521,19 @@ def _holds(item: exp.Expr, read: Callable[[exp.Expr], Value | None]) -> bool | N
     if isinstance(item, exp.In):
         found = [_is_true(exp.EQ, left, read(value)) for value in item.expressions]
         return None if None in found or not found else any(found)
-    return _is_true(type(item), left, read(item.expression))
+    right = read(item.expression)
+    if isinstance(item, _LIKES):
+        if not isinstance(left, str) or not isinstance(right, str):
+            return None
+        # The parser has no NOT of its own for x NOT LIKE 'A%'.
+        return _is_like(left, right) is not bool(item.args.get("negate"))
+    return _is_true(type(item), left, right)
+
+
+def _is_like(text: str, pattern: str) -> bool:
+    """Compare as LIKE does, for which Pinot ignores upper and lower case."""
+    names = re.sub(r"\\?[%_]|[*?[]", lambda sign: _WILD[sign[0]], pattern)
+    return re.match(translate(names), text, re.IGNORECASE) is not None
 
 
 def _is_true(
@@ -399,8 +601,10 @@ def _comparisons(
     already gets right.
     """
     item = item.unnest()
-    if isinstance(item, exp.Not):
-        yield from _comparisons(item.this, view, not is_turned, is_choice, right)
+    if inner := _tested(item):
+        test, is_true = inner
+        is_turned = is_turned if is_true else not is_turned
+        yield from _comparisons(test, view, is_turned, is_choice, right)
     elif isinstance(item, exp.And | exp.Or):
         sign = -1 if is_turned else 1
         right = right | {
@@ -527,9 +731,10 @@ def truth(item: exp.Expr, judge: Callable[[exp.Expr], bool | None]) -> bool | No
     None stands for what can't be told.
     """
     item = item.unnest()
-    if isinstance(item, exp.Not):
-        inner = truth(item.this, judge)
-        return None if inner is None else not inner
+    if inner := _tested(item):
+        test, is_true = inner
+        holds = truth(test, judge)
+        return None if holds is None else holds is is_true
     if isinstance(item, exp.And | exp.Or):
         sides = {truth(part, judge) for part in item.flatten()}
         settles = isinstance(item, exp.Or)

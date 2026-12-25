@@ -279,6 +279,9 @@ def _compare(
             findings.notice(f"Every row has a value for {chosen.spec.id}.")
         elif is_known:
             findings.notice(f"No row has {shown_value(value)}.")
+        elif how == "other spelling" and value == chosen.column.default:
+            # Only the rows without a value are stored like that.
+            continue
         else:
             unknown.append(line.text)
             continue

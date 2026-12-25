@@ -6,7 +6,7 @@ each slot takes literals that the server wrote.
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, product
+from itertools import chain, pairwise, product
 from math import copysign, inf, isfinite, nan, nextafter, sqrt
 import re
 
@@ -18,14 +18,13 @@ from .physical import Value
 from .syntax import (
     GIVEN,
     RANGES,
-    function_name,
+    columns_in,
     group_conditions,
     is_call,
     literal_value,
     plain,
     replaced,
     row_conditions,
-    takes_values,
 )
 
 TIME_RANGE, DEFAULT_FILTERS, LIMIT = "time_range", "default_filters", "limit"
@@ -35,22 +34,14 @@ _SLOT = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 # The LIMIT has to be a number for the check. No one writes this one by chance.
 _LIMIT_NUMBER = "918273645"
 _NOT_ONE_TABLE = {"lookup", "insubquery", "inpartitionedsubquery"}
+_CASE_WORDS = {"CASE", "WHEN", "THEN", "ELSE", "END"}
+_CLAUSES = {"WHERE", "GROUP", "HAVING", "ORDER", "LIMIT"}
+_WITH_NOT = re.compile(r"\s*(IN|NULL|TRUE|FALSE|DISTINCT)\b", re.IGNORECASE)
 _SIGNS: Mapping[type[exp.Expr], str] = {
     exp.Add: "+",
     exp.Sub: "-",
     exp.Mul: "*",
     exp.Div: "/",
-}
-# Numeric calls whose exact value can be used as divisor evidence.
-_NUMERIC = {
-    "ABS",
-    "CEIL",
-    "CEILING",
-    "COALESCE",
-    "FLOOR",
-    "NULLIF",
-    "ROUND",
-    "ROUNDDECIMAL",
 }
 _STAND_IN = re.compile(rf"\bSLOT__([A-Za-z0-9_]+?)__END\b|\b{_LIMIT_NUMBER}\b")
 
@@ -106,37 +97,35 @@ class Template:
         raise ValueError("Cannot read a function call")
 
     def total_sql(self, node: exp.Expr) -> str:
-        """Copy the divisor, preserving operations that can change where it is zero."""
+        """Copy what the SQL divides by, or nothing if it can't be copied.
+
+        A function stays as it is, because it can make 0 of another number, and another
+        number of 0.
+        """
         node = node.unnest()
+        if isinstance(node, exp.Column):
+            # A slot looks like one, and gets the same value here.
+            return node.name if slot_of(node) else ""
         if isinstance(node, exp.Literal):
             return "" if node.is_string else node.name
-        if isinstance(node, exp.Column) and slot_of(node):
-            return node.name
-        if isinstance(node, exp.Neg):
-            value = self.total_sql(node.this)
-            # Two minus signs in a row start a SQL comment.
-            if not value:
-                return ""
-            return f"-({value})" if value.startswith("-") else f"-{value}"
-        if isinstance(node, exp.Cast):
-            value = self.total_sql(node.this)
-            if value == "COUNT(*)" and node.to.this == exp.DataType.Type.DOUBLE:
-                return value
-            return f"CAST({value} AS {node.to.sql()})" if value else ""
+        call = node.this if isinstance(node, exp.Filter) else node
+        if isinstance(call, exp.Anonymous):
+            # This can make NULL of a number, but no other number.
+            is_same = is_call(call, "NULLIF") and call.expressions
+            same = self.total_sql(call.expressions[0]) if is_same else ""
+            return same or "".join(self.call_sql(call))
         if sign := _SIGNS.get(type(node)):
             sides = self.total_sql(node.this), self.total_sql(node.expression)
             return f"({f' {sign} '.join(sides)})" if all(sides) else ""
-        call = node.this if isinstance(node, exp.Filter) else node
-        if isinstance(call, exp.Anonymous):
-            # NULLIF can turn a count into NULL, never into another number.
-            if (
-                is_call(call, "NULLIF")
-                and call.expressions
-                and self.total_sql(call.expressions[0]) == "COUNT(*)"
-            ):
-                return "COUNT(*)"
-            if takes_values(call) or function_name(call) in _NUMERIC:
-                return "".join(self.call_sql(call))
+        if isinstance(node, exp.Neg):
+            value = self.total_sql(node.this)
+            # Two minus signs in a row would start a comment.
+            minus = "- " if value.startswith("-") else "-"
+            return value and minus + value
+        if isinstance(node, exp.Cast):
+            value, to = self.total_sql(node.this), node.to.sql()
+            is_rounded = value and to in {"INT", "BIGINT"}
+            return f"CAST({value} AS {to})" if is_rounded else value
         return ""
 
     def when_selected(self, call: exp.Anonymous, child: exp.Expr, proof: str) -> str:
@@ -171,6 +160,30 @@ class Template:
             return proof
         return f"CASE WHEN {' AND '.join(conditions)} THEN {proof} ELSE 1 END"
 
+    def choice_sql(self, case: exp.Case, place: int) -> str:
+        """Copy a CASE that gives 1 for the result at this place, and 0 for others."""
+        level = 0
+        while outer := case.find_ancestor(exp.Case):
+            case, level = outer, level + 1
+        opened: list[list[tuple[int, str, int]]] = []
+        for word, end, _ in _words(self.text):
+            if word == "CASE":
+                opened.append([])
+            if opened and word in _CASE_WORDS:
+                opened[-1].append((end - len(word), word, end))
+            if opened and word == "END":
+                found = opened.pop()
+                if len(opened) == level and found[0][0] < place < end:
+                    break
+        else:
+            raise ValueError("Cannot read a CASE")
+        copied = [self.text[found[0][0] : found[0][2]]]
+        for (_, word, after), (until, _, end) in pairwise(found):
+            is_result = word in ("THEN", "ELSE")
+            text = f" {int(after < place < until)} " if is_result else None
+            copied += [text or self.text[after:until], self.text[until:end]]
+        return "".join(copied)
+
     def _argument(self, call: exp.Anonymous, index: int) -> str:
         """Keep the owner's literal types, casts and parameter slots verbatim."""
         text, _ = self.call_sql(call)
@@ -185,6 +198,19 @@ class Template:
                 start = token.end()
             depth += (word in ("(", "[")) - (word in (")", "]"))
         raise ValueError("Cannot read a function argument")
+
+    def has_not(self) -> bool:
+        """Tell whether WHERE has a NOT that Pinot applies to a condition.
+
+        In x NOT IN (1, 2) and x IS NOT NULL, it is a part of the comparison.
+        """
+        is_where = False
+        for word, end, depth in _words(self.text):
+            if not depth and word in _CLAUSES:
+                is_where = word == "WHERE"
+            if is_where and word == "NOT" and not _WITH_NOT.match(self.text, end):
+                return True
+        return False
 
     def filled(self, values: Mapping[str, Value]) -> exp.Select:
         """Copy the SELECT for a check that reads a value in some of the slots."""
@@ -226,7 +252,7 @@ class Template:
         self,
         parameter: str,
         defaults: Mapping[str, Value | None],
-        limits: Mapping[str, tuple[float, float]] | None = None,
+        limits: Mapping[str, tuple[float, float]],
     ) -> set[float]:
         """List where a comparison with a parameter turns around, as 2 in {{x}} <> 2.
 
@@ -397,15 +423,11 @@ def _sources(select: exp.Select) -> frozenset[str]:
 
     After the select list, a name is the output column with that name, if there is one.
     """
-    listed = {
-        id(column)
-        for item in select.expressions
-        for column in item.find_all(exp.Column)
-    }
+    listed = {id(column) for item in select.expressions for column in columns_in(item)}
     aliases = {item.alias for item in select.expressions if isinstance(item, exp.Alias)}
     return frozenset(
         column.name
-        for column in select.find_all(exp.Column)
+        for column in columns_in(select)
         if not _STAND_IN.fullmatch(column.name)
         and (id(column) in listed or column.name not in aliases)
     )

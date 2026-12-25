@@ -401,7 +401,10 @@ literals, so write them without quotes:
 `columns` can add a `description`, a `unit` and a `scale` to the output columns, by their
 `name`. A `TIMESTAMP` comes back in the time zone in which Pinot runs. To choose one, write
 `TODATETIME("event_time", 'yyyy-MM-dd HH:mm', 'Europe/Berlin')`. For two decimals, write
-`ROUND_DECIMAL(x, 2)`, because Pinot's `ROUND(x, 2)` gives a multiple of 2.
+`ROUND_DECIMAL(x, 2)`, because Pinot's `ROUND(x, 2)` gives a multiple of 2. If the SQL has
+a `FILTER`, write `("City" LIKE 'A%') = false` in `WHERE` instead of `"City" NOT LIKE 'A%'`
+or another `NOT`, because Pinot can also count some of the rows then that the `NOT` leaves
+out. `NOT IN` and `IS NOT NULL` are fine.
 
 Ranges go by the days of the dataset's `zone`, but functions such as `DATETRUNC` go by
 those of UTC. So name the zone to split by day, as in this SQL for the `web_events` from
@@ -457,8 +460,9 @@ with null vectors.
 Otherwise nobody can tell a missing value from a real one, for example with the default
 `0` of a metric column. Then the model has to say `missing: skip` to leave out every row
 with that value, or `missing: keep` to count them. A sum needs no such decision, because
-zeros don't change it. It is 0 then, also if no row has a value. A notice says so if every
-sum of the measure in a `complete` result is 0, unless it has `on_empty: zero`.
+zeros don't change it. It is 0 then, also if no row has a value. A notice says so if there
+are rows to add up, but every sum of the measure is 0 in a `complete` result, and in the
+groups that `having` left out of it. With `on_empty: zero`, there is no such notice.
 
 A `TIMESTAMP` with a default of its own needs null vectors, because the schema shows that
 default without its time zone. Without them, nobody can tell the rows without a time from
@@ -468,8 +472,10 @@ Verified SQL has to leave such rows out itself, as in `"CancellationCode" <> 'nu
 `IS NOT NULL` only does that if the table has null vectors. Write
 `AVG("ArrDelay") FILTER (WHERE "ArrDelay" > 0)` instead of a `CASE` without an `ELSE`,
 because Pinot can make 0 or an empty text of its `NULL`. `validate` finds these mistakes,
-also with a common function in the aggregate, as in `AVG(ABS("ArrDelay"))`, but it doesn't
-know what every function makes of a default.
+also with a common function, as in `AVG(ABS("ArrDelay"))` or `ABS("ArrDelay") > 60`, and in
+`"TailNum" LIKE 'N%'`, which the text `null` meets, because Pinot's `LIKE` ignores case. It
+doesn't know what every function makes of a default, and it doesn't judge a comparison of
+two columns.
 
 Without any row, a count or a sum is 0, and an average, a ratio, a percentile, a minimum or
 a maximum is `null`. If verified SQL returns something else then, such as a rounded
@@ -563,9 +569,10 @@ What is sent back has the code `SEMANTIC_MODEL_MISMATCH`, and was not run.
 column, also under a new name, and in `FILTER`, `CASE` and `HAVING`. It lets a query
 pass that only looks at some rows, counts all of them, or asks for the first and last time.
 It knows what common functions such as `ABS` or `UPPER` make of a default, but not all of
-them. It lets everything pass if the model doesn't fit its table, or if the server hasn't
-read the table's definition yet and Pinot's controller can't be reached or refuses it. The
-log says so then.
+them. It doesn't judge a comparison of two columns, or what a subquery or `WITH` computes
+from a column, as in `ABS("ArrDelay") AS "delay"`. It lets everything pass if the model
+doesn't fit its table, or if the server hasn't read the table's definition yet and Pinot's
+controller can't be reached or refuses it. The log says so then.
 
 This keeps agents from wrong numbers. It is not access control: SQL that can't be judged
 runs, and Pinot's own permissions decide who can read what.

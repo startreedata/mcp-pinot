@@ -1,14 +1,15 @@
 """Find what the aggregates of hand-written SQL take for a value although it is none."""
 
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from collections.abc import Set as AnySet
 from dataclasses import dataclass
 import re
 
 from sqlglot import exp
 
-from .physical import Column
+from .physical import Column, Value
 from .syntax import (
+    CALENDAR,
     KEEPS_LEAST,
     QUERIES,
     Judged,
@@ -25,6 +26,9 @@ from .syntax import (
     is_least,
     judge,
     judge_query,
+    literal_value,
+    made_by,
+    one_of,
     plain,
     replaced,
     row_conditions,
@@ -47,12 +51,19 @@ _LOST_IN = {
     "DOUBLE": {"INT", "BIGINT", "TIMESTAMP", "BOOLEAN"},
 }
 _DIFFERENCES = {"DATEDIFF", "TIMESTAMPDIFF"}
+# Next to a number as large as this, what other columns have makes no difference. The
+# default of an INT is still that large if 86400 divides it.
+_FAR = 10_000
 # With one of these functions around it, a stored default still looks like a value.
 # Nobody knows here what others make of it.
-_LOOKS_LIKE_A_VALUE = _DIFFERENCES | {
-    *("ABS", "CEIL", "CEILING", "FLOOR", "GREATEST", "LEAST", "MOD", "ROUND"),
-    *("ROUNDDECIMAL", "SIGN", "SQRT", "TRUNCATE"),
-    *("LENGTH", "LOWER", "LTRIM", "REVERSE", "RTRIM", "SUBSTR", "SUBSTRING", "UPPER"),
+_LOOKS_LIKE_A_VALUE = {
+    *CALENDAR,
+    *_DIFFERENCES,
+    *("ABS", "CEIL", "CEILING", "DIV", "DIVIDE", "EXP", "FLOOR", "GREATEST"),
+    *("INTDIV", "LEAST", "MOD", "POW", "POWER", "ROUND", "ROUNDDECIMAL", "SIGN"),
+    *("SQRT", "TRUNCATE"),
+    *("CONCAT", "LENGTH", "LOWER", "LTRIM", "REPLACE", "REVERSE", "RTRIM"),
+    *("SUBSTR", "SUBSTRING", "UPPER"),
     *("DATETIMECONVERT", "DATETRUNC", "TODATETIME"),
 }
 # Which arguments of an aggregate are values, if it isn't only the first one.
@@ -176,7 +187,7 @@ class _Part:
     """A part of what an aggregate computes with.
 
     ``gone`` are the columns for which no row without a value gets here. In a part that
-    ``is_neutral``, a 0 changes nothing in a sum, nor the least value in a maximum.
+    ``is_neutral``, the least value changes nothing, because it is never the largest.
     """
 
     node: exp.Expr
@@ -206,8 +217,7 @@ class _Aggregate:
             # A row without a time is the first one, but never the last.
             is_last = self.name == "LASTWITHTIME" and place == 1
             is_largest = bool(_IGNORES_LEAST.match(self.name)) and not self._is_hidden()
-            is_neutral = self.is_sum or is_largest or is_last
-            waiting = [_Part(argument, gone, is_neutral)]
+            waiting = [_Part(argument, gone, is_largest or is_last)]
             while waiting:
                 part = waiting.pop()
                 yield from self._default(part)
@@ -222,26 +232,36 @@ class _Aggregate:
         """
         if not self.name.startswith("MAX"):
             return False
-        node = self.call.parent
-        whole = node if isinstance(node, exp.Filter) else self.call
-        if self.name == "MAX" and handles_nonfinite(whole):
-            # Only a floating column with a -Infinity marker is safe here.
-            # An integer marker, even in a DOUBLE result, is still finite.
-            name = self.view.column(self.call.expressions[0])
-            if name in self.view.defaults:
-                column = self.view.defaults[name][0]
-                if column.marks_missing and column.type in {"FLOAT", "DOUBLE"}:
-                    return False
-        while isinstance(node, exp.Filter | exp.Paren | exp.Cast) or (
-            isinstance(node, exp.Anonymous) and function_name(node) in KEEPS_LEAST
+        node, around = self.call, self.call.parent
+        while isinstance(
+            around, exp.Filter | exp.Paren | exp.If | exp.Case | exp.Cast
+        ) or (
+            isinstance(around, exp.Anonymous) and function_name(around) in KEEPS_LEAST
         ):
-            if isinstance(node, exp.Cast) and self._loses_least(node):
+            if isinstance(around, exp.Cast) and self._loses_least(around):
                 return True
-            node = node.parent
-        if isinstance(node, exp.Predicate):
-            # Those of a CASE and a HAVING are judged as conditions.
-            return node.find_ancestor(exp.Case, exp.Having) is None
-        return isinstance(node, exp.Binary | exp.Neg | exp.Anonymous)
+            node, around = around, around.parent
+        if isinstance(around, exp.Predicate):
+            # In a CASE and a HAVING, MAX(x) < 5 is judged as a condition.
+            is_judged = any(map(self.view.column, around.iter_expressions()))
+            return not (is_judged and around.find_ancestor(exp.Case, exp.Having))
+        if self._is_infinite() and handles_nonfinite(node):
+            # The SQL itself tells this from a value.
+            return False
+        return isinstance(around, exp.Binary | exp.Neg | exp.Anonymous)
+
+    def _is_infinite(self) -> bool:
+        """Tell whether the largest value is -Infinity if no row has a value.
+
+        The marker of an integer is finite, also as the DOUBLE that comes back.
+        """
+        found = self.view.defaults.get(self.view.column(self.call.expressions[0]))
+        return (
+            self.name == "MAX"
+            and found is not None
+            and is_least(found[0])
+            and found[0].type in {"FLOAT", "DOUBLE"}
+        )
 
     def _loses_least(self, cast: exp.Cast) -> bool:
         """Tell whether the least value of a column is another one in a type."""
@@ -256,8 +276,12 @@ class _Aggregate:
         """List what a part is computed from, with what still holds for each."""
         node, gone = part.node.unnest(), part.gone
         if isinstance(node, exp.If | exp.Query) or is_call(node, "COALESCE"):
-            # Pinot has no IF, and a COALESCE is judged as a whole.
+            # Pinot has no IF, and COALESCE is judged as a whole.
             return []
+        if either := self._either(node):
+            # Next to a missing x, GREATEST(x, y) is y. That is wrong only if y is also
+            # missing, or if x counts as 0, which is larger than -5.
+            return [_Part(it, gone, False) for it in either if not self._is_least(it)]
         if branches := list(_branches(node, self.view, gone)):
             # What a WHEN gets wrong is named there. The values are right after that.
             named = {name for _, it in branches for name in (*it.admitted, *it.lost)}
@@ -265,73 +289,139 @@ class _Aggregate:
                 _Part(value, judged.gone | named, part.is_neutral)
                 for value, judged in branches
             ]
-        children = list(node.iter_expressions())
-        if isinstance(node, exp.Anonymous) and not self._is_known(node):
+        name = function_name(node) if isinstance(node, exp.Anonymous) else ""
+        if name and name not in _LOOKS_LIKE_A_VALUE:
             gone = self.view.defaults.keys()
-        elif isinstance(node, exp.Mul):
-            children = list(node.flatten())
-            if part.is_neutral and self.is_sum:
-                # The whole product is 0 if one factor is.
-                names = map(self.view.column, children)
-                gone = gone | set(filter(self._is_harmless, names))
-        return [
-            _Part(child, gone, part.is_neutral and self._stays(node, child))
-            for child in children
-        ]
+        is_neutral = part.is_neutral and (
+            isinstance(node, exp.Distinct)
+            or (isinstance(node, exp.Cast) and not self._loses_least(node))
+            or name in KEEPS_LEAST
+            or (name == "LEAST" and self._has_one_default(node))
+        )
+        return [_Part(child, gone, is_neutral) for child in node.iter_expressions()]
 
-    def _stays(self, node: exp.Expr, child: exp.Expr) -> bool:
-        """Tell whether what changes nothing in a part changes nothing in the whole."""
-        if isinstance(node, exp.Add | exp.Sub):
-            # What is added to a 0 is a sum of its own, but a constant counts the row.
-            sides = node.expression, node.this
-            return self.is_sum and all(side.find(exp.Column) for side in sides)
-        if isinstance(node, exp.Div):
-            return self.is_sum and child is node.this
-        if isinstance(node, exp.Mul | exp.Neg):
-            return self.is_sum
-        if isinstance(node, exp.Anonymous):
-            name = function_name(node)
-            return name not in _DIFFERENCES if self.is_sum else name in KEEPS_LEAST
-        return isinstance(node, exp.Cast | exp.Distinct)
+    def _columns(self, nodes: Iterable[exp.Expr]) -> list[Column]:
+        """List the columns with a default among some expressions."""
+        names = map(self.view.column, nodes)
+        return [self.view.defaults[it][0] for it in names if it in self.view.defaults]
 
-    def _is_known(self, call: exp.Anonymous) -> bool:
-        """Tell whether a function takes a default for a value, too."""
-        name = function_name(call)
-        # GREATEST(x, 0) adds nothing to a sum, but it is one more value in an average.
-        return name in _LOOKS_LIKE_A_VALUE and not (self.is_sum and name == "GREATEST")
+    def _has_one_default(self, node: exp.Expr) -> bool:
+        """Tell whether all columns in an expression have the same default."""
+        columns = self._columns(columns_in(node))
+        return len({column.default for column in columns}) == 1
 
-    def _is_harmless(self, name: str) -> bool:
-        """Tell whether a default can change nothing: 0 in a sum, or the least value."""
-        if name not in self.view.defaults:
-            return False
-        column = self.view.defaults[name][0]
-        return column.default == 0 if self.is_sum else is_least(column)
+    def _either(self, node: exp.Expr) -> list[exp.Expr]:
+        """List the columns in GREATEST(x, y), which has a value if one of them has."""
+        if not is_call(node, "GREATEST"):
+            return []
+        nodes = [item for item in node.expressions if literal_value(item) is None]
+        is_plain = 1 < len(nodes) == len(self._columns(nodes))
+        return nodes if is_plain and any(map(self._is_least, nodes)) else []
+
+    def _is_least(self, node: exp.Expr) -> bool:
+        return all(map(is_least, self._columns([node])))
 
     def _default(self, part: _Part) -> Iterator[str]:
         """Find a column whose default is taken, also one inside of COALESCE."""
         node, replacement = replaced(part.node)
-        name = self.view.column(node)
-        is_neutral = part.is_neutral and replacement is None
+        nodes = ([] if replacement else self._either(node.unnest())) or [node]
+        if len(nodes) > 1 and not all(map(self._is_least, nodes)):
+            return
+        names = set(map(self.view.column, nodes))
         if (
-            name not in self.view.defaults
-            or name in part.gone
-            or (is_neutral and self._is_harmless(name))
+            not names <= self.view.defaults.keys()
+            or part.gone & {*names, one_of(names)}
+            or self._changes_nothing(part, nodes)
         ):
             return
-        words = self.view.words(node)
+        words = self.view.words(node) if len(nodes) == 1 else self._both(node, nodes)
         if replacement is None:
             yield words.say(
                 f"{self.name}({words.name}) would also take {words.rows}",
-                self._how(name, words),
+                self._how(names, words),
             )
-        elif not _COUNTS.match(self.name) and _differs(self.view, name, replacement):
+        elif not _COUNTS.match(self.name) and _differs(self.view, node, replacement):
             yield about_coalesce(words)
 
-    def _how(self, name: str, words: Words) -> str:
+    def _both(self, node: exp.Expr, columns: Iterable[exp.Expr]) -> Words:
+        """Say how to write about the rows without a value in any of the columns."""
+        each = list(map(self.view.words, columns))
+        return Words(
+            name=node.sql(),
+            rows=f"rows without any value of {' and '.join(it.name for it in each)}",
+            default=" or ".join(dict.fromkeys(it.default for it in each)),
+            quoted=node.sql(),
+            present=f"({' OR '.join(it.present for it in each)})",
+            missing=f"({' AND '.join(it.missing for it in each)})",
+            hint="".join(dict.fromkeys(it.hint for it in each)),
+        )
+
+    def _changes_nothing(self, part: _Part, nodes: Sequence[exp.Expr]) -> bool:
+        """Tell whether rows without a value make no difference in a sum or a MAX."""
+        node, replacement = replaced(part.node)
+        columns = self._columns(nodes)
+        values = [plain(column.default) for column in columns]
+        value = values[0]
+        if len(nodes) > 1:
+            # GREATEST can also have a number next to its columns.
+            values += map(literal_value, node.unnest().expressions)
+            value = max(number for number in values if isinstance(number, float))
+        if self.is_sum:
+            adds = self._adds(part.node, value)
+            if replacement is None:
+                return adds == 0
+            meant = self._adds(part.node, value_like(0.0, replacement))
+            return adds is not None and adds == meant
+        is_shown = all(
+            is_least(column) and plain(column.default) == value for column in columns
+        )
+        return part.is_neutral and is_shown and replacement is None
+
+    def _adds(self, node: exp.Expr, value: Value | None) -> Value | None:
+        """Compute what a row adds to the sum if a part of its argument is this value.
+
+        There is nothing if that also depends on another column, or if nobody knows.
+        """
+        whole = node.parent
+        while value is not None and whole is not None and whole is not self.call:
+            value = self._made(whole, node, value)
+            node, whole = whole, whole.parent
+        return value
+
+    def _made(self, whole: exp.Expr, part: exp.Expr, value: Value) -> Value | None:
+        """Compute what a value in a sum becomes, without what other columns add."""
+        is_choice = isinstance(whole, exp.Case | exp.If) or is_call(whole, "NULLIF")
+        if is_choice or isinstance(whole, exp.Distinct):
+            # This is about the rows for which the SQL chooses this part.
+            return value
+        made = made_by(whole, part, value, self.view)
+        if made is not None or not isinstance(value, float):
+            return made
+        others = [item for item in whole.iter_expressions() if item is not part]
+        if choose := {"GREATEST": max, "LEAST": min}.get(function_name(whole)):
+            numbers = [it for it in map(literal_value, others) if isinstance(it, float)]
+            value = choose([value, *numbers])
+        if isinstance(whole, exp.Add | exp.Sub) and others[0].find(exp.Column):
+            # The other side is a sum of its own.
+            is_far = abs(value) > _FAR and not self.view.is_multi_stage
+            is_taken_off = isinstance(whole, exp.Sub) and part is not whole.this
+            sign = -1 if is_taken_off else 1
+            return sign * value if value == 0 or is_far else None
+        keeps_0 = (
+            isinstance(whole, exp.Mul | exp.Cast)
+            or (isinstance(whole, exp.Div) and part is whole.this)
+            or (
+                isinstance(whole, exp.Anonymous)
+                and function_name(whole) not in _DIFFERENCES
+            )
+        )
+        return value if value == 0 and keeps_0 else None
+
+    def _how(self, names: AnySet[str], words: Words) -> str:
         """Say where a condition belongs, so that nothing else loses rows."""
         if isinstance(self.call.parent, exp.Filter):
             return f"Add the condition {words.present} to its FILTER."
-        is_alone = all(name in columns for columns in self.named)
+        is_alone = all(names <= columns for columns in self.named)
         if is_alone and not self.view.is_padded:
             return f"Add the condition {words.present}."
         if self._is_window():
@@ -351,7 +441,7 @@ class _Aggregate:
         values = {value for value, _ in _branches(node, self.view, part.gone)}
         if (
             null in values
-            and not (self.is_sum and part.is_neutral)
+            and not (self.is_sum and self._adds(node, 0.0) == 0)
             and self._can_lose_null(node)
         ):
             yield (
@@ -392,9 +482,9 @@ class _Aggregate:
         )
 
 
-def _differs(view: View, name: str, replacement: exp.Expr) -> bool:
+def _differs(view: View, node: exp.Expr, replacement: exp.Expr) -> bool:
     """Tell whether a default is left where COALESCE should put something else."""
-    column = view.defaults[name][0]
+    column = view.defaults[view.column(node)][0]
     default = plain(column.default)
     return not (
         view.is_padded
@@ -415,7 +505,7 @@ def _shown_coalesce(call: exp.Expr, view: View, gone: AnySet[str]) -> Iterator[s
         and isinstance(node.unnest(), exp.Column)
         and name in view.defaults
         and name not in gone
-        and _differs(view, name, replacement)
+        and _differs(view, node, replacement)
         and not _is_taken(call)
     ):
         yield about_coalesce(view.words(node))

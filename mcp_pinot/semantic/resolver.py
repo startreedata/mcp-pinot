@@ -209,13 +209,7 @@ def _text(chosen: BoundDimension, value: Value) -> str:
     if isinstance(value, str):
         return value
     if chosen.column.type == "TIMESTAMP" and isinstance(value, int):
-        if not is_instant(value):
-            return shown_value(value)
-        try:
-            return format_instant(value, chosen.zone)
-        except OverflowError:
-            # A positive offset can put an instant at the end of 9999 in year 10000.
-            return format_instant(value)
+        return format_instant(value, chosen.zone)
     return f"{value:f}" if isinstance(value, Decimal) else shown_value(value)
 
 

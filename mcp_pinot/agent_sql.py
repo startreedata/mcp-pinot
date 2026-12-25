@@ -18,11 +18,13 @@ from sqlglot import exp
 from .models import QueryExecutionResult, ReadQueryOptions
 from .query_shape import group_trimming, returns_one_row
 from .semantic.binding import Bound, condition
+from .semantic.budget import call_name
 from .semantic.findings import Reason
 from .semantic.guard import mistakes
 from .semantic.model import Model
 from .semantic.physical import Clock
 from .semantic.service import Service
+from .semantic.source import Session
 from .semantic.syntax import columns_in, conditions_of, function_name
 from .semantic.timeline import DAY
 from .sql_text import DEFAULT_DATABASE, bound_rows, read_statement, referenced_tables
@@ -147,7 +149,9 @@ class Checked:
     """SQL that may run: the text to send, its LIMIT, and the names of its columns."""
 
     model: Model
-    bound: Bound
+    session: Session
+    single: bool
+    distinct: bool
     statement: str
     row_limit: int
     columns: tuple[str, ...]
@@ -218,7 +222,8 @@ def check(query: str, pinot: SqlClient, service: Service) -> Checked:
     problems = _problems(select)
     if problems:
         raise Refusal([Reason("INVALID_REQUEST", item) for item in problems], _FIX)
-    bound = service.session(model.id).bound
+    session = service.session(model.id)
+    bound = session.bound
     if bound.problem:
         raise _refuse(
             "STALE_MODEL",
@@ -240,7 +245,18 @@ def check(query: str, pinot: SqlClient, service: Service) -> Checked:
             [Reason("INVALID_REQUEST", item) for item in wrong[:_MOST_PROBLEMS]],
             f"{_FIX} Or use query_metrics with dataset {model.id}.",
         )
-    return Checked(model, bound, statement, bounded.row_limit, _output_names(select))
+    distinct = any(
+        call_name(call) == "DISTINCTCOUNT" for call in select.find_all(exp.Anonymous)
+    )
+    return Checked(
+        model,
+        session,
+        returns_one_row(select),
+        distinct,
+        statement,
+        bounded.row_limit,
+        _output_names(select),
+    )
 
 
 def _model_of(tables: set[str], pinot: SqlClient, service: Service) -> Model:

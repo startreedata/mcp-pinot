@@ -285,6 +285,27 @@ def test_sync_replaces_only_a_lock(
 # Drift.
 
 
+def test_count_only_model_detects_a_dropped_count_tree(command, pinot, models, lock):
+    model = events_model(
+        dataset={"table": "events"},
+        dimensions=[],
+        measures=[{"id": "rows_seen", "aggregation": "count"}],
+        metrics=[
+            {"id": "total", "measure": "rows_seen", "description": "Event count."}
+        ],
+        verified_queries=[],
+        rules=[],
+    )
+    write(models / "events.json", model)
+    config = pinot.definitions["events"]["offline"]["tableIndexConfig"]
+    config["starTreeIndexConfigs"] = [
+        {"dimensionsSplitOrder": ["city"], "functionColumnPairs": ["COUNT__*"]}
+    ]
+    assert command(pinot, "sync", models, "--lock", lock)[0] == 0
+    config["starTreeIndexConfigs"] = []
+    assert any("star_trees" in str(item) for item in check_drift(models, lock, pinot))
+
+
 def test_drift_ignores_what_the_model_doesnt_rely_on(
     command: Command, pinot: FakePinot, models: Path, lock: Path
 ) -> None:
@@ -361,12 +382,11 @@ def test_drift_shows_each_change_that_matters(
     edited(pinot, changes)
     code, out, _ = command(pinot, "drift", models, "--lock", lock)
     assert code == 1
+    model = "events (approved)"
     assert out.splitlines() == [
-        "events (approved): columns.amount.type: was LONG, is now DOUBLE",
-        "events (approved): columns.country.indexes.realtime: was "
-        '["inverted"], is now []',
-        f"events (approved): star_trees.offline: was {tree('SUM')}, is now "
-        f"{tree('MAX')}",
+        f"{model}: columns.amount.type: was LONG, is now DOUBLE",
+        f'{model}: columns.country.indexes.realtime: was ["inverted"], is now []',
+        f"{model}: star_trees.offline: was {tree('SUM')}, is now {tree('MAX')}",
         f"3 differences from {lock}",
     ]
     # Once the owner has looked, a new lock takes the changes.
@@ -446,9 +466,9 @@ def test_drift_finds_changed_new_and_removed_models(
     write(models / "events.json", changed)
     code, out, _ = command(pinot, "drift", models, "--lock", lock)
     assert code == 1
+    changed = "events (approved): the model changed since the lock was written"
     assert out.splitlines() == [
-        "events (approved): the model changed since the lock was written: version "
-        "1.0.0 is now 1.1.0",
+        f"{changed}: version 1.0.0 is now 1.1.0",
         "other (draft): is not in the lock",
         f"2 differences from {lock}",
     ]

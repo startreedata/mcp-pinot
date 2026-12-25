@@ -38,7 +38,6 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool, ToolResult
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, ValidationError
-import requests
 
 from mcp_pinot.agent_answers import (
     CONTRACT,
@@ -58,6 +57,7 @@ from mcp_pinot.semantic.findings import Findings, Reason
 from mcp_pinot.semantic.loader import Loaded
 from mcp_pinot.semantic.results import Result, build, invalid
 from mcp_pinot.semantic.service import UNREACHABLE, Service
+from mcp_pinot.semantic.source import TRANSPORT_TIMEOUTS
 
 logger = logging.getLogger("mcp-pinot")
 
@@ -514,7 +514,7 @@ class AgentProfile:
         try:
             with agent_budget():
                 result: Result = getattr(service, tool)(request)
-        except (TimeoutError, requests.Timeout):
+        except (TimeoutError, *TRANSPORT_TIMEOUTS):
             result = build(
                 "incomplete",
                 Findings(),

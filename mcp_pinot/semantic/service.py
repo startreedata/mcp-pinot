@@ -35,7 +35,7 @@ from .request import (
 )
 from .resolver import listed, shown
 from .results import FollowUp, Result, build, clean, compact
-from .source import CheckFailedError, Session, Source
+from .source import TRANSPORT_TIMEOUTS, CheckFailedError, Session, Source
 from .templates import Template
 from .terms import Word, beyond_the_data, has_cause, words
 from .timeline import format_instant
@@ -520,7 +520,17 @@ class Service:
         if session.is_stale:
             # The table has changed since its definition was read, and what the request
             # needs can still be there. So start once more, in what is left of the time.
-            bound = self._open(entry).bound
+            try:
+                bound = self._open(entry).bound
+            except (TimeoutError, *UNREACHABLE) as error:
+                if not deadlines.is_agent():
+                    raise
+                # The first attempt already sent SQL. Keep its cost and request id.
+                if isinstance(error, (TimeoutError, *TRANSPORT_TIMEOUTS)):
+                    reason = Reason("TIMEOUT", "The model refresh timed out.")
+                else:
+                    reason = Reason("BROKER_UNAVAILABLE", "Pinot is unavailable.")
+                return _failed(session, reason, findings)
             session = replace(session, bound=bound, near=(), is_stale=False)
             result = self._answer(tool, request, work, session)
         return result
@@ -556,6 +566,7 @@ class Service:
             if deadlines.is_agent():
                 limits = {
                     "TIME_RANGE_TOO_LARGE",
+                    "GRAIN_WINDOW_EXCEEDED",
                     "GROUP_BUDGET_EXCEEDED",
                     "SKETCH_STATE_EXCEEDED",
                 }

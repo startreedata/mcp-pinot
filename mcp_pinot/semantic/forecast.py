@@ -158,6 +158,25 @@ def _shape(select: exp.Select, table: Table) -> _Shape:
             shape.pairs.add(_pair(item, shape, table))
     if not shape.pairs:
         raise _Unsupported("the query has no aggregate")
+    if order := select.args.get("order"):
+        # ORDER BY can aggregate a column that isn't in the select list.
+        aliases = {item.alias.lower() for item in select.expressions if item.alias}
+        positions = {str(i) for i in range(1, len(select.expressions) + 1)}
+        for term in order.expressions:
+            key = term.this.unnest()
+            if (
+                isinstance(key, exp.Literal)
+                and not key.is_string
+                and key.name in positions
+            ):
+                continue
+            if (
+                isinstance(key, exp.Column)
+                and not key.table
+                and (key.name in grouped or key.name.lower() in aliases)
+            ):
+                continue
+            shape.pairs.add(_pair(key, shape, table))
     where = select.args.get("where")
     bounds: dict[str, list[type[exp.Expr]]] = {}
     for leaf in _leaves(where.this) if where else ():

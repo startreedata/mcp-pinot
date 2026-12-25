@@ -56,6 +56,15 @@ def test_offline_star_tree_is_class_a() -> None:
     }
 
 
+def test_order_by_also_needs_its_aggregates_in_the_tree() -> None:
+    sql = "SELECT city, COUNT(*) AS n FROM t GROUP BY city ORDER BY "
+    table = _table()
+    assert predict(sql + "n DESC, 1, city, SUM(amount)", table)["class"] == "A"
+    result = predict(sql + "SUM(age) DESC", table)
+    assert result["class"] == "C"
+    assert any("SUM__age" in why for why in result["star_tree"]["why_not"])
+
+
 def test_time_range_needs_a_dictionary_and_can_only_drop_a_range_predicate():
     config = {"segmentsConfig": {"timeColumnName": "ts"}}
     table = _table(**config)

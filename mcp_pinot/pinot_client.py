@@ -625,6 +625,15 @@ class PinotClient:
                 # Pinot 1.6 and later refuse options written in the SQL itself.
                 "sqlOptionsMode=REJECT",
             ]
+            if deadlines.is_agent():
+                # Use the same engine settings as the semantic broker probe.
+                options.extend(
+                    [
+                        "useApproximateFunction=false",
+                        "enableMaterializedViewRewrite=false",
+                        "ignoreMissingSegments=false",
+                    ]
+                )
             if mixes_up_groups(bounded.select):
                 # This turns off the merge that does it.
                 options.append("sortAggregateLimitThreshold=1")
@@ -841,22 +850,26 @@ class PinotClient:
                         "Pinot returned malformed query execution evidence."
                     )
                 statistics[key] = value
+        # The agent contract withholds rows when the broker reports actual
+        # loss, even for a key-ordered group or a successful short page.
+        agent = deadlines.is_agent()
+        missed = agent and bool(native.query_statistics.get("numSegmentsPrunedInvalid"))
         trimming = None if multi_stage else group_trimming(bounded.select)
         if native.query_statistics.get("groupsTrimmed") is True and (
-            multi_stage or trimming
+            multi_stage or trimming or agent
         ):
             trimming = "reported"
         return QueryExecutionResult(
             columns=native.columns,
             rows=[dict(zip(native.columns, row, strict=True)) for row in native.rows],
             metadata=QueryExecutionMetadata(
-                completeness=metadata.completeness,
+                completeness="partial" if missed else metadata.completeness,
                 request_id=request_id,
                 native_query_id=metadata.native_query_id,
                 query_sha256=metadata.query_sha256,
                 servers_queried=metadata.servers_queried,
                 servers_responded=metadata.servers_responded,
-                partial_result=metadata.partial_result,
+                partial_result=True if missed else metadata.partial_result,
                 execution_limit_reached=metadata.execution_limit_reached,
                 execution_limit_flags=metadata.execution_limit_flags,
                 early_termination_reasons=safe_reasons,

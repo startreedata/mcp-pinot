@@ -96,7 +96,8 @@ models[]                             sorted by id, then status
 ```
 
 A column is used if a dimension, a measure, the time, a bucket column or the SQL of
-a verified query reads it. Index names are `inverted`, `range`, `bloom_filter`, `json`,
+a verified query reads it. For a count measure, the lock includes trees with a
+`COUNT__*` pair even if the model names none of their dimensions. Index names are `inverted`, `range`, `bloom_filter`, `json`,
 `sorted` and `no_dictionary` from `tableIndexConfig`, plus the index types of the field
 config in lower case. Each part of a hybrid table has its own list, so an index dropped
 from one part is a drift. A star-tree's aggregations come from `functionColumnPairs`

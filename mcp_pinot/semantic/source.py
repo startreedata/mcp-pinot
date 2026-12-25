@@ -17,6 +17,8 @@ import time as clock
 from typing import Any
 from uuid import uuid4
 
+import httpx
+import httpx2
 import requests
 
 from ..pinot_client import BeforeSubmission
@@ -39,6 +41,7 @@ from .windows import Coverage, cover
 
 # How long one call may take. Hosts give up after a minute or less.
 CALL_SECONDS = 45
+TRANSPORT_TIMEOUTS = (requests.Timeout, httpx.TimeoutException, httpx2.TimeoutException)
 # The most values that are listed to compare a misspelt one with.
 _LISTED = 10_000
 # How many values one query asks for, and how many with the same start are compared.
@@ -200,7 +203,7 @@ class Session:
                     raise
                 reason = Reason("TIMEOUT", "The call expired before submission.")
                 return Answer(sql, "", (), (), (), reason, {})
-            except requests.Timeout:
+            except TRANSPORT_TIMEOUTS:
                 if not budget:
                     raise
                 reason = Reason("TIMEOUT", "Pinot did not answer before the timeout.")
@@ -514,7 +517,7 @@ class Session:
         newest, both = map(_count, row)
         return newest, both - newest
 
-    def broker_rules(self) -> BrokerRules:
+    def broker_rules(self, *, check_distinct: bool = False) -> BrokerRules:
         """Find out whether the broker would lower a LIMIT or replace an aggregate.
 
         Its answers say neither, so without this, none of them could count as whole.
@@ -530,7 +533,7 @@ class Session:
                 for measure in bound.measures.values()
                 if measure.spec.aggregation == "distinct_count" and measure.column
             ]
-            if any(map(_counts_distinct, bound.templates.values())):
+            if check_distinct or any(map(_counts_distinct, bound.templates.values())):
                 counted.append(column.name)
             items = [quote(column.name), "COUNT(*)"]
             items += [f"DISTINCTCOUNT({quote(name)})" for name in counted[:1]]
@@ -555,11 +558,12 @@ class Session:
             swapped = any(re.search(r"distinctCount\w+\(", step) for step in plan)
             return BrokerRules(int(limits[-1]), not swapped)
 
-        rules = self._common(
-            "the settings of the broker", self.source.rules, bound.model.id, load
-        )
+        # SQL can ask for a distinct count even if the model has none. A
+        # cached LIMIT-only probe cannot attest to aggregate rewrites.
+        key = bound.model.id + (":distinct" if check_distinct else "")
+        rules = self._common("the settings of the broker", self.source.rules, key, load)
         if not rules.is_known:
-            self.source.rules.drop(bound.model.id)
+            self.source.rules.drop(key)
         return rules
 
     def counts(self, columns: Sequence[Column], conditions: Sequence[str]) -> Counts:

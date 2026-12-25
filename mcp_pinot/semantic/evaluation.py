@@ -8,7 +8,7 @@ docs/semantic-evaluation.md.
 """
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 import hashlib
 import json
@@ -274,14 +274,36 @@ def _row_problems(
                 found.append(f"row {at} is {_show(other)}, expected {_show(one)}")
         found += [f"extra row {_show(row)}" for row in rows[len(want) :]]
         return found + [f"missing row {_show(row)}" for row in want[len(rows) :]]
-    left = [*rows]
-    for one in want:
-        at = next((n for n, r in enumerate(left) if _same_row(one, r, tolerance)), -1)
-        if at < 0:
+    # Match by index so that duplicate rows remain distinct.
+    free = dict.fromkeys(range(len(rows)))
+    owner: dict[int, int] = {}
+
+    def match(start: int) -> bool:
+        """Find a free row, moving earlier matches if their tolerances overlap."""
+        pending = deque([start])
+        previous: dict[int, tuple[int, int]] = {}
+        while pending and free:
+            current = pending.popleft()
+            row = want[current]
+            choices = (i for i in free if _same_row(row, rows[i], tolerance))
+            if (at := next(choices, None)) is not None:
+                del free[at]
+                owner[at] = current
+                # Walk back to the new expectation, assigning each displaced row.
+                while current != start:
+                    current, at = previous[current]
+                    owner[at] = current
+                return True
+            for at, other in owner.items():
+                if other not in previous and _same_row(row, rows[at], tolerance):
+                    previous[other] = (current, at)
+                    pending.append(other)
+        return False
+
+    for index, one in enumerate(want):
+        if not match(index):
             found.append(f"missing row {_show(one)}")
-        else:
-            del left[at]
-    return found + [f"extra row {_show(row)}" for row in left]
+    return found + [f"extra row {_show(rows[at])}" for at in free]
 
 
 def _codes(content: Mapping[str, Any], path: str, key: str) -> list[str]:

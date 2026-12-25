@@ -335,6 +335,9 @@ def _entry(model: Model, table: Table, payload: Mapping[str, Any]) -> dict[str, 
             },
         }
     used = {name for name, facts in columns.items() if facts is not None}
+    # COUNT(*) can use a tree even if the model names none of its dimensions.
+    if any(item.aggregation == "count" for item in model.measures):
+        used.add("*")
     times = {
         own
         for config in configs

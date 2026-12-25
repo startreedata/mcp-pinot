@@ -22,10 +22,6 @@ from time import monotonic
 from typing import Any, Literal, get_args
 from uuid import uuid4
 
-import httpx
-import httpx2
-import requests
-
 from .agent_sql import Checked, Refusal, SqlClient, check
 from .models import QueryExecutionResult, QueryVerdict, ReadQueryOptions
 from .observability import query_request_id
@@ -44,6 +40,7 @@ from .semantic.results import (
     table,
 )
 from .semantic.service import DESCRIBE, LOOKUP, QUERY, UNREACHABLE, VERIFIED, Service
+from .semantic.source import TRANSPORT_TIMEOUTS, CheckFailedError
 from .verdict import judge_page
 
 CONTRACT = "psm.result/v1"
@@ -166,7 +163,6 @@ _FROM_QUERY: Mapping[str, str] = {
     "OFFSET_IGNORED": "INVALID_REQUEST",
     "GROUP_TRIMMING": "NUM_GROUPS_LIMIT_REACHED",
 }
-_TIMEOUTS = (requests.Timeout, httpx.TimeoutException, httpx2.TimeoutException)
 _REFUSED = {"INVALID_REQUEST", "ACCESS_DENIED", "TABLE_DISABLED"}
 _SAFE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
@@ -331,6 +327,7 @@ def _is_cut(content: Mapping[str, Any]) -> bool:
 # From governed SQL.
 
 
+@deadlines.agent_budget()
 def sql_answer(
     query: str,
     pinot: SqlClient,
@@ -344,8 +341,7 @@ def sql_answer(
     at most ``SQL_MS`` of it, or the ``timeout_ms`` of the model if that is less. The
     budget of ``semantic.deadlines``, if the call has one, and ``remaining_ms``, which
     says how much time the caller has left, can lower these. Rows that arrive after the
-    time are not used. Reading the definition of a table that isn't known yet can take
-    longer than the budget, because the controller has a time limit of its own.
+    time are not used. Probes and the answer share the same deadline.
     """
     started, budget = monotonic(), deadlines.current()
 
@@ -361,12 +357,69 @@ def sql_answer(
         checked = check(query, pinot, service)
     except Refusal as refusal:
         return _stopped(TOOL, TIER, "refused", refusal.reasons, refusal.next_step)
-    except (*_TIMEOUTS, TimeoutError):
+    except (*TRANSPORT_TIMEOUTS, TimeoutError):
         return _stopped(TOOL, TIER, "incomplete", [Reason("TIMEOUT", _WHY["TIMEOUT"])])
     except UNREACHABLE:
         said = "The definition of the table can't be read now."
         reason = Reason("BROKER_UNAVAILABLE", said)
         return _stopped(TOOL, TIER, "incomplete", [reason])
+    try:
+        answer = _submit(checked, pinot, room)
+    except CheckFailedError as error:
+        answer = _stopped(TOOL, TIER, "incomplete", [error.reason])
+    except (*TRANSPORT_TIMEOUTS, TimeoutError):
+        answer = _stopped(
+            TOOL, TIER, "incomplete", [Reason("TIMEOUT", _WHY["TIMEOUT"])]
+        )
+    except UNREACHABLE:
+        reason = Reason(
+            "BROKER_UNAVAILABLE", "Pinot could not verify the query limits."
+        )
+        answer = _stopped(TOOL, TIER, "incomplete", [reason])
+    if probes := checked.session.ran:
+        cost = answer.setdefault("cost", {})
+        cost["answer_query_sent"] = answer["executed"]
+        cost["queries"] = len(probes) + int(answer["executed"])
+        for name in ("docs_scanned", "time_ms"):
+            cost[name] = cost.get(name, 0) + sum(p.cost.get(name, 0) for p in probes)
+        answer["executed"] = True
+    return answer
+
+
+def _submit(
+    checked: Checked, pinot: SqlClient, room: Callable[[], float]
+) -> dict[str, Any]:
+    # A successful page shorter than the written LIMIT may still be capped.
+    if not checked.single or checked.distinct:
+        rules = checked.session.broker_rules(check_distinct=checked.distinct)
+        if not rules.is_known:
+            reason = Reason(
+                "UNVERIFIABLE_RESPONSE", "Pinot did not report its effective limits."
+            )
+            return _stopped(TOOL, TIER, "incomplete", [reason])
+        if not checked.single and checked.row_limit > rules.rows:
+            reason = Reason(
+                "RESOURCE_LIMIT_REACHED",
+                f"The broker allows at most {rules.rows} rows.",
+                rules.rows,
+                checked.row_limit,
+            )
+            return _stopped(
+                TOOL, TIER, "refused", [reason], "Lower LIMIT or narrow the query."
+            )
+        if checked.distinct and not rules.exact_distinct:
+            reason = Reason(
+                "EXACTNESS_UNAVAILABLE",
+                "The broker rewrites distinct counts to estimates.",
+            )
+            return _stopped(
+                TOOL,
+                TIER,
+                "refused",
+                [reason],
+                "Use a metric with explicit approximation.",
+            )
+    budget = deadlines.current()
     cap = min(SQL_MS, checked.model.policy.timeout_ms)
     if budget is not None:
         cap = min(cap, budget.statement_ms)
@@ -394,7 +447,7 @@ def sql_answer(
     except BeforeSubmission:
         reason = Reason("TIMEOUT", "The call expired before SQL submission.")
         return _stopped(TOOL, TIER, "incomplete", [reason])
-    except _TIMEOUTS:
+    except TRANSPORT_TIMEOUTS:
         reason = Reason("TIMEOUT", _WHY["TIMEOUT"])
         return _stopped(TOOL, TIER, "incomplete", [reason], executed=True)
     except UNREACHABLE:

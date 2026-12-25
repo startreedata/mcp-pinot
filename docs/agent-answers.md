@@ -102,11 +102,17 @@ the rows it shows, and the structured content has all of them.
 - `read_query: refuse` refuses. The other rules of the model that `read_query` checks
   for `read_query: check` apply here for `allow` too.
 
+For a multi-row request the server checks the broker's effective row limit before
+running the SQL. It refuses a larger limit. For a distinct count it also checks
+whether Pinot would substitute an estimate. An unknown plan withholds the answer.
+The checks share the query deadline. A cached probe can be reused for up to 60 seconds.
+
 The SQL that runs is the SQL that was checked, without comments, on the single-stage
 engine. Its columns have to be the ones that it names. Rows are only shown if Pinot says
 that the query finished (`completeness` is `complete`), no groups can have been
-dropped, and the verdict from `verdict.py` is complete or truncated. A result that is as
-long as its `LIMIT` is `truncated`, because more rows can exist. Everything else is
+dropped, Pinot reports no invalid segments skipped, and the verdict from
+`verdict.py` is complete or truncated. A multi-row query that fills its
+`LIMIT` is `truncated`, because more rows can exist. Everything else is
 `incomplete`, with no rows. Pinot's own error text is never passed on, only its error
 numbers.
 

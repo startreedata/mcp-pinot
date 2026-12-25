@@ -214,6 +214,25 @@ def test_rows_in_another_order_only_match_if_the_order_is_free():
     assert problems_of(expected(rows, ordered=False), extra) == ['extra row ["A", 1]']
 
 
+def test_unordered_rows_can_reassign_an_earlier_match_within_tolerance():
+    want = expected([[1.0], [2.0]], tolerance=0.5, ordered=False)
+    assert problems_of(want, table([[1.5], [0.5]])) == []
+    assert problems_of(want, table([[0.5], [1.5]])) == []
+    assert problems_of(want, table([[0.5], [0.5]])) == [
+        "missing row [2.0]",
+        "extra row [0.5]",
+    ]
+
+
+def test_unordered_duplicates_still_need_distinct_matches_of_the_right_type():
+    want = expected([[1.0], [1], [1]], ordered=False)
+    assert problems_of(want, table([[1], [1], [1.0]])) == []
+    assert problems_of(want, table([[1], [1.0], [1.0]])) == [
+        "missing row [1]",
+        "extra row [1.0]",
+    ]
+
+
 def test_columns_that_differ_or_are_in_another_order_fail():
     found = problems_of(expected([[1, 2]], ["a", "c"]), table([[1, 2]]))
     assert found == ['columns are ["a", "b"], expected ["a", "c"]']

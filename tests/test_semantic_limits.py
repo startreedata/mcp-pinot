@@ -5,6 +5,8 @@ from dataclasses import replace
 from threading import Event, Thread
 import time
 
+import httpx
+import httpx2
 import pytest
 import requests
 from semantic_pinot import FakePinot, events, events_model, events_table, serve
@@ -123,14 +125,20 @@ def test_a_late_answer_is_judged_by_the_timeout_that_was_sent(clock):
 
 
 @pytest.mark.parametrize(
-    "error, sent", [(requests.Timeout, True), (BeforeSubmission, False)]
+    "error, sent",
+    [
+        (requests.Timeout, True),
+        (httpx.ReadTimeout, True),
+        (httpx2.ReadTimeout, True),
+        (BeforeSubmission, False),
+    ],
 )
 def test_transport_timeout_discards_rows_and_tracks_submission(error, sent):
     pinot, service = start()
 
     def late(sql, payload):
         if 'AS "n"' in sql:
-            raise error()
+            raise error("late")
 
     pinot.tamper = late
     content = run(service)
@@ -188,6 +196,26 @@ def test_a_new_start_after_a_stale_model_gets_what_is_left(clock):
     assert content["status"] == "complete"
 
 
+@pytest.mark.parametrize(
+    "error, code",
+    [(requests.Timeout, "TIMEOUT"), (requests.ConnectionError, "BROKER_UNAVAILABLE")],
+)
+def test_failed_stale_model_refresh_keeps_the_queries_already_sent(error, code):
+    pinot, service = start()
+
+    def change(sql, payload):
+        if 'AS "n"' in sql:
+            payload["exceptions"] = STALE
+            pinot.definitions["events"] = error()
+
+    pinot.tamper = change
+    content = run(service)
+    assert content["incomplete"]["code"] == code
+    assert content["cost"]["queries"] == len(pinot.queries)
+    assert content["cost"]["answer_query_sent"] is True
+    assert content["provenance"]["request_id"] == pinot.queries[-1].request_id
+
+
 # Cost.
 
 
@@ -236,6 +264,23 @@ def test_cost_evidence_is_for_agent_calls_and_claims_no_index():
     pinot, service = start()
     pinot.tamper = lambda sql, payload: payload.update(totalDocs=100_000)
     assert run(service)["cost"]["evidence"]["class"] == "small"
+
+
+def test_a_grain_specific_time_limit_is_class_d():
+    _, service = start()
+    request = QueryRequest.model_validate(
+        {
+            "dataset": "events",
+            "metrics": ["event_count"],
+            "time": {"last": 15, "unit": "day", "grain": "hour"},
+        }
+    )
+    with deadlines.agent_budget():
+        content = service.query_metrics(request).content
+    assert content["cost"]["prediction"] == {
+        "class": "D",
+        "limit": "GRAIN_WINDOW_EXCEEDED",
+    }
 
 
 # SQL of an owner.

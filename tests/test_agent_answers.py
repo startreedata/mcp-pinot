@@ -24,11 +24,13 @@ from mcp_pinot.agent_answers import (
     sql_answer,
 )
 from mcp_pinot.models import QueryExecutionMetadata, QueryExecutionResult
-from mcp_pinot.pinot_client import PinotBrokerQueryError
+from mcp_pinot.pinot_client import PinotBrokerQueryError, PinotClient
+from mcp_pinot.semantic.deadlines import agent_budget
 from mcp_pinot.semantic.findings import Choice, Findings
 from mcp_pinot.semantic.request import FindRequest
 from mcp_pinot.semantic.results import CONTRACT as LEGACY_CONTRACT
 from mcp_pinot.semantic.results import Result, build
+from mcp_pinot.sql_text import bound_rows
 
 SINCE = ms("2026-11-01")
 # The conditions that the events model asks for: a closed range of time, and no bots.
@@ -109,7 +111,9 @@ class Client:
 
 def write(sql: str) -> str:
     """Fill in the usual conditions of a template."""
-    return sql.format(range=RANGE, bots=BOTS, since=SINCE, wide=SINCE + 93 * DAY)
+    return sql.format_map(
+        {"range": RANGE, "bots": BOTS, "since": SINCE, "wide": SINCE + 93 * DAY}
+    )
 
 
 def ask(
@@ -159,6 +163,79 @@ def has_no_rows(answer: dict[str, Any]) -> bool:
 
 
 # Governed SQL.
+
+
+class ProjectedClient(Client):
+    """Keep the real client's projection of native broker statistics."""
+
+    def execute_query_with_metadata(self, query, **options):
+        self.calls.append({"query": query})
+        request_id = options["request_id"]
+        native = self.pinot.run_generated_query(
+            query, table="events", options=[], timeout_ms=1000, request_id=request_id
+        )
+        return PinotClient._project_native_result(
+            native, request_id, bound_rows(query, options["max_rows"]), False
+        )
+
+
+GROUPS = (
+    "SELECT city, COUNT(*) AS n FROM events WHERE {range} AND {bots} "
+    "GROUP BY city ORDER BY city LIMIT 100"
+)
+
+
+def from_native(pinot):
+    client = ProjectedClient(pinot, execution([]))
+    with agent_budget():
+        answer = sql_answer(write(GROUPS), client, serve(pinot, events_model()))
+    return answer, client.calls
+
+
+def test_governed_sql_detects_a_silently_reduced_broker_limit():
+    pinot = events_pinot()
+    reference, _ = from_native(pinot)
+    assert reference["status"] == "complete" and len(reference["rows"]) > 1
+    pinot.lowers_limit_to = 1
+    answer, sent = from_native(pinot)
+    assert answer["status"] == "refused" and has_no_rows(answer)
+    assert answer["reasons"][0]["code"] == "RESOURCE_LIMIT_REACHED"
+    assert answer["reasons"][0]["limit"] == 1
+    assert not sent and answer["executed"]  # Only the EXPLAIN ran.
+
+
+@pytest.mark.parametrize(
+    "change", [{"numSegmentsPrunedInvalid": 2}, {"groupsTrimmed": True}]
+)
+def test_governed_sql_withholds_rows_when_pinot_reports_loss(change):
+    pinot = events_pinot()
+
+    def tamper(sql, payload):
+        if not sql.startswith("EXPLAIN"):
+            payload.update(change)
+
+    pinot.tamper = tamper
+    answer, sent = from_native(pinot)
+    assert sent and answer["executed"]
+    assert answer["status"] == "incomplete" and has_no_rows(answer)
+
+
+@pytest.mark.parametrize("distinct", ["COUNT(DISTINCT city)", "DISTINCTCOUNT(city)"])
+def test_governed_sql_rejects_a_distinct_count_that_pinot_would_estimate(distinct):
+    pinot = events_pinot()
+
+    def tamper(sql, payload):
+        if sql.startswith("EXPLAIN") and "DISTINCTCOUNT(" in sql:
+            payload["resultTable"]["rows"].append(["distinctCountSmartHLL(ts)", 3, 2])
+
+    pinot.tamper = tamper
+    statement = GOOD.replace("SUM(amount)", distinct).replace(
+        " LIMIT", " AND city IS NOT NULL LIMIT"
+    )
+    answer, client = ask(statement, pinot=pinot)
+    assert answer["status"] == "refused" and has_no_rows(answer)
+    assert answer["reasons"][0]["code"] == "EXACTNESS_UNAVAILABLE"
+    assert not client.calls
 
 
 def test_checked_sql_runs_as_written_and_a_finished_query_is_complete() -> None:

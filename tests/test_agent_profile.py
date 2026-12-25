@@ -369,7 +369,8 @@ def test_a_policy_file_names_principals(tmp_path: Any) -> None:
     # Others get nothing, and the local process keeps semantic access only.
     assert policy.default is None and policy.local == Grant()
     assert load_policy("default", {"events"}) == Policy()
-    assert load_policy(write(tmp_path, {"local": None}), ()).local is None
+    without_local = load_policy(write(tmp_path, {"local": None}), ())
+    assert without_local.local is None
 
 
 @pytest.mark.parametrize(
@@ -396,7 +397,8 @@ def test_a_policy_that_cant_be_kept_stops_the_server(
 
 def test_a_tenant_in_a_principals_name_is_only_a_name(tmp_path: Any) -> None:
     content = {"principals": {"sub:tenant-reports": {"datasets": ["events"]}}}
-    assert load_policy(write(tmp_path, content), {"events"}).principals
+    policy = load_policy(write(tmp_path, content), {"events"})
+    assert policy.principals == {"sub:tenant-reports": Grant(frozenset({"events"}))}
 
 
 # The log.

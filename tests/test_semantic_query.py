@@ -1229,16 +1229,18 @@ def test_groups_are_not_counted_if_there_can_not_be_too_many():
     assert not any(STATEMENTS["number of groups"] in q.sql for q in pinot.queries)
 
 
-def ask_for_users_by_city(room, name="active_users", tags=None, **model):
-    """Ask for 100 users in 10 cities. With ``tags``, an event is in so many on average.
+KNOWN_USERS = {"id": "known_users", "measure": "users_exact", "description": "Users."}
 
-    Returns the reply, and how often the cities of each event were counted.
-    """
+
+def serve_users_by_city(room, tags=None):
+    """Serve 100 users in 10 cities. An event is in ``tags`` of them on average."""
     rows = [
         row | {"city": str(i % 10), "user_id": i, "is_bot": False}
         for i, row in enumerate(events(100))
     ]
-    pinot, service = start(rows=rows, policy={"max_sketch_state_bytes": room}, **model)
+    metrics = [*events_model()["metrics"], KNOWN_USERS]
+    policy = {"max_sketch_state_bytes": room}
+    pinot, service = start(rows=rows, policy=policy, metrics=metrics)
     columns = pinot.definitions["events"]["schema"]["dimensionFieldSpecs"]
     city = next(column for column in columns if column["name"] == "city")
     city["singleValueField"] = tags is None
@@ -1248,6 +1250,12 @@ def ask_for_users_by_city(room, name="active_users", tags=None, **model):
             payload["resultTable"]["rows"][0][0] *= tags
 
     pinot.tamper = with_tags
+    return pinot, service
+
+
+def ask_for_users_by_city(room, name="active_users", tags=None):
+    """Return the reply, and how often the cities of each event were counted."""
+    pinot, service = serve_users_by_city(room, tags)
     exact = {"exactness": "exact"} if name == "active_users" else {}
     reply = ask(service, **BY_CITY | {"metrics": name} | exact, dry_run=True)
     return reply, sum("ARRAYLENGTH" in query.sql for query in pinot.queries)
@@ -1290,17 +1298,42 @@ def test_the_groups_of_each_row_are_only_counted_if_it_matters(room, name, statu
     [(16_384, "refused", 0), (32_768, "planned", 1), (44_000, "planned", 0)],
 )
 def test_sketches_and_exact_counts_share_the_memory_limit(room, status, probes):
-    exact = {"id": "identified", "description": "Exact users", "measure": "users_exact"}
-    reply, looks = ask_for_users_by_city(
-        room,
-        ["active_users", "identified"],
-        tags=1.2,
-        metrics=[*events_model()["metrics"], exact],
-    )
+    names = ["active_users", "known_users"]
+    reply, looks = ask_for_users_by_city(room, names, tags=1.2)
     assert (reply["status"], looks) == (status, probes)
     if probes:
         # Ten sketches of 2,800 bytes and 120 memberships of 16 bytes each.
         assert reply["plan"]["memory"] == "up to 29.2 KB of 32 KB allowed"
+
+
+# What ten cities take: their digests, and next to these the users, if each event is in
+# two of the cities, and if it could be in all of them.
+DIGESTS, SOME_USERS, ALL_USERS = 10 * 24_360, 16 * 200, 16 * 1000
+
+
+@pytest.mark.parametrize(
+    ("room", "status", "looks"),
+    [
+        (DIGESTS + ALL_USERS, "planned", 0),
+        (DIGESTS + ALL_USERS - 1, "planned", 1),
+        (DIGESTS + SOME_USERS, "planned", 1),
+        (DIGESTS + SOME_USERS - 1, "refused", 1),
+    ],
+)
+def test_the_groups_of_each_row_also_matter_next_to_a_sketch(room, status, looks):
+    names = ["known_users", "p95_duration"]
+    reply, looked = ask_for_users_by_city(room, names, tags=2)
+    assert (reply["status"], looked) == (status, looks)
+
+
+def test_an_offer_has_room_although_rows_are_in_several_groups():
+    _, service = serve_users_by_city(DIGESTS + SOME_USERS, tags=2)
+    by_hour = {"dimensions": "city", "time": {"range": ALL, "grain": "hour"}}
+    reply = ask(service, metrics=["known_users", "p95_duration"], **by_hour)
+    [call, *_] = reply["follow_ups"]
+    assert "time" in call["arguments"] and call["why"].startswith("The same range")
+    for call in reply["follow_ups"]:
+        assert ask(service, **call["arguments"])["status"] == "complete"
 
 
 def test_memory_is_not_overstated():
@@ -2166,6 +2199,16 @@ def test_a_warning_about_a_part_is_not_about_the_whole(price, values, which):
 def test_the_first_rows_do_not_tell_that_a_column_is_empty(limit, is_warned):
     _, service = orders({"shop": "east"}, {"shop": "west"}, nulls=False)
     reply = ask_orders(service, "sales", ["shop"], limit=limit)
+    assert ("may be no values" in reply.notes()) == is_warned
+
+
+@pytest.mark.parametrize(("price", "is_warned"), [(None, True), (5, False)])
+def test_groups_that_are_left_out_can_tell_that_a_column_is_not_empty(price, is_warned):
+    _, service = orders({"shop": "east"}, {"shop": "west", "price": price}, nulls=False)
+    zero = {"having": {"metric": "sales", "op": "eq", "value": 0}}
+    reply = ask_orders(service, "sales", ["shop"], **zero)
+    assert reply["status"] == "complete" and ["east", 0] in reply["rows"]
+    assert all(value == 0 for _, value in reply["rows"])
     assert ("may be no values" in reply.notes()) == is_warned
 
 

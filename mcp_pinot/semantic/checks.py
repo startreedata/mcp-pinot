@@ -629,7 +629,8 @@ def _misread(metric: Metric, value: float) -> str:
 def _ranges(session: Session, grain: Grain | None) -> list[TimeSpec]:
     """Choose a short range that the policy allows for a grain, and the longest one.
 
-    There is none if the policy allows less than the grain itself.
+    There is none if the policy allows less than the grain itself. If the table has no
+    whole day yet, the longest one starts with its first row.
     """
     time, policy = session.bound.time, session.bound.model.policy
     if time is None:
@@ -639,13 +640,19 @@ def _ranges(session: Session, grain: Grain | None) -> list[TimeSpec]:
     least = max(lengths[grain] if grain else 0, time.unit)
     names: tuple[Grain, ...] = ("hour", "day", "week", "month")
     units = [name for name in names if least <= lengths[name] <= longest]
-    ranges = []
+    coverage = session.coverage()
+    ranges: list[dict[str, object]] = []
     if units:
         short = "day" if grain is None and "day" in units else units[0]
-        unit, length = ("day", DAY) if longest >= DAY else ("hour", HOUR)
-        count = min(longest // length, _MOST_UNITS)
+        unit: Grain = "day" if longest >= DAY else "hour"
+        count = min(longest // GRAIN_MS[unit], _MOST_UNITS)
         ranges = [{"last": 1, "unit": short}, {"last": count, "unit": unit}]
-    elif (grain is None or least <= longest) and (coverage := session.coverage()):
+        if coverage and coverage.earliest is not None:
+            began = coverage.earliest - coverage.earliest % time.unit
+            whole = bucket_start(coverage.through, unit, time.zone)
+            if whole <= began < coverage.through:
+                ranges[1] = {"start": format_instant(began)}
+    elif (grain is None or least <= longest) and coverage:
         # The policy allows less than an hour.
         ends = coverage.through - longest, coverage.through
         first, last = (format_instant(end - end % time.unit) for end in ends)
@@ -726,10 +733,17 @@ def _run(service: Service, query: VerifiedQuery, model: Model) -> Iterator[Findi
     # A few values that don't go together may well find nothing.
     if len(needed) > 1 or any(item.type for item in needed):
         return
-    if all(map(_is_empty, results)):
+    if all(map(_is_empty, results)) and _has_complete_rows(session):
         time_text = results[-1].content.get("time", {}).get("text", "")
         where = f" in {time_text}" if time_text else ""
         yield Finding(place, f"it finds nothing{where}", is_error=False)
+
+
+def _has_complete_rows(session: Session) -> bool:
+    """Tell whether a query can find a row, which none does before its time counts."""
+    coverage = session.coverage()
+    first = coverage.earliest if coverage else None
+    return coverage is None or first is None or first < coverage.through
 
 
 def _is_empty(result: Result) -> bool:

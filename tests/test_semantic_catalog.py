@@ -1674,6 +1674,31 @@ def test_a_label_like_the_default_also_stands_for_older_rows_without_a_value(
     assert (answer["rows"][0][1] == "exact") == bool(exist)
 
 
+@pytest.mark.parametrize(
+    ("asked", "wanted", "exist"),
+    [
+        ("Unknown", [["exact", "Unknown", 3]], 1),
+        ("UNKNOWN", [["other spelling", "Unknown", 3]], 1),
+        # This is what Pinot stores for a missing value, so no row has it as a value.
+        (
+            "unknown",
+            [
+                ["other spelling", "Unknown", 3],
+                ["not found", None, None],
+                ["similar", "Unknown", 3],
+            ],
+            0,
+        ),
+    ],
+)
+def test_a_value_that_is_written_almost_like_the_default_exists(asked, wanted, exist):
+    rows = [*[{"name": "Unknown"}] * 3, {"name": None}]
+    columns = {"name": {"dataType": "STRING", "defaultNullValue": "unknown"}}
+    answer = look(small(rows, columns=columns), "name", values=[asked])
+    assert answer["rows"] == [[asked, *line] for line in wanted]
+    assert answer["verdict"] == f"COMPLETE. {exist} of 1 values exist."
+
+
 def test_it_is_said_if_older_rows_were_not_checked_for_a_missing_value():
     service = small([{"name": "Rome"}])
 

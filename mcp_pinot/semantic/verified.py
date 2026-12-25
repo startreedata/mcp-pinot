@@ -45,16 +45,17 @@ from .syntax import (
     handles_nonfinite,
     is_call,
     leaves_out,
+    literal_value,
     takes_values,
 )
-from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Template
+from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Template, slot_of
 from .terms import closest
 from .windows import describe
 
 type Given = Mapping[str, tuple[int, ParameterValue]]
 
-# Aggregates that return one of the stored values, which may be the default.
-_ONE_OF_THEM = {
+# These return one of the stored values, which may be the default.
+_ONE_OF_THEM = KEEPS_LEAST | {
     "MIN",
     "MAX",
     "MINLONG",
@@ -62,6 +63,8 @@ _ONE_OF_THEM = {
     "MODE",
     "FIRSTWITHTIME",
     "LASTWITHTIME",
+    "GREATEST",
+    "LEAST",
 }
 _ESTIMATES = re.compile(
     r"HLL|SKETCH|SMART|TDIGEST|KLL|(COUNT|RAW)ULL|PERCENTILE(RAW)?EST"
@@ -73,6 +76,9 @@ _NO_NUMBER_FOR_NOTHING = re.compile(
     r"(MIN|MAX|AVG|MODE|PERCENTILE(TDIGEST)?|(STDDEV|COVAR|VAR)POP)\d*"
 )
 _DIVIDES = {"DIV", "DIVIDE", "INTDIV"}
+# These have no number for 0 in the argument at this place.
+_NOT_FOR_0 = dict.fromkeys(_DIVIDES | {"MOD"}, 1)
+_NOT_FOR_0 |= dict.fromkeys(("LN", "LOG", "LOG2", "LOG10"), 0)
 
 
 def find(
@@ -234,7 +240,7 @@ class _Output:
     def _is_missing(self, value: Any, kind: str, row: Sequence[Any]) -> bool:
         try:
             # Pinot writes a decimal, NaN and Infinity as text.
-            proofs = [float(row[place]) for place in self.evidence]
+            proofs = [float(row[place] or 0) for place in self.evidence]
         except (TypeError, ValueError):
             raise CheckFailedError(UNREADABLE) from None
         if not all(proof and isfinite(proof) for proof in proofs):
@@ -484,6 +490,7 @@ class _Written:
 
     def _required(self, shown: exp.Expr, part: exp.Expr, proof: str) -> str:
         """Only require evidence for the values used to compute this output."""
+        place = next(part.find_all(exp.Anonymous)).meta["start"]
         while part is not shown and (parent := part.parent) is not None:
             if isinstance(parent, exp.Anonymous) and function_name(parent) in {
                 "COALESCE",
@@ -498,13 +505,8 @@ class _Written:
             elif isinstance(parent, exp.Case):
                 # Let Pinot make the same choice, including the first matching WHEN.
                 # Pinot does not support an aggregate in ELSE, so put the proof in THEN.
-                selected = parent.copy()
-                for index, branch in enumerate(selected.args["ifs"]):
-                    branch.set("true", exp.Literal.number(int(part.index == index)))
-                selected.set(
-                    "default", exp.Literal.number(int(part.arg_key == "default"))
-                )
-                proof = f"CASE WHEN ({selected.sql()}) = 1 THEN {proof} ELSE 1 END"
+                choice = self.template.choice_sql(parent, place)
+                proof = f"CASE WHEN ({choice}) = 1 THEN {proof} ELSE 1 END"
             part = parent
         return proof
 
@@ -537,13 +539,15 @@ class _Written:
         Pinot has NaN or Infinity then, and ROUND, a CAST or a comparison makes a real
         result of it, such as 0.
         """
-        for node in shown.find_all(exp.Div, exp.Anonymous):
+        for node in shown.find_all(exp.Div, exp.Mod, exp.Anonymous):
             divisor = node.args.get("expression")
-            if function_name(node) in _DIVIDES and len(node.expressions) == 2:
-                divisor = node.expressions[1]
+            place = _NOT_FOR_0.get(function_name(node))
+            if place is not None and len(node.expressions) == place + 1:
+                divisor = node.expressions[place]
             if (
                 divisor
                 and any(map(_is_aggregate, divisor.find_all(exp.Anonymous)))
+                and not _is_above_0(divisor.unnest())
                 # INTDIV itself can turn NaN into 0.
                 and (is_call(node, "INTDIV") or not handles_nonfinite(node, shown))
                 and (total := self.template.total_sql(divisor))
@@ -639,16 +643,38 @@ def _is_aggregate(node: exp.Expr) -> bool:
     return isinstance(node, exp.Filter)
 
 
+def _is_above_0(node: exp.Expr) -> bool:
+    """Tell whether something can't be 0, such as GREATEST(x, 1)."""
+    least = map(literal_value, node.expressions)
+    return is_call(node, "GREATEST") and any(
+        isinstance(value, float) and value > 0 for value in least
+    )
+
+
 def _shown_column(shown: exp.Expr) -> str:
     """Name the column that an output shows, also if that is only one of its values."""
     while not isinstance(shown, exp.Column):
         if isinstance(shown, exp.Filter | exp.Paren | exp.Cast):
             shown = shown.this
-        elif shown.expressions and function_name(shown) in _ONE_OF_THEM | KEEPS_LEAST:
-            shown = shown.expressions[0]
+            continue
+        if isinstance(shown, exp.Case):
+            parts = [branch.args["true"] for branch in shown.args["ifs"]]
+            parts += filter(None, [shown.args.get("default")])
+        elif function_name(shown) in _ONE_OF_THEM:
+            # In LEAST(5, x), the column isn't the first argument.
+            parts = shown.expressions
         else:
             return ""
+        parts = [part for part in parts if any(map(_is_stored, part.walk()))]
+        if isinstance(shown, exp.Case) and len({*map(_shown_column, parts)}) != 1:
+            # Each part can have another default, or a number of its own.
+            return ""
+        shown = parts[0] if parts else exp.Null()
     return shown.name.lower()
+
+
+def _is_stored(node: exp.Expr) -> bool:
+    return isinstance(node, exp.Column) and not slot_of(node)
 
 
 def _checked(item: Parameter, text: str) -> Decimal:
@@ -666,4 +692,5 @@ def _checked(item: Parameter, text: str) -> Decimal:
         raise ValueError(
             f"{item.name} is from {low:.15g} to {high:.15g}, not {resolver.shown(text)}"
         )
-    return Decimal(int(value)) if is_whole else value
+    # In a FILTER, Pinot can't compare an INT with 1000.0.
+    return Decimal(int(value)) if value == value.to_integral_value() else value

@@ -97,8 +97,15 @@ def is_instant(value: float) -> bool:
 
 
 def format_instant(instant: int, zone: tzinfo = UTC) -> str:
-    """Write an instant as ISO 8601, with Z for UTC and the offset for other zones."""
-    moment = to_datetime(instant, zone)
+    """Write an instant as ISO 8601, with Z for UTC and the offset for other zones.
+
+    A marker outside of the calendar, such as the largest LONG, stays a number.
+    """
+    try:
+        moment = to_datetime(instant, zone)
+    except OverflowError:
+        # East of UTC, the last hours of 9999 are in a year that has no dates here.
+        return str(instant) if zone is UTC else format_instant(instant)
     text = moment.isoformat(timespec="milliseconds" if instant % SECOND else "seconds")
     return text.removesuffix("+00:00") + "Z" if zone is UTC else text
 

@@ -541,7 +541,8 @@ CHEAPER = '"amount" IS NOT NULL AND "amount" < {{x}}'
         ("integer", 5000, "5000", 5000),
         ("number", 2500.25, "2500.25", 2500.25),
         ("number", " 1e-7 ", "0.0000001", 1e-7),
-        ("number", "5000.0", "5000.0", 5000),
+        # Pinot can't compare an INT with 5000.0 inside a FILTER.
+        ("number", "5000.0", "5000", 5000),
     ],
 )
 def test_a_number_is_written_out_for_the_sql(pinot, kind, said, written, number):
@@ -1147,7 +1148,15 @@ def test_a_column_in_another_case_shows_missing_values_the_same_way(pinot):
 
 
 @pytest.mark.parametrize(
-    "most", ['MAX("level")', 'CAST(MAX("level") AS LONG)', 'COALESCE(MAX("level"), 0)']
+    "most",
+    [
+        'MAX("level")',
+        'CAST(MAX("level") AS LONG)',
+        'COALESCE(MAX("level"), 0)',
+        'MAX(LEAST(5, "level"))',
+        'CASE WHEN COUNT(*) > 5 THEN MAX("level") ELSE 0 END',
+        'CASE WHEN COUNT(*) < 5 THEN NULL ELSE MAX("level") END',
+    ],
 )
 def test_the_most_of_only_missing_values_is_no_value(most):
     rows = [row | {"level": row["platform"] == "web" or None} for row in FEW]
@@ -1405,6 +1414,45 @@ def test_what_the_sql_says_for_no_rows_is_a_value(pinot, call, found):
         ('IFNOTFINITE(DIV(COUNT(*), SUM("amount")), -1) AS "x"', "", []),
         ('DIV(COUNT(*), DIV(COUNT(*), SUM("amount"))) AS "x"', "", ['SUM("amount")']),
         ('ROUND(SUM("amount") / GREATEST(COUNT(*), 1), 1) AS "x"', "", []),
+        # It is what the SQL really divides by. Rounded, that can be 0 instead of 0.4.
+        (
+            'ROUND(COUNT(*) / ROUND_DECIMAL(SUM("amount") / 60.0, 2), 1) AS "x"',
+            by("city"),
+            ['ROUND_DECIMAL(SUM("amount") / 60.0, 2)'],
+        ),
+        (
+            'ROUND(COUNT(*) / CAST(SUM("amount") / 60 AS LONG), 1) AS "x"',
+            by("city"),
+            ['CAST((SUM("amount") / 60) AS BIGINT)'],
+        ),
+        (
+            'ROUND(COUNT(*) / CAST(ABS(SUM("amount")) AS INT), 1) AS "x"',
+            by("city"),
+            ['CAST(ABS(SUM("amount")) AS INT)'],
+        ),
+        (
+            'ROUND(COUNT(*) / (SUM("amount") * -1), 1) AS "x"',
+            by("city"),
+            ['(SUM("amount") * -1)'],
+        ),
+        (
+            'ROUND(COUNT(*) / GREATEST(SUM("amount"), 0), 1) AS "x"',
+            by("city"),
+            ['GREATEST(SUM("amount"), 0)'],
+        ),
+        (
+            'ROUND(COUNT(*) / SQRT(ABS(SUM("amount"))), 1) AS "x"',
+            by("city"),
+            ['SQRT(ABS(SUM("amount")))'],
+        ),
+        (
+            'ROUND(9 / FLOOR(GREATEST(COUNT(*), 1) / 100.0), 1) AS "x"',
+            by("city"),
+            ["FLOOR(GREATEST(COUNT(*), 1) / 100.0)"],
+        ),
+        # These have no number for 0 either.
+        ('ROUND(MOD(9, SUM("amount")), 1) AS "x"', by("city"), ['SUM("amount")']),
+        ('ROUND(LN(SUM("amount")), 1) AS "x"', by("city"), ['SUM("amount")']),
         # A single row has no spread.
         ('ROUND(STDDEV_SAMP("amount"), 1) AS "x"', by("city"), ["COUNT(*) > 1"]),
         ('STDDEV_SAMP("amount") AS "x"', by("city"), []),
@@ -1446,7 +1494,7 @@ def test_a_count_is_only_added_where_the_result_does_not_tell(
     selected, _ = re.split(r'\s+FROM "events"', sql)
     more = selected.removeprefix(f"SELECT {items}")
     assert re.findall(r', (.+?) AS "__pinot_evidence_\d+"', more) == added
-    assert more.count(" AS ") == len(added)
+    assert more.count(' AS "') == len(added)
 
 
 def test_a_compound_divisor_keeps_the_sign_change_inside_it():
@@ -1535,6 +1583,49 @@ def test_only_the_selected_case_result_needs_evidence(pinot):
     assert ask(pinot, checked(select(items, NOWHERE)))["rows"] == [[None, 0]]
 
 
+def _added(pinot, item, **more):
+    """List what the server adds to the select list of a query."""
+    params = [{"name": "x"} | UP_TO_9] if "{{x}}" in item else []
+    query = checked(select(f'{item} AS "it"', 'AND "amount" > 0'), parameters=params)
+    sql = ask(pinot, query, dry_run=True, **more)["plan"]["sql"]
+    added = sql.partition(' AS "it"')[2].partition("FROM ")[0]
+    return re.findall(r', (.+?) AS "__pinot_evidence_\d+"', added)
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        # Pinot has no TEXT, which is what others call this type.
+        "CASE WHEN CAST(COUNT(*) AS STRING) != '0' THEN THIS END",
+        "CASE COUNT(*) WHEN 0 THEN OTHER WHEN {{x}} THEN THIS ELSE OTHER END",
+        "case when COUNT(*) FILTER (WHERE \"city\" NOT IN ('END', 'a THEN b')) > 0 "
+        "then THIS else OTHER end",
+        'CASE WHEN SUM(CASE WHEN "amount" > 5 THEN 1 ELSE 0 END) > 9 THEN THIS '
+        "WHEN COUNT(*) > 5 THEN OTHER ELSE OTHER END",
+    ],
+)
+def test_the_choice_of_a_case_is_copied_as_its_owner_wrote_it(pinot, choice):
+    item = choice.replace("THIS", 'ROUND(MAX("amount"), 1)').replace("OTHER", "5")
+    given = {"x": 9} if "{{x}}" in choice else {}
+    same = choice.replace("THIS", "1").replace("OTHER", "0").replace("{{x}}", "9")
+    assert _added(pinot, item, parameters=given) == [
+        f"CASE WHEN ({same}) = 1 THEN COUNT(*) ELSE 1 END"
+    ]
+
+
+def test_each_case_around_a_result_is_copied(pinot):
+    result = 'CASE WHEN COUNT(*) > 4 THEN ROUND(MAX("amount"), 1) ELSE 5 END'
+    item = (
+        "CASE WHEN COUNT(*) > 1 THEN 1 ELSE 2 END + "
+        f"CASE WHEN COUNT(*) > 3 THEN {result} ELSE 6 END"
+    )
+    assert _added(pinot, item) == [
+        "CASE WHEN (CASE WHEN COUNT(*) > 3 THEN 1 ELSE 0 END) = 1 THEN "
+        "CASE WHEN (CASE WHEN COUNT(*) > 4 THEN 1 ELSE 0 END) = 1 THEN COUNT(*) "
+        "ELSE 1 END ELSE 1 END"
+    ]
+
+
 def test_an_unrelated_case_cannot_hide_a_zero_divisor(pinot):
     def answer(sql, payload):
         if ' AS "ratio"' in sql:
@@ -1601,6 +1692,17 @@ def test_a_rounded_ratio_is_no_value_if_it_is_divided_by_0(pinot, divisor, found
     pinot.tamper = answer
     each = 'ROUND(COUNT(*) / SUM_PRECISION("amount"), 1) AS "each"'
     assert ask(pinot, checked(select(each)))["rows"] == [[found]]
+
+
+@pytest.mark.parametrize(("least", "found"), [("0", 1), ("1e9", None)])
+def test_a_parameter_can_be_a_part_of_what_the_sql_divides_by(pinot, least, found):
+    amounts = 'SUM("amount") FILTER (WHERE "amount" >= {{least}})'
+    each = f'CAST({amounts} / ({amounts} * {{{{times}}}}) AS INT) AS "each"'
+    allowed = {"type": "number", "minimum": 0, "maximum": 1e9}
+    names = [{"name": name} | allowed for name in ("least", "times")]
+    query = checked(select(each, 'AND "amount" > 0'), parameters=names)
+    given = {"least": least, "times": "1"}
+    assert ask(pinot, query, parameters=given)["rows"] == [[found]]
 
 
 def test_a_number_computed_from_a_missing_value_is_no_value(pinot):
@@ -1980,6 +2082,38 @@ def split_by(grain):
     return checked(request={"metrics": ["event_count"], "time": {"grain": grain}})
 
 
+# What a table has that began today, at two in the afternoon.
+TODAY = LAST + 14 * DAY // 24
+NEW = [row for row in ROWS if LAST <= row["ts"] < TODAY]
+
+
+@pytest.mark.parametrize(
+    "time",
+    [{}, {"column": "day", "zone": "UTC", "batch_grain": "day"}],
+    ids=["any time", "whole days"],
+)
+@pytest.mark.parametrize(
+    "query",
+    [counting(), counting('"city" = {{x}}', dimension="city"), split_by("day")],
+    ids=["a count", "a parameter", "by day"],
+)
+def test_validate_tries_a_query_before_the_table_has_a_whole_day(query, time):
+    model = events_model(**dataset(**time), verified_queries=[query])
+    assert validate(holding(NEW), model, now=TODAY) == []
+
+
+def test_validate_finds_an_empty_query_before_the_table_has_a_whole_day():
+    model = events_model(verified_queries=[checked(select(COUNT, NOWHERE))])
+    lines = validate(holding(NEW), model, now=TODAY)
+    assert any("it finds nothing in 2026-11-07T" in line for line in lines), lines
+
+
+def test_validate_blames_no_query_if_no_row_is_complete_yet():
+    time = dataset(completeness_lag="P1D")
+    model = events_model(**time, verified_queries=[counting()])
+    assert validate(holding(NEW), model, now=TODAY) == []
+
+
 def test_validate_tries_a_fine_grain_if_the_policy_allows_no_hour(pinot):
     model = asking(split_by("5m"), policy={"max_time_range": "PT40M"})
     assert validate(pinot, model) == []
@@ -2320,6 +2454,41 @@ def test_validate_finds_a_round_that_does_not_set_the_decimals(small, item, plac
     ]
 
 
+def test_validate_says_why_pinot_can_not_round_to_a_multiple_of_0(small):
+    lines = validate(small, asking(checked(select('ROUND(SUM("amount"), 0) AS "x"'))))
+    assert (
+        "warning: verified_queries[asked]: ROUND(x, 0) divides by 0. To set the number "
+        "of decimals, write ROUND_DECIMAL(x, 0)"
+    ) in lines
+
+
+@pytest.mark.parametrize(
+    ("rule", "is_found"),
+    [
+        ('NOT ("level" = 1)', True),
+        ('NOT "is_bot"', True),
+        ('"level" NOT BETWEEN 1 AND 3', True),
+        ('("app" = \'web\' OR NOT ("level" = 1 AND "app" = \'ios\'))', True),
+        ("\"app\" NOT LIKE 'w%'", True),
+        ("NOT \"app\" LIKE 'w%'", True),
+        ('NOT "level" IN (1, 2)', True),
+        ('"level" <> 1', False),
+        ('"level" NOT IN (1, 2)', False),
+        ("(\"app\" LIKE 'w%') = false", False),
+        ('("level" = 1 AND "app" = \'ios\') = false', False),
+        ('"level" is not null', False),
+        ("\"app\" <> 'a NOT b'", False),
+    ],
+)
+def test_validate_finds_a_not_next_to_a_filter(small, rule, is_found):
+    """Pinot counts the first row of each segment that such a NOT leaves out."""
+    web = "COUNT(*) FILTER (WHERE NOT (\"app\" <> 'web'))"
+    items = web, "COUNT(*)"
+    both = [checked(select(f'{item} AS "x"', f"AND {rule}")) for item in items]
+    lines = [" ".join(validate(small, asking(query))) for query in both]
+    assert ["WHERE has a NOT" in line for line in lines] == [is_found, False]
+
+
 def splitting(part, **time):
     """Write a verified query that splits the events by a part of their time."""
     sql = select(f'{part} AS "part", {COUNT}', f"GROUP BY {part}\nORDER BY {part}")
@@ -2472,25 +2641,160 @@ def test_a_stored_text_or_zero_does_not_spoil_what_is_computed_from_it(small, it
         ('PERCENTILE(ROUND("level" / 60, 1), 95)', False),
         ('COUNT(DISTINCT UPPER("city"))', False),
         ('MIN(LENGTH("city"))', False),
+        ('AVG(INT_DIV("level", 60))', False),
+        ('SUM(DIV("level", 60))', False),
         ('COUNT(DISTINCT DATE_TRUNC(day, "stamp"))', False),
         ('SUM(TIMESTAMPDIFF(DAY, "ts", "stamp"))', False),
         # Such rows add nothing to these sums, and are never the largest one.
         ('SUM(GREATEST("level", 0))', True),
-        ('SUM(ABS("amount"))', True),
-        ('MAX(FLOOR("level"))', True),
+        ('SUM(GREATEST(("level" - 5) / 60.0, 0))', True),
+        ('SUM(GREATEST(CAST("level" / 60 AS INT), 0))', True),
+        ('SUM(GREATEST(LEAST("level", 5), 0) + GREATEST("level", 0))', True),
+        ('SUM(GREATEST(COALESCE("level", 0), 0))', True),
         ('SUM(GREATEST(CASE WHEN "level" > 5 THEN "level" END, 0))', True),
         ('SUM(INTDIV(CASE WHEN "level" > 5 THEN "level" END, 60))', True),
+        ('SUM(ABS("amount"))', True),
+        ('SUM(POWER("amount", 2))', True),
+        ('SUM(EXP("amount"))', False),
+        ('AVG(POWER("level", 2))', False),
+        ("COUNT(DISTINCT CONCAT(\"city\", '!'))", False),
+        ('MIN(YEAR("stamp"))', False),
+        ('SUM(GREATEST("level", "amount"))', True),
+        ('MAX(FLOOR("level"))', True),
+        ('MAX(CAST("level" AS LONG))', True),
+        ('MAX(CAST("user_id" AS DOUBLE))', True),
+        ('SUM(INT_DIV("amount", 60))', True),
+        ('MAX(LEAST("level", 5))', True),
+        ('MAX(GREATEST("level", "day"))', True),
+        # These add a number for each such row, or show it as the largest one.
+        ('SUM(GREATEST("level", 5))', False),
+        ('SUM(GREATEST("level", -5))', False),
+        ('SUM(GREATEST("amount", 5))', False),
+        ('SUM(GREATEST(5 - "level", 0))', False),
+        ('SUM(GREATEST(ABS("level"), 0))', False),
+        ('SUM(GREATEST("level", 0) + 5)', False),
+        ('SUM(GREATEST("level", "day"))', False),
+        ('MAX(GREATEST("level", 0))', False),
+        ('MAX(CAST("score" AS LONG))', False),
+        ('MAX(CAST("user_id" AS INT))', False),
+        ('AVG(CAST("user_id" AS INT))', False),
+        ('MAX(GREATEST("level", "day")) / 60', False),
+        # The defaults of these two aren't the same, and one of them would show up.
+        ('MAX(GREATEST("level", "user_id"))', False),
+        # Next to -5, the 0 of a missing amount would be the larger one.
+        ('AVG(GREATEST("level", "amount"))', False),
         # This day is a unit, and not the column with the same name.
         ('COUNT(DISTINCT DATE_TRUNC(day, "ts"))', True),
         # This function has a default of its own.
         ("COUNT(JSONEXTRACTSCALAR(\"city\", '$.a', 'STRING', 'x'))", True),
+        # The SQL itself tells an infinite maximum from a value.
+        ('IFNOTFINITE(MAX("score"), 0)', True),
+        ('ISFINITE(MAX("score"))', True),
+        ('IFNOTFINITE(AVG("score"), 0)', False),
+        ('IFNOTFINITE(MAX("level"), 0)', False),
         ('COUNT(DISTINCT UPPER("city")) FILTER (WHERE "city" <> \'null\')', True),
     ],
 )
 def test_a_function_does_not_make_a_value_of_a_missing_one(small, item, is_right):
     said = " ".join(validate(small, asking(checked(select(f'{item} AS "n"')))))
-    assert said.count("would also take rows without a value") == (not is_right)
+    assert len(re.findall("take rows without a(?:ny)? value", said)) == (not is_right)
+
+
+@pytest.mark.parametrize(
+    "item", ['TIMESTAMPADD(HOUR, 1, "ts")', 'TIMESTAMPDIFF(HOUR, 0, "ts")']
+)
+def test_the_unit_of_a_function_is_not_a_column(small, item):
+    # The stand-in doesn't have these functions, so it can't run the query.
+    said = " ".join(validate(small, asking(checked(select(f'MAX({item}) AS "n"')))))
+    assert "no column" not in said
     assert "Pinot can make 0" not in said
+
+
+@pytest.mark.parametrize("call", ["SUM(GREATEST({}))", "AVG(GREATEST({}) / 60)"])
+def test_the_larger_of_two_columns_needs_a_value_in_one_of_them(small, call):
+    item = call.format('"level", "day"') + ' AS "n"'
+    least = -(2**31)
+    in_one = f'("level" <> {least} OR "day" <> {least})'
+
+    def said(rule=""):
+        return " ".join(validate(small, asking(checked(select(item, rule)))))
+
+    advice = f"without any value of level and day, which Pinot stores as {least}. "
+    assert f"{advice}Add the condition {in_one}." in said()
+    for rule in (in_one, '("level" > 0 OR "day" > 0)', f'"day" <> {least}'):
+        assert said(f"AND {rule}") == ""
+    assert advice in said(f'AND ("level" <> {least} OR "city" <> \'null\')')
+
+
+@pytest.mark.parametrize("rest", ["", f'AND ("level" <> {-(2**31)} OR "day" > 0)'])
+def test_the_most_of_two_columns_is_that_of_the_one_with_a_value(rest):
+    known = {"web": {"level": 5}, "ios": {"day": 3}}
+    none = {"level": None, "day": None}
+    rows = [row | none | known.get(row["platform"], {}) for row in FEW]
+    most = 'MAX(GREATEST("level", "day")) AS "top"'
+    query = checked(select(f'"platform" AS "p", {most}', rest, by("platform")))
+    found = dict(ask(holding(rows), query)["rows"])
+    others = {} if rest else {"android": None, "unknown": None}
+    assert found == {"web": 5, "ios": 3} | others
+
+
+@pytest.mark.parametrize("most", ['GREATEST("level", "day")', 'FLOOR("level")'])
+def test_having_can_not_compare_the_most_of_only_missing_values(small, most):
+    """Nobody would see that such a group has no value."""
+    having = f'GROUP BY "platform" HAVING MAX({most}) < 5 ORDER BY "platform"'
+    query = checked(select(f'"platform" AS "p", {COUNT}', having))
+    assert "would also take rows without a" in " ".join(validate(small, asking(query)))
+
+
+@pytest.mark.parametrize(
+    ("item", "rule", "is_right"),
+    [
+        ('AVG(ABS("level"))', 'ABS("level") <= 2', True),
+        ('AVG("level")', 'ABS("level") BETWEEN 1 AND 2', True),
+        ('AVG(ABS("score"))', 'NOT ABS("score") >= 2', True),
+        ('SUM(CASE WHEN ABS("level") < 3 THEN ABS("level") ELSE 0 END)', "1 = 1", True),
+        ('COUNT(DISTINCT UPPER("city"))', "UPPER(\"city\") <> 'NULL'", True),
+        ('COUNT(DISTINCT UPPER("city"))', "LOWER(\"city\") IN ('bonn', 'rome')", True),
+        ('COUNT(DISTINCT LOWER("city"))', 'LENGTH("city") = 6', True),
+        ('AVG("score")', "\"score\" > CAST('-Infinity' AS DOUBLE)", True),
+        ('AVG("level")', '("level" > 5) = true', True),
+        ('AVG("level")', '("level" > 5) <> false', True),
+        ('AVG("level")', 'CAST("level" / 2 AS INT) > 0', True),
+        ('COUNT(DISTINCT "city")', "\"city\" LIKE 'B%'", True),
+        ('COUNT(DISTINCT "city")', "\"city\" NOT LIKE 'NULL'", True),
+        ('COUNT(DISTINCT "city")', "\"city\" NOT LIKE 'n%'", True),
+        # A missing value meets these, too.
+        ('AVG("level")', '("level" > 5) = false', False),
+        ('AVG("level")', 'CAST("level" / 2 AS INT) < 5', False),
+        # Pinot ignores upper and lower case here, and stores 'null'.
+        ('COUNT(DISTINCT "city")', "\"city\" LIKE 'N%'", False),
+        ('COUNT(DISTINCT "city")', "\"city\" NOT LIKE 'B%'", False),
+        ('AVG(ABS("level"))', 'ABS("level") >= 2', False),
+        ('AVG(POWER("level", 2))', 'POWER("level", 2) > 4', False),
+        ('AVG(POWER("level", 2))', 'POWER("level", 2) <= 4', True),
+        ('AVG(ABS("level"))', '(ABS("level") <= 2 OR "amount" > 5)', False),
+        ('COUNT(DISTINCT LOWER("city"))', 'LENGTH("city") >= 4', False),
+        ('COUNT(DISTINCT UPPER("city"))', "UPPER(\"city\") <> 'null'", False),
+    ],
+)
+def test_a_condition_on_a_function_can_leave_out_missing_values(
+    small, item, rule, is_right
+):
+    query = checked(select(f'{item} FILTER (WHERE {rule}) AS "n"'))
+    said = " ".join(validate(small, asking(query)))
+    assert said.count("would also take rows without a value") == (not is_right)
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        f'"level" <= {-(2**31)}',
+        f'NOT ("level" > {-(2**31)})',
+        "NOT \"score\" > CAST('-Infinity' AS DOUBLE)",
+    ],
+)
+def test_a_range_up_to_the_least_value_means_the_rows_without_one(small, rule):
+    assert validate(small, asking(checked(select(COUNT, f"AND {rule}")))) == []
 
 
 UP_TO_9 = {"type": "number", "minimum": 0, "maximum": 9}

@@ -2020,6 +2020,8 @@ def test_the_null_of_a_case_is_lost_where_a_server_computes_it(
         "(duration_ms = 7 OR duration_ms > 100)",
         "(platform = 'web' AND duration_ms > 5)",
         "duration_ms > '0'",
+        "ABS(duration_ms) > 0",
+        "NOT 5 >= ABS((duration_ms))",
     ],
 )
 def test_a_condition_that_leaves_the_default_out_is_enough(checked, condition):
@@ -2039,12 +2041,104 @@ def test_a_condition_that_leaves_the_default_out_is_enough(checked, condition):
         "NOT duration_ms > 50",
         "(duration_ms > 50 OR duration_ms < 5)",
         "level < 5",
+        # The least INT is a large number without its sign.
+        "ABS(level) > 5",
+        "5 < ABS(level)",
+        "NOT ABS(level) BETWEEN 0 AND 5",
+        "ABS(duration_ms) < 5",
+        "level / 60 < 5",
+        "CAST(level / 60 AS INT) < 5",
+        "CAST(level / 60 AS LONG) < 5",
+        "CAST(level AS FLOAT) < 5",
+        "CAST(score AS INT) < 5",
+        # The least LONG ends with 32 bits that are 0, but what is computed is a DOUBLE.
+        "CAST(user_id AS INT) < 5",
+        "CAST(user_id AS INT) = 0",
+        "CAST(user_id / 1000 AS INT) < 0",
+        "CAST((user_id * 2) AS INT) < 0",
+        # A missing value isn't meant here, but others below a minute are.
+        "CAST(duration_ms / 60000 AS INT) = 0",
+        "INT_DIV(level, 60) < 5",
+        "DIVIDE(level, 60) < 5",
+        "ROUND(level, 10) < 5",
+        "TRUNCATE(level / 60.0) < 5",
+        "TRUNCATE(level / 60.0, 1) < 5",
+        "SIGN(level) < 1",
+        "LEAST(level, 5) < 5",
+        "0 - level > 5",
+        # The text null has four letters, and nobody means it here.
+        "LENGTH(city) >= 4",
+        "LENGTH(city) = 4",
+        # For LIKE, Pinot doesn't look at upper and lower case.
+        "city LIKE 'N%'",
+        "city LIKE '%%UL%'",
+        "city LIKE '____'",
+        "city LIKE '%'",
+        "city ILIKE 'n%'",
+        "LOWER(city) LIKE 'n_ll'",
+        "NOT city NOT LIKE 'N%'",
+        "(city LIKE 'B%' OR city LIKE '%l')",
+        "(level > 5) = false",
+        "(level > 5) <> true",
+        "(level > 5 AND platform = 'web') = false",
+        "NOT (level > 5) = true",
     ],
 )
 def test_a_condition_that_lets_the_default_in_is_found(checked, condition):
     """The rows without a value would count, whatever is computed."""
     sql = "SELECT COUNT(*) FROM events WHERE {ok} AND {where}"
     assert kinds(checked, sql, condition) == ["value"]
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "ABS(level) <= 5",
+        "GREATEST(level - 5, 0) > 0",
+        "level / 60 > 0",
+        "LENGTH(city) > 4",
+        "UPPER(city) = 'BONN'",
+        "CAST(level AS INT) > 5",
+        "CAST(user_id AS INT) < 0",
+        "CAST(user_id AS INT) > 0",
+        "CAST(0 - user_id AS INT) < 5",
+        "CAST(score * 0 AS INT) < 5",
+        "CAST(duration_ms AS LONG) = 0",
+        "(level > 5) = true",
+        "(level > 5) != false",
+        "(level < 5) = false",
+        "city LIKE 'B%'",
+        "city LIKE 'N'",
+        "city LIKE '___'",
+        r"city LIKE 'n\_ll'",
+        "city LIKE 'n.*'",
+        "city LIKE 'n*'",
+        "city LIKE '[n]ull'",
+        r"city LIKE 'nul\%'",
+        "city NOT LIKE 'N%'",
+        "NOT city LIKE 'N%'",
+        "city LIKE 'N%' AND city <> 'null'",
+        # Whoever asks for these means what the rows without a value have, too.
+        "UPPER(city) = 'NULL'",
+        "city LIKE 'NULL'",
+        "city LIKE '%null%'",
+        "city NOT LIKE 'B%'",
+        "ABS(level) <> 5",
+        # Nobody knows what these do with a default.
+        "HAMMINGDISTANCE(city, 'Bonn') > 2",
+        "LENGTH(level) > 3",
+        "CAST(CAST(user_id AS LONG) AS INT) < 5",
+        "SUBSTR(city, 0, 1) LIKE 'N%'",
+        "city LIKE platform",
+        "level / 0 < 5",
+        "level < user_id",
+    ],
+)
+def test_a_condition_on_a_function_is_only_named_if_the_default_meets_it(
+    checked, condition
+):
+    sql = "SELECT COUNT(*) FROM events WHERE {ok} AND {where}"
+    assert kinds(checked, sql, condition) == []
 
 
 @pytest.mark.parametrize(

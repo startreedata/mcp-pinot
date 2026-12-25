@@ -2833,6 +2833,45 @@ def test_only_an_adjacent_greatest_sets_a_floor(small, item, safe):
 
 
 @pytest.mark.parametrize(
+    ("item", "rule", "safe"),
+    [
+        ('GREATEST("day", {})', '"day" <> -2147483648', True),
+        ('GREATEST("score", {})', '"score" > 0', True),
+        ('GREATEST("score", {})', '"score" > -3000000000', False),
+        ('GREATEST("day", ABS({}))', '"day" <> -2147483648', False),
+    ],
+)
+def test_an_outer_greatest_can_supply_a_guarded_column(small, item, rule, safe):
+    value = item.format('GREATEST("level", "user_id")')
+    guard = f'{rule} AND "user_id" <> -9223372036854775808'
+    sql = select(f'AVG({value}) FILTER (WHERE {guard}) AS "n"')
+    said = " ".join(validate(small, asking(checked(sql))))
+    assert ("AVG(level) would also take" in said) is not safe
+
+
+@pytest.mark.parametrize(
+    ("choice", "safe"),
+    [
+        ('"user_id" WHEN 4 THEN {} ELSE 0', True),
+        ('"user_id" WHEN -3000000000 THEN {} ELSE 0', False),
+        ('WHEN "user_id" <= 0 THEN 0 ELSE {}', True),
+        ('WHEN "user_id" <= 0 THEN 0 WHEN "day" > 0 THEN {} ELSE 0', True),
+        ('WHEN "user_id" <= -3000000000 THEN 0 ELSE {}', False),
+        ('WHEN "user_id" <= 0 AND "day" > 0 THEN 0 ELSE {}', False),
+        ('WHEN "day" > 0 THEN {} WHEN "user_id" <= 0 THEN 0 ELSE 0', False),
+    ],
+)
+def test_greatest_checks_the_conditions_reaching_its_case_branch(small, choice, safe):
+    branch = choice.format('GREATEST("level", "user_id")')
+    sql = select(f'AVG(CASE {branch} END) AS "n"')
+    said = " ".join(validate(small, asking(checked(sql))))
+    if "<=" in choice:
+        # The comparison still admits the missing LONG into its own branch.
+        assert "The condition on user_id" in said
+    assert ("AVG(level) would also take" in said) is not safe
+
+
+@pytest.mark.parametrize(
     ("item", "rule", "is_right"),
     [
         # A missing INT beats a real LONG such as -3000000000, not vice versa.

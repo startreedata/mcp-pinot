@@ -133,6 +133,16 @@ def computed_defaults(look: Look, gone: AnySet[str]) -> Iterator[str]:
         yield from _unheeded_filters(select)
 
 
+def _when(operand: exp.Expr | None, when: exp.Expr) -> exp.Expr | None:
+    """Read a simple CASE on a column as a series of equality tests."""
+    if operand is None:
+        return when
+    # Anything longer than a column would be copied too often.
+    if isinstance(operand.unnest(), exp.Column):
+        return exp.EQ(this=operand.copy(), expression=when.copy())
+    return None
+
+
 def _branches(
     node: exp.Expr, view: View, gone: AnySet[str]
 ) -> Iterator[tuple[exp.Expr, Judged]]:
@@ -151,12 +161,7 @@ def _branches(
     else:
         return
     for when, value in cases:
-        conditions = conditions_of(when)
-        if operand is not None:
-            # Anything longer than a column would be copied too often.
-            is_short = isinstance(operand.unnest(), exp.Column)
-            same = exp.EQ(this=operand.copy(), expression=when.copy())
-            conditions = [same] if is_short else []
+        conditions = conditions_of(_when(operand, when))
         judged = judge(conditions, view, gone)
         yield value, judged
         gone = gone | judged.kept
@@ -326,42 +331,47 @@ class _Aggregate:
         if len(set(markers)) == 1:
             return nodes
         highest = max(m for m in markers if isinstance(m, int | float))
-        # A literal floor protects every present argument equally. Only another
-        # GREATEST carries that floor through to this one, not e.g. ABS.
+        # Adjacent GREATEST calls share a floor. A literal sets it directly,
+        # but a column can supply it only under a strong enough condition.
+        names: set[str] = set()
         around: exp.Expr | None = node
         while around is not None and is_call(around, "GREATEST"):
             for item in around.expressions:
                 value = literal_value(item)
                 if isinstance(value, float) and value >= highest:
                     return nodes
+                name = self.view.column(item)
+                if name in self.view.defaults and is_least(self.view.defaults[name][0]):
+                    names.add(name)
             around = around.parent
             while isinstance(around, exp.Paren):
                 around = around.parent
 
         # A LONG can be present yet smaller than the INT marker. Check the
         # actual bounds here and before any renames in a subquery.
-        names = set(map(self.view.column, nodes))
-        for condition, view in self._conditions(node):
-            if rules_out_marker(condition, view, names, highest):
+        for condition, view, skipped in self._conditions(node):
+            if rules_out_marker(condition, view, names, highest, skipped=skipped):
                 return []
         return [it for it, m in zip(nodes, markers, strict=True) if m == highest]
 
-    def _conditions(self, node: exp.Expr) -> Iterator[tuple[exp.Expr, View]]:
-        """Yield conditions that hold wherever the aggregate takes this argument."""
+    def _conditions(self, node: exp.Expr) -> Iterator[tuple[exp.Expr, View, bool]]:
+        """Give each condition, its scope and whether it is a skipped WHEN."""
         while node is not self.call and node.parent is not None:
-            node = node.parent
-            if (
-                isinstance(node, exp.If)
-                and isinstance(node.parent, exp.Case)
-                and node.parent.this is None
-            ):
-                yield node.this, self.view
+            parent = node.parent
+            if isinstance(parent, exp.Case):
+                # Reaching THEN skips only the earlier arms. ELSE skips them all.
+                for branch in parent.args["ifs"]:
+                    if condition := _when(parent.this, branch.this):
+                        yield condition, self.view, branch is not node
+                    if branch is node:
+                        break
+            node = parent
         if isinstance(self.call.parent, exp.Filter):
-            yield self.call.parent.expression.this, self.view
+            yield self.call.parent.expression.this, self.view, False
         look: Look | None = self.look
         while look:
             for condition in look.conditions:
-                yield condition, look.view
+                yield condition, look.view, False
             look = look.before
 
     def _is_least(self, node: exp.Expr) -> bool:

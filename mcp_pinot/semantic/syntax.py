@@ -423,12 +423,18 @@ def _compared(item: exp.Expr, view: View) -> tuple[str, exp.Expr, _Answer] | Non
 
 
 def rules_out_marker(
-    item: exp.Expr, view: View, names: AnySet[str], marker: int | float
+    item: exp.Expr,
+    view: View,
+    names: AnySet[str],
+    marker: int | float,
+    *,
+    skipped: bool,
 ) -> bool:
     """Does a condition rule out a missing marker winning GREATEST?
 
     Try a row with all the highest markers missing and every other argument
-    strictly below them. Only a condition that cannot hold rules that row out.
+    strictly below them. A preceding WHEN rules the row out if it must hold.
+    A required condition rules the row out if it cannot hold.
     """
 
     def holds(test: exp.Expr) -> bool | None:
@@ -466,7 +472,7 @@ def rules_out_marker(
                 return None
         return bool(now)
 
-    return truth(item, holds) is False
+    return truth(item, holds) is skipped
 
 
 def _computed(item: exp.Expr, view: View) -> tuple[str, exp.Expr, _Answer] | None:

@@ -14,6 +14,7 @@ from semantic_pinot import (
     FakePinot,
     events_model,
     events_pinot,
+    events_table,
     ms,
     serve,
     table,
@@ -37,7 +38,7 @@ from mcp_pinot.sql_text import bound_rows
 SINCE = ms("2026-11-01")
 # The conditions that the events model asks for: a closed range of time, and no bots.
 RANGE = f"ts >= {SINCE} AND ts < {SINCE + DAY}"
-BOTS = "is_bot = false"
+BOTS = 'is_bot = false AND "is_bot" IS NOT NULL'
 # SQL as templates, so that a test can change one part.
 GOOD = "SELECT SUM(amount) AS total FROM events WHERE {range} AND {bots} LIMIT 5"
 LISTING = (
@@ -416,6 +417,43 @@ def test_the_model_decides_what_governed_sql_may_read() -> None:
     assert client.calls == []
 
 
+def test_governed_sql_distinguishes_a_missing_flag_from_false() -> None:
+    pinot = FakePinot()
+    pinot.add(
+        events_table(),
+        [
+            {"ts": SINCE + 100, "is_bot": False, "amount": 10},
+            {"ts": SINCE + 200, "is_bot": True, "amount": 20},
+            {"ts": SINCE + 300, "is_bot": None, "amount": 1000},
+        ],
+    )
+    service = serve(pinot)
+    client = ProjectedClient(pinot, execution([]))
+    for predicate in (
+        "is_bot = false",
+        "is_bot IN (false) AND city IS NOT NULL",
+        "is_bot = false AND (is_bot IS NOT NULL OR amount > 0)",
+    ):
+        answer = sql_answer(write(GOOD.replace("{bots}", predicate)), client, service)
+        assert answer["status"] == "refused"
+        assert "IS NOT NULL" in answer["reasons"][0]["message"]
+    assert not client.calls
+    answer = sql_answer(write(GOOD), client, service)
+    assert answer["status"] == "complete"
+    assert answer["rows"] == [[10.0]]
+
+
+def test_governed_sql_needs_no_null_guard_for_a_safe_subset_or_no_null_vector():
+    model = events_model()
+    model["dataset"]["default_filters"][0].update(op="in", values=[False, True])
+    subset, _ = ask(GOOD.replace("{bots}", "is_bot IN (true)"), model=model)
+    assert subset["status"] == "complete"
+    no_vector, _ = ask(
+        GOOD.replace("{bots}", "is_bot = false"), pinot=events_pinot(nulls=False)
+    )
+    assert no_vector["status"] == "complete"
+
+
 def test_the_default_rules_of_the_model_have_to_be_in_the_sql() -> None:
     answer, client = ask("SELECT SUM(amount) AS total FROM events LIMIT 5")
     said = " ".join(reason["message"] for reason in answer["reasons"])
@@ -552,6 +590,32 @@ def test_a_truncated_page_needs_the_same_evidence_as_a_complete_one() -> None:
     dropped = execution([["a", 1]], ["city", "amount"], row_limit_reached=True)
     dropped = dropped.model_copy(update={"group_trimming": "by_value"})
     assert ask(LISTING, dropped)[0]["verdict"] == "incomplete"
+
+
+@pytest.mark.parametrize("rows", [[], [[1], [2]]])
+def test_scalar_sql_requires_one_row(rows):
+    answer, _ = ask(GOOD, execution(rows))
+    assert answer["status"] == "incomplete" and has_no_rows(answer)
+    assert answer["reasons"][0]["code"] == "UNVERIFIABLE_RESPONSE"
+
+
+@pytest.mark.parametrize("transport", [httpx, httpx2])
+def test_sql_failure_without_probes_still_counts_the_statement(transport):
+    answer, _ = ask(GOOD, transport.ReadTimeout("late"))
+    assert answer["executed"] and answer["cost"]["queries"] == 1
+    assert answer["reasons"][0]["code"] == "TIMEOUT"
+    assert has_no_rows(answer)
+
+
+@pytest.mark.parametrize("transport", [httpx, httpx2])
+@pytest.mark.parametrize("failure", ["ConnectError", "ConnectTimeout", "PoolTimeout"])
+def test_governed_sql_counts_only_probes_if_connection_failed(transport, failure):
+    error = getattr(transport, failure)("unavailable")
+    answer, _ = ask(GOOD, error)
+    assert not answer["executed"] and "cost" not in answer
+    after_probe, _ = ask(GROUPS, error)
+    assert after_probe["executed"] and after_probe["cost"]["queries"] == 1
+    assert after_probe["cost"]["answer_query_sent"] is False
 
 
 def test_columns_that_differ_from_the_sql_are_not_an_answer() -> None:

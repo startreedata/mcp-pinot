@@ -414,6 +414,19 @@ def _pinned(item: exp.Expr) -> tuple[str, set[_Literal]] | None:
     return column.name.lower(), {value for value in plain if value is not None}
 
 
+def _not_null(item: exp.Expr) -> str | None:
+    """Name the bare column in a top-level IS NOT NULL condition."""
+    if not isinstance(item, exp.Not):
+        return None
+    test = item.this.unnest()
+    if not isinstance(test, exp.Is) or not isinstance(test.expression, exp.Null):
+        return None
+    column = test.this.unnest()
+    if isinstance(column, exp.Column) and not column.table:
+        return column.name.lower()
+    return None
+
+
 def _unproven_filters(select: exp.Select, bound: Bound) -> list[Reason]:
     """Find the conditions that the model always applies, and the SQL doesn't prove.
 
@@ -423,11 +436,20 @@ def _unproven_filters(select: exp.Select, bound: Bound) -> list[Reason]:
     """
     items = conditions_of(select.args.get("where"))
     pins = [pin for item in items if (pin := _pinned(item)) is not None]
+    present = {_not_null(item) for item in items}
     found: list[Reason] = []
     for rule in bound.model.dataset.default_filters:
         want = condition(bound.dimensions[rule.dimension], rule)
         allowed = {_expected(v) for v in want.values}
-        name = want.column.name.lower()
+        field = want.column
+        name = field.name.lower()
+        # Match Condition.sql: equality on a stored default also matches missing
+        # rows. A narrower IN list that excludes the default needs no null check.
+        if field.stores_nulls and not field.marks_missing and name not in present:
+            if field.default is None:
+                allowed.clear()
+            else:
+                allowed.discard(_expected(field.default))
         is_proven = (
             want.op in {"eq", "in"}
             and not want.missing

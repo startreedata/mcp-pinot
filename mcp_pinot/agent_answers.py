@@ -25,7 +25,7 @@ from uuid import uuid4
 from .agent_sql import Checked, Refusal, SqlClient, check
 from .models import QueryExecutionResult, QueryVerdict, ReadQueryOptions
 from .observability import query_request_id
-from .pinot_client import BeforeSubmission, PinotBrokerQueryError
+from .pinot_client import PinotBrokerQueryError
 from .semantic import deadlines
 from .semantic.findings import RETRY, Reason
 from .semantic.results import CONTRACT as LEGACY_CONTRACT
@@ -40,7 +40,7 @@ from .semantic.results import (
     table,
 )
 from .semantic.service import DESCRIBE, LOOKUP, QUERY, UNREACHABLE, VERIFIED, Service
-from .semantic.source import TRANSPORT_TIMEOUTS, CheckFailedError
+from .semantic.source import BEFORE_DISPATCH, TRANSPORT_TIMEOUTS, CheckFailedError
 from .verdict import judge_page
 
 CONTRACT = "psm.result/v1"
@@ -376,6 +376,9 @@ def sql_answer(
             "BROKER_UNAVAILABLE", "Pinot could not verify the query limits."
         )
         answer = _stopped(TOOL, TIER, "incomplete", [reason])
+    if answer["executed"]:
+        # Even if no result arrived, a dispatched statement counts.
+        answer.setdefault("cost", {"queries": 1})
     if probes := checked.session.ran:
         cost = answer.setdefault("cost", {})
         cost["answer_query_sent"] = answer["executed"]
@@ -444,8 +447,11 @@ def _submit(
         reason = _broker_reason(error)
         verdict = "refused" if reason.code in _REFUSED else "incomplete"
         return _stopped(TOOL, TIER, verdict, [reason], executed=True)
-    except BeforeSubmission:
-        reason = Reason("TIMEOUT", "The call expired before SQL submission.")
+    except BEFORE_DISPATCH as error:
+        if isinstance(error, TRANSPORT_TIMEOUTS):
+            reason = Reason("TIMEOUT", "The call expired before SQL submission.")
+        else:
+            reason = Reason("BROKER_UNAVAILABLE", "Pinot is unavailable.")
         return _stopped(TOOL, TIER, "incomplete", [reason])
     except TRANSPORT_TIMEOUTS:
         reason = Reason("TIMEOUT", _WHY["TIMEOUT"])
@@ -509,6 +515,11 @@ def _from_execution(
                 reason="GROUP_TRIMMING",
                 summary="Pinot can drop groups for this query, so rows can be missing.",
                 next_step="Start ORDER BY with every GROUP BY column.",
+            )
+        elif checked.single and page != 1:
+            verdict = "incomplete"
+            judged = QueryVerdict(
+                summary="Expected one row for an ungrouped aggregate."
             )
         elif not _as_written(checked, execution):
             verdict = "incomplete"

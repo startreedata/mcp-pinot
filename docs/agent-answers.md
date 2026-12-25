@@ -15,7 +15,8 @@ answer = semantic_answer("query_metrics", service.query_metrics(request))
 # SQL that is checked against the approved models, and then run.
 answer = sql_answer(
     "SELECT SUM(amount) AS total FROM events "
-    "WHERE ts >= 1793000000000 AND ts < 1793086400000 AND is_bot = false LIMIT 5",
+    "WHERE ts >= 1793000000000 AND ts < 1793086400000 "
+    "AND is_bot = false AND is_bot IS NOT NULL LIMIT 5",
     pinot_client,
     service,
 )
@@ -95,7 +96,10 @@ the rows it shows, and the structured content has all of them.
 - Every condition that the model always applies, written as a top-level `AND` condition
   of the `WHERE` with `=` or `IN` and plain values, such as `is_bot = false`. Naming the
   column elsewhere, in an `OR` or in the columns, doesn't count, and a default
-  condition of another kind can't be met here.
+  condition of another kind can't be met here. When a column has a null vector
+  and a filter includes its stored default, add a top-level `IS NOT NULL` on the
+  same column, as in `is_bot = false AND is_bot IS NOT NULL`. Otherwise missing
+  values can match the filter.
 - For a dataset with a time column: one half-open range on that bare column, written
   as `time >= start AND time < end` with numbers in the unit of the column, and nothing
   else about the column. It can't be longer than `max_time_range` of the model.
@@ -124,6 +128,10 @@ Rows that arrive after the time are not used, and the answer is `incomplete`.
 
 ## Limits
 
+- The model's `max_groups` and `max_sketch_state_bytes` checks apply to semantic
+  requests and verified templates. Governed SQL checks the result limit, time
+  range, default filters and timeout. Leave SQL disabled for principals that
+  require the semantic group and memory checks.
 - Governed SQL has no tenant or identity handling. Whoever calls it decides who may, and
   it is not offered in tenant mode.
 - The default conditions of a model are only met by `=` and `IN`. A model with another

@@ -343,6 +343,15 @@ def test_the_predicate_goes_first_in_the_outer_where() -> None:
     verify_predicate(bound_plan, COLUMN, 4242)
 
 
+def test_a_signed_tenant_key_keeps_its_sign() -> None:
+    bound = bind_predicate(
+        "SELECT COUNT(*) FROM events", "events", COLUMN.predicate(-42)
+    )
+    verify_predicate(bound, COLUMN, -42)
+    with pytest.raises(PredicateError):
+        verify_predicate(bound, COLUMN, 42)
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -470,7 +479,10 @@ def test_an_old_proof_counts_as_none(tmp_path: Any) -> None:
         clock=lambda: now[0],
     )
     tenancy.guard.prove()
+    now[0] = 130
+    assert tenancy.guard.refresh_delay() == 350
     now[0] = 599
+    assert tenancy.guard.refresh_delay() == 0
     assert tenancy.guard.serving("acme")
     now[0] = 601
     assert not tenancy.guard.serving("acme") and tenancy.guard.state == "stale"

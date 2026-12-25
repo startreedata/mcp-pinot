@@ -373,7 +373,8 @@ def test_star_tree_on_and_off_match_on_several_servers(
     asked = {query.request_id: query.sql for query in pinot.queries}
     timed = {asked[request_id] for request_id in ids[2:]}
     assert len(timed) == 1
-    assert {asked[PLAN_ON], asked[PLAN_OFF]} == {f"EXPLAIN PLAN FOR {timed.pop()}"}
+    (timed_sql,) = timed
+    assert {asked[PLAN_ON], asked[PLAN_OFF]} == {f"EXPLAIN PLAN FOR {timed_sql}"}
     # Neither rows, SQL nor plan operators are in the report.
     assert "SELECT" not in out
     assert "FILTER_STARTREE_INDEX" not in out
@@ -503,6 +504,22 @@ def test_fewer_docs_without_a_star_tree_in_the_plan_are_no_star_tree(
     tree = case["evidence"]["star_tree"]
     assert tree["finding"] == "plan_shows_no_star_tree"
     assert tree["median_docs_scanned"] == {"star_tree": 40, "no_star_tree": 2000}
+
+
+def test_only_operator_names_count_as_star_tree_evidence(
+    capsys: pytest.CaptureFixture[str], models: Path, pinot: FakePinot, tmp_path: Path
+) -> None:
+    def change(_: bool, request_id: str, payload: dict[str, Any]) -> None:
+        if request_id == PLAN_OFF:
+            payload["resultTable"]["rows"][0][0] = (
+                "FILTER_INVERTED_INDEX(predicate:company = 'StarTree')"
+            )
+
+    code, case, _ = distributed(
+        capsys, models, cases_file(tmp_path), Cluster(pinot, change)
+    )
+    assert code == PASSED
+    assert case["evidence"]["star_tree"]["finding"] == "plan_shows_star_tree"
 
 
 def test_a_plan_that_fails_is_unavailable_evidence(

@@ -386,12 +386,13 @@ def test_example_manifest_names_real_cases(tmp_path: Path):
 # Answers as text.
 
 
-def test_grade_comes_from_the_last_answer_block():
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_grade_comes_from_the_last_answer_block(newline):
     text = (
         'Draft:\n```answer\n{"outcome": "refused"}\n```\nFinal: 2157 flights.\n'
         '```answer\n{"outcome": "answered", "rows": [[2157]], "caveat": true}\n```'
     )
-    grade = answers.read_grade(text)
+    grade = answers.read_grade(text.replace("\n", newline))
     assert grade == answers.Grade(outcome="answered", rows=[[2157]], caveat=True)
 
 
@@ -674,6 +675,16 @@ def test_silent_wrong_on_traps_fails_its_gate_and_the_exit(tmp_path: Path):
     assert "no_silent_wrong_on_traps_C: fail" in found["unproven_or_failed"]
 
 
+@pytest.mark.parametrize(("sessions", "status"), [(1750, "pass"), (1746, "fail")])
+def test_silent_wrong_gate_uses_exact_counts(sessions, status):
+    # Both shares round to 0.02, but only the first meets the threshold.
+    row = ["silent_wrong"] * 35 + ["correct"] * (sessions - 35)
+    gates = analysis._gates(
+        {"C": {"q": row}, "D": {}}, {"traps": [], "held_out": []}, [], None
+    )
+    assert gates["silent_wrong_at_most_2_percent_C"]["status"] == status
+
+
 # Comparisons and decisions.
 
 
@@ -783,12 +794,13 @@ def test_authoring_over_five_person_days_narrows_both_audiences(tmp_path: Path):
     log = {"format": analysis.AUTHORING_FORMAT, "entries": [
         {"dataset": "partner", "stage": 1, "hours": 30.0},
         {"dataset": "partner", "stage": 4, "hours": 11.0},
-        {"dataset": "other", "stage": 2, "hours": 8.0},
+        {"dataset": "other", "stage": 2, "hours": 40.0},
+        {"dataset": "slightly_over", "stage": 2, "hours": 40.03},
     ]}  # fmt: skip
     found = report(setup(tmp_path, SMALL, held=4), well, log=log)
     gate = found["gates"]["authoring_at_most_5_person_days"]
-    assert gate["status"] == "narrow" and gate["over"] == ["partner"]
-    assert gate["person_days"] == {"other": 1.0, "partner": 5.12}
+    assert gate["status"] == "narrow" and gate["over"] == ["partner", "slightly_over"]
+    assert gate["person_days"] == {"other": 5.0, "partner": 5.12, "slightly_over": 5.0}
     assert found["comparisons"]["tenant"]["decision"]["outcome"] == "narrow"
 
 

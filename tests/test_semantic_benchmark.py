@@ -106,8 +106,14 @@ def test_answers_differ_by_tenant():
     assert math.isclose(alpha[0][0] + beta[0][0], everyone)
 
 
-def test_a_build_is_reproducible_and_checks(built, tmp_path):
+def test_a_build_is_reproducible_and_checks(built, tmp_path, monkeypatch):
     assert build.check(built) == []
+    # A Windows checkout must generate the same bytes as a Unix checkout.
+    model = tmp_path / "models/internal/shop_orders.yaml"
+    model.parent.mkdir(parents=True)
+    source = (built / "models/internal/shop_orders.yaml").read_text(encoding="utf-8")
+    model.write_text(source, encoding="utf-8", newline="\r\n")
+    monkeypatch.setattr(build, "MODELS", tmp_path / "models")
     again = tmp_path / "again"
     build.write(again)
     for path in json.loads((built / "manifest.json").read_text())["files"]:
@@ -134,12 +140,17 @@ def test_the_command_line(tmp_path, capsys):
     assert main(["build", "--output", str(output)]) == 0
     assert "cases_sha256" in capsys.readouterr().out
     assert main(["check", str(output)]) == 0
+    assert main(["build", "--output", str(output)]) == 0
     assert main(["summary"]) == 0
     other = tmp_path / "other"
     other.mkdir()
     (other / "notes.txt").write_text("mine")
     assert main(["build", "--output", str(other)]) == 2
     assert (other / "notes.txt").read_text() == "mine"
+    manifest = other / "manifest.json"
+    manifest.write_text('{"name": "another project"}')
+    assert main(["build", "--output", str(other)]) == 2
+    assert manifest.read_text() == '{"name": "another project"}'
 
 
 def test_the_case_file_loads_in_the_evaluation(built):

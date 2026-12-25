@@ -67,8 +67,8 @@ TARGET_VARIABLE = "SEMANTIC_OPS_TARGET"
 PATH_VARIABLES = ("SEMANTIC_MODELS_PATH", "SEMANTIC_LOCK_PATH")
 ENVIRONMENT_VARIABLE = "SEMANTIC_DRIFT_ENVIRONMENT"
 APPROVED_VARIABLE = "SEMANTIC_APPROVED_ONLY"
-# What an operator of a single-stage plan is called when it reads a star-tree.
-_TREE_MARKER = re.compile(r"STAR_?TREE", re.IGNORECASE)
+# Match the operator name, never a column or value in the plan's predicate.
+_TREE_MARKER = re.compile(r"^\s*(?:[A-Z0-9]+_)*STAR_?TREE(?:_|\b)", re.IGNORECASE)
 # Of row comparisons: equal, different, or impossible to tell apart.
 SAME, DIFFERENT, AMBIGUOUS = "same", "different", "ambiguous"
 _TOLERANT = {"FLOAT", "DOUBLE"}

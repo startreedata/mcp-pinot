@@ -24,7 +24,7 @@ from .semantic.guard import mistakes
 from .semantic.model import Model
 from .semantic.physical import Clock
 from .semantic.service import Service
-from .semantic.source import Session
+from .semantic.source import CheckFailedError, Session
 from .semantic.syntax import columns_in, conditions_of, function_name
 from .semantic.timeline import DAY
 from .sql_text import DEFAULT_DATABASE, bound_rows, read_statement, referenced_tables
@@ -245,7 +245,16 @@ def check(query: str, pinot: SqlClient, service: Service) -> Checked:
             [Reason("INVALID_REQUEST", item) for item in wrong[:_MOST_PROBLEMS]],
             f"{_FIX} Or use query_metrics with dataset {model.id}.",
         )
-    table_columns = {name.lower(): it for name, it in bound.table.columns.items()}
+    distinct = any(
+        call_name(call) == "DISTINCTCOUNT" for call in select.find_all(exp.Anonymous)
+    )
+    try:
+        columns = session.exact_columns() if distinct else bound.table.columns
+    except CheckFailedError as error:
+        if error.reason.code == "TIMEOUT":
+            raise TimeoutError from error
+        raise Refusal([error.reason], _FIX) from error
+    table_columns = {name.lower(): it for name, it in columns.items()}
     if untrusted := partitioned_counts(select, table_columns):
         raise _refuse(
             "EXACTNESS_UNAVAILABLE",
@@ -255,9 +264,6 @@ def check(query: str, pinot: SqlClient, service: Service) -> Checked:
                 "approximate distinct count, if there is one."
             ),
         )
-    distinct = any(
-        call_name(call) == "DISTINCTCOUNT" for call in select.find_all(exp.Anonymous)
-    )
     if denied := session.plan_cost(statement):
         raise Refusal([denied], _FIX)
     return Checked(

@@ -3327,20 +3327,24 @@ def run(client, sql="SELECT 1", **changes):
     return client.run_generated_query(sql, **(given | changes))
 
 
-@pytest.mark.parametrize("tenant", [False, True])
-def test_agent_workload_and_tenant_parameter_reach_the_broker(broker, tenant):
+@pytest.mark.parametrize(
+    ("parameters", "audience"),
+    [(None, "internal"), ({}, "tenant"), ({"tenant_id": "4242"}, "tenant")],
+)
+def test_agent_workload_and_tenant_parameter_reach_the_broker(
+    broker, parameters, audience
+):
     client = PinotClient(
         a_client(token="Bearer scoped").config,
-        broker_parameters={"tenant_id": "4242"} if tenant else None,
+        broker_parameters=parameters,
     )
     with deadlines.agent_budget():
         run(client)
     [request] = broker.asked
     url = "http://broker.test:8099/query/sql"
-    assert str(request.url) == url + ("?tenant_id=4242" if tenant else "")
+    assert str(request.url) == url + ("?tenant_id=4242" if parameters else "")
     options = json.loads(request.content)["queryOptions"].split(";")
     assert "sqlOptionsMode=REJECT" in options
-    audience = "tenant" if tenant else "internal"
     assert [opt for opt in options if opt.startswith("workloadName=")] == [
         f"workloadName=agents-{audience}"
     ]

@@ -17,9 +17,9 @@ import yaml
 
 from mcp_pinot.semantic.evaluation import Corpus
 
-from . import cases as _cases  # noqa: F401  (registers the cases)
 from . import corpus, data, pulse
-from .corpus import CASES, CATEGORIES, SAFETY, SCOPES, Entry
+from .cases import CASES
+from .corpus import CATEGORIES, SAFETY, SCOPES, Entry
 
 FORMAT = "pinot.semantic.benchmark/v1"
 VERSION = "1.0.0"
@@ -143,9 +143,9 @@ def replay_file(entries: Sequence[Entry], scope: str) -> dict[str, Any]:
     return {"format": "pinot.semantic.eval/v1", "cases": found}
 
 
-def tenant_model(tenant: str) -> bytes:
+def tenant_model(tenant: str, source: str) -> bytes:
     """The internal model, bound to one tenant."""
-    model = yaml.safe_load((MODELS / "internal" / "shop_orders.yaml").read_text())
+    model = yaml.safe_load(source)
     model["description"] = (
         f"{model['description'].strip()} Only the orders of the tenant {tenant}."
     )
@@ -213,12 +213,12 @@ def files(entries: Sequence[Entry] = CASES) -> dict[str, bytes]:
     written: dict[str, bytes] = {"cases.json": _json(cases_file(entries))}
     for scope in SCOPES:
         written[f"replay/{scope}.json"] = _json(replay_file(entries, scope))
-    written["models/internal/shop_orders.yaml"] = (
-        MODELS / "internal" / "shop_orders.yaml"
-    ).read_bytes()
+    # Normalize checkout line endings before hashing or deriving tenant models.
+    source = (MODELS / "internal" / "shop_orders.yaml").read_text(encoding="utf-8")
+    written["models/internal/shop_orders.yaml"] = source.encode("utf-8")
     for scope, tenant in SCOPES.items():
         if tenant:
-            written[f"models/{scope}/shop_orders.yaml"] = tenant_model(tenant)
+            written[f"models/{scope}/shop_orders.yaml"] = tenant_model(tenant, source)
     for name, rows in data.tables():
         written[f"data/{name}.jsonl"] = _jsonl(rows)
         definition = {
@@ -281,11 +281,14 @@ def manifest(entries: Sequence[Entry], written: Mapping[str, bytes]) -> dict:
 
 def write(output: Path, *, force: bool = False) -> dict[str, bytes]:
     """Write the build to a folder that is empty, new, or an earlier build."""
-    if output.exists() and any(output.iterdir()):
-        earlier = (output / "manifest.json").is_file()
-        if not (earlier or force):
+    if not force and output.exists() and any(output.iterdir()):
+        try:
+            prior = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prior = None
+        if not isinstance(prior, dict) or prior.get("format") != FORMAT:
             raise FileExistsError(
-                f"{output} has files, and no manifest.json of an earlier build"
+                f"{output} has files and no manifest from an earlier benchmark build"
             )
     written = files()
     for path, content in written.items():

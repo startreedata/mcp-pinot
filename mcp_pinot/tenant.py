@@ -29,7 +29,6 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-import hashlib
 import hmac
 import json
 import logging
@@ -290,6 +289,11 @@ def _is_predicate(node: object, binding: TenantColumn, value: int | str) -> bool
         or column.name != binding.column
     ):
         return False
+    # SQLGlot represents a negative integer as Neg(Literal), not one literal.
+    if isinstance(literal, exp.Neg):
+        if binding.type == "STRING" or not isinstance(value, int) or value >= 0:
+            return False
+        literal, value = literal.this, -value
     if not isinstance(literal, exp.Literal):
         return False
     is_text = binding.type == "STRING"
@@ -629,6 +633,13 @@ class Guard:
         )
         return report
 
+    def refresh_delay(self) -> float:
+        """Refresh at 80% of the proof lifetime, including inventory and query time."""
+        report = self.report
+        if report.state != "passed":
+            return min(60.0, self.interval * 0.8)
+        return max(0.0, self.interval * 0.8 - (self.clock() - report.checked_at))
+
     def start(self) -> None:
         """Run the proof again every interval, in a thread of its own."""
         if self._thread is not None:
@@ -636,7 +647,7 @@ class Guard:
 
         def loop() -> None:
             # Refresh before expiry, allowing time to read the inventory and counts.
-            while not self._stop.wait(self.interval * 0.8):
+            while not self._stop.wait(self.refresh_delay()):
                 self.prove()
 
         self._thread = Thread(target=loop, name="tenant-proof", daemon=True)
@@ -1051,7 +1062,8 @@ def _check_credentials(
     server: PinotClient, tenants: Mapping[str, Tenant], build: Connect
 ) -> None:
     """Refuse a tenant without a credential, or with one that another one has."""
-    seen = {hashlib.sha256(_authorization(server).encode()).digest(): "the server"}
+    # Compare the headers only during startup. Never persist or log their values.
+    seen = {_authorization(server): "the server"}
     for tenant in tenants.values():
         secret = _authorization(build(tenant, {}))
         if not secret:
@@ -1059,13 +1071,12 @@ def _check_credentials(
                 f"tenants.{tenant.name}.credential: it resolves to no credential. "
                 "Each tenant needs its own."
             )
-        fingerprint = hashlib.sha256(secret.encode()).digest()
-        if other := seen.get(fingerprint):
+        if other := seen.get(secret):
             raise TenantError(
                 f"tenants.{tenant.name}.credential: it is the same as that of "
                 f"{other}. A tenant can't share a credential."
             )
-        seen[fingerprint] = f"tenant {tenant.name}"
+        seen[secret] = f"tenant {tenant.name}"
 
 
 def _only(content: Any, keys: set[str], place: str) -> None:

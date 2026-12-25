@@ -34,8 +34,11 @@ A column marked `isSegmentPartitioned` in either table part can make Pinot add
 the segment counts. If the same 300 users occur in two segments, that returns
 600. The result can look complete even when it is wrong.
 
-The lock records `segment_partitioned: true` for a flagged column. Compiled
-metrics, verified templates and governed SQL return `EXACTNESS_UNAVAILABLE`
+The lock records `segment_partitioned: true` for a flagged column. Exact distinct
+counts check current table metadata even when the model is cached. Verified
+templates that explicitly sum segment counts with
+`SEGMENTPARTITIONEDDISTINCTCOUNT` are refused even on an unflagged column.
+Compiled metrics, verified templates and governed SQL return `EXACTNESS_UNAVAILABLE`
 before dispatching an exact count on it. This also applies to a correctly
 partitioned field. A sampled comparison with HLL cannot certify disjointness
 across every segment and time window. Use an explicitly approximate metric if

@@ -4,9 +4,11 @@ from contextlib import nullcontext
 import json
 
 import pytest
+import requests
 from semantic_pinot import FakePinot, events, events_model, events_table, serve
-from test_agent_answers import GOOD, ask
+from test_agent_answers import GOOD, Client, ask, execution, write
 
+from mcp_pinot.agent_answers import sql_answer
 from mcp_pinot.semantic import deadlines
 from mcp_pinot.semantic.budget import partitioned_counts
 from mcp_pinot.semantic.locks import check_drift, lock_text
@@ -53,7 +55,7 @@ def query(service, metric, agent=False, **more):
         return service.query_metrics(QueryRequest.model_validate(asked)).content
 
 
-def written(item, where, pinot, agent):
+def written(item, where, pinot, agent, *, warm=False):
     """Run a verified query that has one number."""
     lines = [f'SELECT {item} AS "u"', 'FROM "events"']
     lines += ["WHERE {{time_range}} AND {{default_filters}}", where, "LIMIT {{limit}}"]
@@ -64,6 +66,9 @@ def written(item, where, pinot, agent):
         "sql": "\n".join(lines),
     }
     service = serve(pinot, model(verified_queries=[saved]))
+    if warm:
+        service.session("events")
+        pinot.definitions["events"]["offline"]["fieldConfigList"] = FLAG
     request = VerifiedRequest.model_validate(
         {"dataset": "events", "id": "asked", "time": WEEK}
     )
@@ -118,7 +123,8 @@ def test_a_lock_has_the_flag_only_where_it_is_true(tmp_path):
         "user_id"
     ]
     # Without the flag, it is the same lock as before.
-    assert columns["user_id"].pop("segment_partitioned") is True
+    partitioned = columns["user_id"].pop("segment_partitioned")
+    assert partitioned is True
     assert content == json.loads(plain)
 
     lock = tmp_path / "events.lock"
@@ -169,6 +175,41 @@ def test_other_compiled_counts_still_run(agent):
     assert plain["status"] == "complete" and "approximation" not in plain
 
 
+@pytest.mark.parametrize("agent", [False, True])
+def test_exact_count_rechecks_partitioning_after_an_ordinary_call(agent):
+    pinot = flagged([])
+    service = serve(pinot, model())
+    assert query(service, "event_count", agent)["status"] == "complete"
+    pinot.definitions["events"]["offline"]["fieldConfigList"] = FLAG
+    pinot.queries.clear()
+    assert codes(query(service, "active_users", agent, exactness="exact")) == [CODE]
+    assert not counts_users(pinot)
+
+
+@pytest.mark.parametrize(
+    "error, code",
+    [(requests.Timeout, "TIMEOUT"), (requests.ConnectionError, "BROKER_UNAVAILABLE")],
+)
+def test_exact_count_requires_a_current_definition(error, code):
+    pinot = flagged([])
+    service = serve(pinot, model())
+    assert query(service, "event_count", agent=True)["status"] == "complete"
+    pinot.definitions["events"] = error()
+    pinot.queries.clear()
+    answer = query(service, "people", agent=True)
+    assert answer["incomplete"]["code"] == code
+    assert "rows" not in answer and not counts_users(pinot)
+
+
+def test_ordinary_metrics_still_use_cached_metadata(monkeypatch):
+    pinot = flagged([])
+    service = serve(pinot, model())
+    service.session("events")
+    monkeypatch.setattr(pinot, "get_table_definition", lambda _: pytest.fail("read"))
+    for metric in ("event_count", "active_users"):
+        assert query(service, metric, agent=True)["status"] == "complete"
+
+
 def test_the_look_at_the_broker_uses_a_column_without_the_flag():
     # The plan for a flagged column would hide that the broker estimates the others.
     pinot = flagged()
@@ -183,6 +224,19 @@ def test_the_look_at_the_broker_uses_a_column_without_the_flag():
 
 
 # SQL that an owner wrote.
+
+
+@pytest.mark.parametrize("agent", [False, True])
+def test_verified_sql_rechecks_partitioning_and_refuses_a_forced_rewrite(agent):
+    pinot = flagged([])
+    assert codes(
+        written('DISTINCTCOUNT("user_id")', USERS, pinot, agent, warm=True)
+    ) == [CODE]
+    assert not pinot.queries
+    pinot = flagged([])
+    forced = 'SEGMENT_PARTITIONED_DISTINCT_COUNT("user_id")'
+    assert codes(written(forced, USERS, pinot, agent)) == [CODE]
+    assert not pinot.queries
 
 
 @pytest.mark.parametrize("agent", [False, True])
@@ -248,6 +302,19 @@ def test_the_check_finds_a_count_wherever_it_is(items, rest, names):
 
 def governed(item, where):
     return GOOD.replace("SUM(amount)", item).replace(" LIMIT", f" {where} LIMIT")
+
+
+def test_governed_sql_rechecks_partitioning_after_a_cached_read():
+    pinot = flagged([])
+    service = serve(pinot, model())
+    service.session("events")
+    pinot.definitions["events"]["offline"]["fieldConfigList"] = FLAG
+    client = Client(pinot, execution([[123]]))
+    answer = sql_answer(
+        write(governed("COUNT(DISTINCT user_id)", USERS)), client, service
+    )
+    assert answer["reasons"][0]["code"] == CODE
+    assert not client.calls and not pinot.queries
 
 
 @pytest.mark.parametrize("item", ["COUNT(DISTINCT user_id)", "DISTINCTCOUNT(USER_ID)"])

@@ -52,7 +52,7 @@ env:
   SEMANTIC_LOCK_PATH: ${{ inputs.lock || vars.SEMANTIC_LOCK_PATH }}
   SEMANTIC_DRIFT_ENVIRONMENT: ${{ inputs.environment || vars.SEMANTIC_DRIFT_ENVIRONMENT }}
   # Scheduled runs and pull requests have no inputs, and then drafts are left out.
-  SEMANTIC_APPROVED_ONLY: ${{ inputs.approved_only != false }}
+  SEMANTIC_APPROVED_ONLY: ${{ github.event_name != 'workflow_dispatch' || inputs.approved_only }}
 
 jobs:
   offline:

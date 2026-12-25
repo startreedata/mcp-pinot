@@ -239,10 +239,13 @@ class PinotClient:
 
         ``broker_parameters`` go into the URL of every generated query, as a tenant
         client of the agent profile needs for a broker row-filter template. The
-        server sets them; no caller value reaches them.
+        server sets them. An empty mapping means a tenant with a static row
+        policy. Only non-tenant clients omit this argument.
         """
         self.config = config
-        self.broker_parameters = dict(broker_parameters or {})
+        self.broker_parameters = (
+            dict(broker_parameters) if broker_parameters is not None else None
+        )
         self.insights: list[str] = []
         self._conn = None
         # Store filters separately to avoid mutating config
@@ -717,7 +720,7 @@ class PinotClient:
                 seconds = min(seconds, budget.left_ms() / 1000)
                 if seconds < 0.001:
                     raise BeforeSubmission("The agent call has no time left for Pinot.")
-            if self.broker_parameters:
+            if self.broker_parameters is not None:
                 options = (*options, "workloadName=agents-tenant")
             elif deadlines.is_agent():
                 options = (*options, "workloadName=agents-internal")

@@ -107,7 +107,7 @@ class Answers(_Frozen):
 
 def read_grade(text: str) -> Grade | None:
     """Take the grade from the last answer block of a text, or None."""
-    blocks = _BLOCK.findall(text)
+    blocks = _BLOCK.findall(text.replace("\r\n", "\n"))
     if not blocks:
         return None
     try:

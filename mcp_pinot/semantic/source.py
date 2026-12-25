@@ -31,7 +31,7 @@ from .engine import UNREADABLE, Answer, Cache, Pinot, WaitTimeout, run
 from .findings import Reason
 from .forecast import predict
 from .model import Model
-from .physical import NUMBERS, Clock, Column, Value, literal, quote, read_table
+from .physical import NUMBERS, Clock, Column, Table, Value, literal, quote, read_table
 from .resolver import Spellings
 from .syntax import calls
 from .templates import Template
@@ -137,11 +137,14 @@ class Source:
 
     def open(self, model: Model, templates: Mapping[str, Template]) -> "Session":
         """Start a request on one dataset."""
+        current: Table | None = None
 
         def load() -> Bound:
+            nonlocal current
             name = model.dataset.table
             definition = self.pinot.get_table_definition(name)
-            return bind(model, read_table(name, definition), templates)
+            current = read_table(name, definition)
+            return bind(model, current, templates)
 
         deadline = clock.monotonic() + CALL_SECONDS
         # Old definitions are still good for an outage. The rest is of no use any more.
@@ -158,7 +161,7 @@ class Source:
             # Someone may be fixing it, so look again next time.
             self.facts.drop(model.id)
         call_id = self.call_id() or uuid4().hex
-        return Session(self, bound, self.now(), deadline, call_id)
+        return Session(self, bound, self.now(), deadline, call_id, current=current)
 
 
 @dataclass(slots=True)
@@ -184,6 +187,24 @@ class Session:
     answer_query_sent: bool = False
     dry_run: bool = False
     forecast: dict[str, Any] = field(default_factory=dict)
+    current: Table | None = None
+
+    def exact_columns(self) -> Mapping[str, Column]:
+        """Check partition flags once per exact-count call, even on a cache hit."""
+        if self.current is None:
+            table = self.bound.table
+            self.ensure_in_time()
+            definition = self.source.pinot.get_table_definition(table.name)
+            self.ensure_in_time()
+            current = read_table(table.name, definition)
+            if current != table:
+                self.source.facts.drop(self.bound.model.id)
+            if current is None or not table.columns.keys() <= current.columns.keys():
+                raise CheckFailedError(
+                    Reason("STALE_MODEL", "The table definition changed.")
+                )
+            self.current = current
+        return self.current.columns
 
     def plan_cost(self, sql: str) -> Reason | None:
         """Apply the model's cost policy to the statement that would reach Pinot."""

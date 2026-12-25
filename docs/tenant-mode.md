@@ -124,8 +124,9 @@ the server's own client, and only for the tenant's tables.
 
 ## The startup proof
 
-A proof is stale 600 seconds after it passed. The server proves again at load and then
-every 480 seconds, so a healthy broker never lets a proof go stale. Each time it
+A proof expires 600 seconds after the earlier of the inventory observation and the
+start of the checks. The server checks at startup and starts refreshing at 480 seconds
+from that same point. A failed check is retried after 60 seconds. Each time it
 checks the real broker with the two canaries. For each tenant-bound dataset and each
 canary:
 

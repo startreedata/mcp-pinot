@@ -294,7 +294,7 @@ class Question:
         An exact count that Pinot may get wrong is refused, whoever asks for it.
         """
         measures = map(self.bound.measures.get, self.bound.model.measures_of(metric))
-        if columns := _partitioned(measures):
+        if columns := _partitioned(measures, self.session):
             self.findings.refuse(
                 "EXACTNESS_UNAVAILABLE",
                 f"{metric.id} needs an exact distinct count, but "
@@ -306,7 +306,7 @@ class Question:
             return metric
         name = metric.exact_measure or ""
         exact = self.bound.measures.get(name)
-        columns = _partitioned([exact])
+        columns = _partitioned([exact], self.session)
         if exact and not columns and not how_estimated(exact, self.rules):
             return metric.model_copy(update={"measure": name, "exact_measure": None})
         why = "has no exact variant here"
@@ -1180,7 +1180,9 @@ def how_estimated(measure: BoundMeasure, rules: BrokerRules) -> str:
     return ""
 
 
-def _partitioned(measures: Iterable[BoundMeasure | None]) -> list[str]:
+def _partitioned(
+    measures: Iterable[BoundMeasure | None], session: Session
+) -> list[str]:
     """Name the columns marked isSegmentPartitioned that measures count exactly."""
     names = [
         item.column.name
@@ -1188,7 +1190,7 @@ def _partitioned(measures: Iterable[BoundMeasure | None]) -> list[str]:
         if item
         and item.spec.aggregation == "distinct_count"
         and item.column
-        and item.column.segment_partitioned
+        and session.exact_columns()[item.column.name].segment_partitioned
     ]
     return list(dict.fromkeys(names))
 

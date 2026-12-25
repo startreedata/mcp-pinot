@@ -292,7 +292,21 @@ class _Written:
     def answer(self) -> Outcome:
         """Fill the slots, run the SQL and read its rows."""
         session, findings, request = self.session, self.findings, self.request
-        if columns := partitioned_counts(self.template.select, self.table):
+        functions = {
+            call_name(call) for call in self.template.select.find_all(exp.Anonymous)
+        }
+        if "SEGMENTPARTITIONEDDISTINCTCOUNT" in functions:
+            findings.refuse(
+                "EXACTNESS_UNAVAILABLE",
+                f"The SQL of {self.query.id} adds distinct counts across segments. "
+                "Values can occur in more than one segment. Use DISTINCTCOUNT instead.",
+            )
+            return Outcome()
+        if functions & {"DISTINCTCOUNT", "DISTINCTCOUNTMV"}:
+            current = {key.lower(): col for key, col in session.exact_columns().items()}
+        else:
+            current = self.table
+        if columns := partitioned_counts(self.template.select, current):
             # No parameter and no range changes that, so nothing needs to be asked.
             findings.refuse(
                 "EXACTNESS_UNAVAILABLE",

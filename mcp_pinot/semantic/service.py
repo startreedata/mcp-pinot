@@ -524,17 +524,18 @@ class Service:
             # The table has changed since its definition was read, and what the request
             # needs can still be there. So start once more, in what is left of the time.
             try:
-                bound = self._open(entry).bound
+                reopened = self._open(entry)
             except (TimeoutError, *UNREACHABLE) as error:
                 if not deadlines.is_agent():
                     raise
-                # The first attempt already sent SQL. Keep its cost and request id.
-                if isinstance(error, (TimeoutError, *TRANSPORT_TIMEOUTS)):
-                    reason = Reason("TIMEOUT", "The model refresh timed out.")
-                else:
-                    reason = Reason("BROKER_UNAVAILABLE", "Pinot is unavailable.")
-                return _failed(session, reason, findings)
-            session = replace(session, bound=bound, near=(), is_stale=False)
+                return _failed_refresh(session, error, findings)
+            session = replace(
+                session,
+                bound=reopened.bound,
+                current=reopened.current,
+                near=(),
+                is_stale=False,
+            )
             result = self._answer(tool, request, work, session)
         return result
 
@@ -558,6 +559,10 @@ class Service:
             done = work(session, findings)
             # A late answer is not whole, even if every query of it came in time.
             session.ensure_in_time()
+        except (TimeoutError, *UNREACHABLE) as error:
+            if not deadlines.is_agent():
+                raise
+            return _failed_refresh(session, error, findings)
         except CheckFailedError as error:
             if not findings.stop:
                 return _failed(session, error.reason, findings)
@@ -619,6 +624,15 @@ def _answer_of(error: Exception) -> str:
     if isinstance(error, requests.exceptions.InvalidJSONError):
         return "Pinot's controller gives an answer that can't be read"
     return ""
+
+
+def _failed_refresh(session: Session, error: Exception, findings: Findings) -> Result:
+    """Keep the cost and request id of any SQL sent before a metadata refresh."""
+    if isinstance(error, (TimeoutError, *TRANSPORT_TIMEOUTS)):
+        reason = Reason("TIMEOUT", "The model refresh timed out.")
+    else:
+        reason = Reason("BROKER_UNAVAILABLE", "Pinot is unavailable.")
+    return _failed(session, reason, findings)
 
 
 def _failed(session: Session, reason: Reason, findings: Findings) -> Result:

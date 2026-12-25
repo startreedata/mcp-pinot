@@ -18,7 +18,9 @@ from .budget import (
     call_name,
     format_bytes,
     groups_limit,
+    partitioned_counts,
     shape_of,
+    why_untrusted,
     written_size,
 )
 from .engine import EVERY_GROUP, UNREADABLE, Answer
@@ -290,6 +292,14 @@ class _Written:
     def answer(self) -> Outcome:
         """Fill the slots, run the SQL and read its rows."""
         session, findings, request = self.session, self.findings, self.request
+        if columns := partitioned_counts(self.template.select, self.table):
+            # No parameter and no range changes that, so nothing needs to be asked.
+            findings.refuse(
+                "EXACTNESS_UNAVAILABLE",
+                f"The SQL of {self.query.id} needs an exact distinct count, but "
+                f"{why_untrusted(columns)}. Its owner can use DISTINCTCOUNTHLL.",
+            )
+            return Outcome()
         coverage, window = settle_time(
             session, TimeSpec(range=request.time), request.as_of, findings, ("time",)
         )
@@ -320,7 +330,9 @@ class _Written:
                 # Rows up to one more than the groups that are allowed count them.
                 fetch = max(fetch, groups + 1)
         sql = self.template.render({**slots, LIMIT: str(fetch)}, extra)
-        session.plan_cost(sql)
+        if denied := session.plan_cost(sql):
+            findings.reasons.append(denied)
+            return Outcome()
         covers = f"For {covered(coverage, window)}"
         if self.said:
             covers += f"{',' if window else ''} with {', and '.join(self.said)}"

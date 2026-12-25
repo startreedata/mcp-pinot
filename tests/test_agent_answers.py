@@ -399,6 +399,13 @@ def test_sql_outside_of_the_plain_form_is_refused_and_never_sent(
     assert render_answer(answer).startswith(f"REFUSED {code}")
 
 
+def test_governed_sql_observes_the_same_cost_policy() -> None:
+    model = events_model(policy={"allowed_cost_classes": ["A"]})
+    answer, client = ask(GROUPS, model=model)
+    assert answer["reasons"][0]["code"] == "COST_CLASS_NOT_ALLOWED"
+    assert client.calls == []
+
+
 def test_the_model_decides_what_governed_sql_may_read() -> None:
     small = events_model(policy={"max_rows": 10})
     answer, _ = ask(GOOD.replace("LIMIT 5", "LIMIT 50"), model=small)

@@ -62,6 +62,42 @@ existing Secret instead, leave `mcp.auth.staticToken` empty and supply
 `MCP_STATIC_TOKEN` through `env.additional` — the chart then renders no
 `MCP_STATIC_TOKEN` of its own, so the env var is not declared twice.
 
+## Serve approved semantic models
+
+Mount the models, their lock and a server-owned [agent policy](../docs/agent-profile.md)
+read-only. For example, add these values to a deployment with OAuth configured.
+Create the Secret separately and keep it out of the chart and version control.
+
+```yaml
+mcp:
+  auth:
+    provider: oauth
+  semanticModels: /etc/semantic/models
+  semanticLock: /etc/semantic/models.lock.json
+  agentProfile: /etc/semantic/policy.json
+volumes:
+  additional:
+    - name: semantic
+      secret:
+        secretName: pinot-semantic
+        items:
+          - {key: model.yaml, path: models/model.yaml}
+          - {key: models.lock.json, path: models.lock.json}
+          - {key: policy.json, path: policy.json}
+volumeMounts:
+  additional:
+    - {name: semantic, mountPath: /etc/semantic, readOnly: true}
+```
+
+The server checks the lock on startup. Roll out a new pod after updating the
+Secret. A failed check prevents startup. Keep incident tools on a separate server.
+
+For [tenant mode](../docs/tenant-mode.md), also set `mcp.agentTenants` to the
+mounted tenant configuration path, supply the per-tenant credentials from
+Secrets and keep the [version evidence](../docs/tenant-proof.md) refreshed.
+The chart requires an HTTP agent profile with OAuth. A failed broker proof
+stops tenant answers even if the pod itself is healthy.
+
 ## Preserve OAuth registrations across restarts
 
 By default, FastMCP stores OAuth registrations and token state under the

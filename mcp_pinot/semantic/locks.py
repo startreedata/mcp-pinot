@@ -38,6 +38,8 @@ _ROLES = {
 }
 _ENTRY_KEYS = {"id": str, "status": str, "version": str, "fingerprint": str}
 _STATUSES = {"draft", "approved"}
+# This key is only there if it is true.
+_PARTITIONED = "segment_partitioned"
 
 
 class LockError(ValueError):
@@ -334,6 +336,9 @@ def _entry(model: Model, table: Table, payload: Mapping[str, Any]) -> dict[str, 
                 for part, found in indexes.items()
             },
         }
+        if column.segment_partitioned:
+            # Left out otherwise, so that the locks of other tables stay as they are.
+            columns[column.name][_PARTITIONED] = True
     used = {name for name, facts in columns.items() if facts is not None}
     # COUNT(*) can use a tree even if the model names none of its dimensions.
     if any(item.aggregation == "count" for item in model.measures):
@@ -392,7 +397,9 @@ def _differences(old: Any, new: Any, place: str = "") -> Iterator[str]:
     if isinstance(old, dict) and isinstance(new, dict):
         for key in sorted(old.keys() | new.keys(), key=str):
             here = f"{place}.{key}" if place else str(key)
-            if key not in new:
+            if key == _PARTITIONED and True in (old.get(key), new.get(key)):
+                yield from _differences(old.get(key, False), new.get(key, False), here)
+            elif key not in new:
                 yield f"{here}: was {_shown(old[key])}, and the model no longer uses it"
             elif key not in old:
                 yield f"{here}: is {_shown(new[key])}, and isn't in the lock"

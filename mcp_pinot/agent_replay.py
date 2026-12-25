@@ -29,11 +29,16 @@ ReplayToken = Annotated[
 
 @dataclass(frozen=True, slots=True)
 class Replay:
-    """Scope a time anchor to an already authorised caller and model."""
+    """Scope a time anchor to an already authorised caller and model.
+
+    ``binding`` names the tenant binding of a tenant caller, so that a token never
+    crosses tenants, even for the same principal. It is empty for internal callers.
+    """
 
     principal: str
     audience: str
     model: Model
+    binding: str = ""
 
     def _signature(self, payload: str) -> str:
         context = json.dumps(
@@ -41,6 +46,7 @@ class Replay:
                 "psm.as_of/v1",
                 self.principal,
                 self.audience,
+                self.binding,
                 self.model.id,
                 self.model.version,
                 self.model.hash,

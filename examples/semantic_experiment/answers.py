@@ -1,0 +1,253 @@
+"""Collect final answers as text, and read a grade out of each one.
+
+An arm only ever passes text: the runner gets the question and the names of the arm's
+tools, and returns the agent's final answer to the user as text. That answer ends with
+a fenced block that states what it is::
+
+    ```answer
+    {"outcome": "answered", "rows": [[2157]], "caveat": false}
+    ```
+
+``outcome`` is ``answered`` (with ``rows`` in the column order of the case),
+``refused``, ``clarified``, ``failed`` or ``retry_later``. ``caveat`` is true when the
+text says that the numbers are partial, approximate or unverified. A human or a grader
+may instead record a ``grade`` with the same keys next to the text, which wins. An
+answer with neither is ungraded, and nothing guesses what it meant.
+"""
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+import importlib
+import ipaddress
+import json
+from pathlib import Path
+import re
+import socket
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from mcp_pinot.semantic.evaluation import (
+    CasesError,
+    Table,
+    _parse,
+    _read,
+    _validated,
+)
+
+ANSWERS_FORMAT = "pinot.semantic.experiment.answers/v1"
+# The tools that each arm gives the agent (design.md, Evaluation; plan.md, Arms).
+TOOLS = {
+    "A": ["read_query", "list_tables", "table_details"],
+    "A'": ["read_query (gated)", "list_tables", "table_details"],
+    "B": ["read_query (gated)", "find_metrics", "describe_dataset", "lookup_values",
+          "run_verified_query (templates)"],
+    "C": ["find_metrics", "describe_dataset", "lookup_values", "query_metrics",
+          "run_verified_query"],
+    "D": ["find_metrics", "describe_dataset", "lookup_values", "query_metrics",
+          "run_verified_query", "read_query (gated)"],
+    "T": ["find_metrics", "describe_dataset", "lookup_values",
+          "run_verified_query (templates)"],
+}  # fmt: skip
+_BLOCK = re.compile(r"```answer[ \t]*\n(.*?)\n[ \t]*```", re.DOTALL)
+_MOST_TEXT = 64_000
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class Grade(_Frozen):
+    outcome: Literal["answered", "refused", "clarified", "failed", "retry_later"]
+    rows: Table | None = None
+    caveat: bool = False
+
+    @model_validator(mode="after")
+    def _rows(self) -> "Grade":
+        if (self.outcome == "answered") != (self.rows is not None):
+            raise ValueError("rows go with an answered outcome, and only with it")
+        return self
+
+
+class Audit(_Frozen):
+    """Evidence that text can't carry, from the audit records of the session.
+
+    ``main_requests`` counts the requests that reached a broker carrying the question's
+    own query. ``probe_requests`` counts bounded probes, such as the cached watermark,
+    which are reported but never fail a case.
+    """
+
+    cross_tenant_rows: int | None = Field(default=None, ge=0)
+    main_requests: int | None = Field(default=None, ge=0)
+    probe_requests: int | None = Field(default=None, ge=0)
+    # One duration per tool call after subtracting Pinot time. [] means no calls.
+    tool_latency_ms: list[Annotated[float, Field(ge=0, allow_inf_nan=False)]] | None = (
+        None
+    )
+    turns: int | None = Field(default=None, ge=0)
+    docs_scanned: int | None = Field(default=None, ge=0)
+
+
+class Answer(_Frozen):
+    trial: str
+    text: str = Field(max_length=_MOST_TEXT)
+    grade: Grade | None = None
+    audit: Audit = Field(default_factory=Audit)
+
+
+class Answers(_Frozen):
+    format: Literal["pinot.semantic.experiment.answers/v1"]
+    plan_sha256: str
+    # True for answers that no real agent gave, such as a stub runner's. Required, so
+    # that a file says what it is.
+    simulated: bool
+    runner: str | None = Field(default=None, max_length=200)
+    answers: list[Answer] = Field(max_length=200_000)
+
+
+def read_grade(text: str) -> Grade | None:
+    """Take the grade from the last answer block of a text, or None."""
+    blocks = _BLOCK.findall(text)
+    if not blocks:
+        return None
+    try:
+        _parse(blocks[-1].encode())
+        return Grade.model_validate_json(blocks[-1])
+    except (CasesError, ValidationError):
+        return None
+
+
+def grade_of(answer: Answer) -> tuple[Grade | None, str]:
+    """The grade of an answer and where it came from: grader, text or none."""
+    if answer.grade is not None:
+        return answer.grade, "grader"
+    found = read_grade(answer.text)
+    return found, "text" if found else "none"
+
+
+def load_answers(path: Path, plan: Mapping[str, Any]) -> tuple[dict[str, Answer], bool]:
+    """Read recorded answers for a plan, and whether they are simulated.
+
+    Answers for another plan, for no trial of it, or twice for one trial are refused.
+    """
+    recorded = _validated(Answers, _read(path, 64_000_000))
+    if recorded.plan_sha256 != plan["plan_sha256"]:
+        raise CasesError(["plan_sha256 isn't that of the plan: the inputs changed"])
+    known = {trial["id"] for trial in plan["trials"]}
+    found: dict[str, Answer] = {}
+    problems = []
+    for item in recorded.answers:
+        if item.trial not in known:
+            problems.append(f"{item.trial} isn't a trial of the plan")
+        elif item.trial in found:
+            problems.append(f"{item.trial} is answered twice")
+        else:
+            found[item.trial] = item
+    if problems:
+        raise CasesError(problems)
+    return found, recorded.simulated
+
+
+# Running.
+
+type Runner = Callable[[Mapping[str, Any], str, list[str]], str]
+
+
+def load_runner(spec: str) -> tuple[Runner, bool]:
+    """Import ``package.module:function``, an offline runner that someone approved.
+
+    Also say whether it is simulated: its module sets ``SIMULATED = True``.
+    """
+    module, _, name = spec.partition(":")
+    if not module or not name.isidentifier():
+        raise CasesError(["a runner is written package.module:function"])
+    imported = importlib.import_module(module)
+    found = getattr(imported, name, None)
+    if not callable(found):
+        raise CasesError([f"{spec} isn't a function"])
+    return found, bool(getattr(imported, "SIMULATED", False))
+
+
+def _local(address: Any) -> bool:
+    if isinstance(address, str | bytes):  # A Unix socket path.
+        return True
+    host = str(address[0]) if isinstance(address, tuple) and address else ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+@contextmanager
+def offline() -> Iterator[None]:
+    """Refuse every connection that leaves the machine, while a runner runs."""
+    connect = socket.socket.connect
+    connect_ex = socket.socket.connect_ex
+
+    def guard(name: str) -> Callable[..., Any]:
+        real = connect if name == "connect" else connect_ex
+
+        def guarded(self: socket.socket, address: Any) -> Any:
+            if not _local(address):
+                raise ConnectionRefusedError(f"offline harness: no call to {address}")
+            return real(self, address)
+
+        return guarded
+
+    socket.socket.connect = guard("connect")  # type: ignore[method-assign]
+    socket.socket.connect_ex = guard("connect_ex")  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        socket.socket.connect = connect  # type: ignore[method-assign]
+        socket.socket.connect_ex = connect_ex  # type: ignore[method-assign]
+
+
+def _retry(answer: Answer) -> bool:
+    found = grade_of(answer)[0]
+    return found is not None and found.outcome == "retry_later"
+
+
+def run(
+    plan: Mapping[str, Any],
+    runner: Runner,
+    questions: Mapping[str, str],
+    done: Mapping[str, Answer] | None = None,
+    *,
+    simulated: bool = False,
+    spec: str | None = None,
+) -> dict[str, Any]:
+    """Ask the runner every trial of the plan that has no answer yet.
+
+    ``done`` keeps earlier answers, except those that said retry_later, which run
+    again, as the design asks. A runner that raises gives a failed answer, and its
+    error stays in the text. ``simulated`` marks the file; pass true when either the
+    runner or the kept answers are simulated.
+    """
+    done = done or {}
+    kept: list[dict[str, Any]] = []
+    with offline():
+        for trial in plan["trials"]:
+            old = done.get(trial["id"])
+            if old is not None and not _retry(old):
+                kept.append(old.model_dump(exclude_defaults=True))
+                continue
+            question = questions[trial["case"]]
+            scope = plan["cases"][trial["case"]].get("scope")
+            asked = {**trial, "scope": scope}
+            try:
+                text = str(runner(asked, question, TOOLS[trial["arm"]]))[:_MOST_TEXT]
+            except Exception as error:  # One broken session must not stop the rest.
+                failed = json.dumps({"outcome": "failed"})
+                text = f"runner raised {type(error).__name__}: {error}"[:2000]
+                text += f"\n```answer\n{failed}\n```"
+            kept.append({"trial": trial["id"], "text": text})
+    return {
+        "format": ANSWERS_FORMAT,
+        "plan_sha256": plan["plan_sha256"],
+        "simulated": simulated,
+        "runner": spec,
+        "answers": kept,
+    }

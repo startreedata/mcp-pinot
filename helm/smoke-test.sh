@@ -56,6 +56,32 @@ out=$(render --set-string 'mcp.semanticModels=/app/config/semantic models')
 matches 'name: MCP_SEMANTIC_MODELS' || fail "semantic models not rendered"
 matches 'value: "/app/config/semantic models"' || fail "semantic models path changed"
 
+# Paths with spaces survive as individual arguments to run.sh.
+out=$(render --set mcp.auth.provider=oauth --set-string mcp.semanticModels=/etc/models \
+  --set-string 'mcp.agentProfile=/etc/agent policy.json' \
+  --set-string 'mcp.agentTenants=/etc/tenant bindings.json' \
+  --set-string 'mcp.semanticLock=/etc/model lock.json')
+matches_ere '^            - --agent-tenants$' || fail "tenant mode flag missing"
+matches_ere '^            - "/etc/tenant bindings\.json"$' || fail "tenant path changed"
+if render --set mcp.auth.provider=static --set mcp.semanticModels=/models \
+    --set mcp.agentProfile=/policy --set mcp.agentTenants=/tenants >/dev/null 2>&1; then
+  fail "static authentication alone accepted for tenant mode"
+fi
+matches_ere '^            - --agent-profile$' || fail "agent profile flag missing"
+matches_ere '^            - "/etc/agent policy\.json"$' || fail "agent policy path changed"
+matches_ere '^            - --semantic-lock$' || fail "model lock flag missing"
+matches_ere '^            - "/etc/model lock\.json"$' || fail "model lock path changed"
+if render --set mcp.semanticLock=/lock >/dev/null 2>&1; then
+  fail "lock without models accepted"
+fi
+if render --set mcp.semanticModels=/models --set mcp.agentProfile=default >/dev/null 2>&1; then
+  fail "HTTP agent profile accepted without authentication"
+fi
+if render --set mcp.auth.provider=oauth --set mcp.semanticModels=/models \
+    --set mcp.agentProfile=/policy --set mcp.incidentProfilesFile=/profiles >/dev/null 2>&1; then
+  fail "agent and incident profiles cannot share a server"
+fi
+
 # provider=static: AUTH_PROVIDER + MCP_STATIC_TOKEN from the chart Secret.
 out=$(render_exposed \
   --set mcp.auth.provider=static --set mcp.auth.staticToken=s3cret)

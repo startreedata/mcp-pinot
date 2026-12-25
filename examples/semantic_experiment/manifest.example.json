@@ -1,0 +1,20 @@
+{
+  "format": "pinot.semantic.experiment/v1",
+  "cases_file": "../semantic_eval/airline_stats.json",
+  "cases_sha256": "REPLACE with the output of: python -m examples.semantic_experiment freeze --cases examples/semantic_eval/airline_stats.json",
+  "models": [
+    {"id": "model-a-large", "family": "family-a"},
+    {"id": "model-a-small", "family": "family-a"},
+    {"id": "model-b-large", "family": "family-b"}
+  ],
+  "repeats": 3,
+  "seed": 20270310,
+  "cases": [
+    {"id": "flights_last_7_days", "kind": "pulse"},
+    {"id": "top_10_origins_last_7_days", "kind": "pulse"},
+    {"id": "as_of_after_the_data", "kind": "refuse"},
+    {"id": "exact_p95_is_unavailable", "kind": "refuse"},
+    {"id": "unknown_dataset", "kind": "refuse"},
+    {"id": "request_without_metrics", "kind": "refuse"}
+  ]
+}

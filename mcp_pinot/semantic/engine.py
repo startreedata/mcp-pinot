@@ -105,6 +105,21 @@ class Pinot(Protocol):
         """Tell whether the table filter lets this server show a table."""
 
 
+class Refused(Exception):
+    """A client of the ``Pinot`` protocol that won't run, or won't keep, a statement.
+
+    Tenant mode raises it when a statement can't carry its tenant predicate, when the
+    startup proof hasn't passed, or when the broker doesn't confirm its row filter.
+    ``sent`` tells whether the statement reached the broker. No rows come with it.
+    """
+
+    def __init__(self, reason: Reason, *, sent: bool = False) -> None:
+        """Keep the reason for the answer."""
+        super().__init__(reason.message)
+        self.reason = reason
+        self.sent = sent
+
+
 @dataclass(frozen=True, slots=True)
 class Answer:
     """Rows, or the reason why they can't be used."""
@@ -139,6 +154,10 @@ def run(
         )
     except MalformedAnswerError:
         native = None
+    except Refused as refusal:
+        logger.warning("Semantic query %s: %s", request_id, refusal.reason.code)
+        sent = request_id if refusal.sent else ""
+        return Answer(sql, sent, (), (), (), refusal.reason, {})
     reason = judge(native) if native else UNREADABLE
     if reason:
         logger.warning(

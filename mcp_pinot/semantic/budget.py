@@ -12,7 +12,7 @@ from .compiler import DEFAULT_COMPRESSION, DEFAULT_LOG2M
 from .conditions import Condition
 from .model import Policy
 from .physical import Column
-from .syntax import function_name, literal_value
+from .syntax import columns_in, function_name, literal_value
 from .templates import slot_of
 from .windows import Window
 
@@ -207,6 +207,41 @@ def call_name(call: exp.Expr) -> str:
     if is_distinct and isinstance(call.expressions[0], exp.Distinct):
         return "DISTINCTCOUNT"
     return name
+
+
+# The exact counts that are, or may become, a sum of the counts of the segments.
+_EXACT_COUNTS = {"DISTINCTCOUNT", "DISTINCTCOUNTMV", "SEGMENTPARTITIONEDDISTINCTCOUNT"}
+
+
+def partitioned_counts(select: exp.Select, table: Mapping[str, Column]) -> list[str]:
+    """Name the columns marked isSegmentPartitioned that SQL counts exactly.
+
+    ``table`` has the columns by lower case name. A column inside of an expression or
+    behind an alias counts, too, whether or not Pinot would see through that.
+    """
+    aliases = {
+        item.alias.lower(): item.this for item in select.expressions if item.alias
+    }
+    found: dict[str, None] = {}
+    for call in select.find_all(exp.Anonymous):
+        if call_name(call) not in _EXACT_COUNTS:
+            continue
+        names = {node.name.lower() for node in columns_in(call)}
+        for name in names & aliases.keys():
+            names |= {node.name.lower() for node in columns_in(aliases[name])}
+        for name in sorted(names):
+            if (column := table.get(name)) and column.segment_partitioned:
+                found[column.name] = None
+    return list(found)
+
+
+def why_untrusted(columns: Sequence[str]) -> str:
+    """Say why columns marked isSegmentPartitioned have no exact distinct count."""
+    return (
+        f"the table marks {', '.join(columns)} isSegmentPartitioned, so Pinot adds up "
+        "the distinct counts of the segments. That is too high if a value is in two "
+        "segments, and nothing here proves that none is"
+    )
 
 
 def _whole(arguments: Sequence[exp.Expr], place: int, default: int) -> int | None:

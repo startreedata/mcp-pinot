@@ -1,0 +1,189 @@
+{
+  "format": "pinot.semantic.lock/v1",
+  "models": [
+    {
+      "fingerprint": "d7a4814760a88236",
+      "id": "airline_stats",
+      "status": "approved",
+      "table": {
+        "columns": {
+          "ArrDel15": {
+            "default": -2147483648,
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "INT"
+          },
+          "ArrDelay": {
+            "default": -2147483648,
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "INT"
+          },
+          "CancellationCode": {
+            "default": "null",
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "STRING"
+          },
+          "Cancelled": {
+            "default": -2147483648,
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "INT"
+          },
+          "Carrier": {
+            "default": "null",
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "STRING"
+          },
+          "DaysSinceEpoch": {
+            "default": null,
+            "indexes": {
+              "offline": []
+            },
+            "kind": "date_time",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": "DAYS",
+            "type": "INT"
+          },
+          "DepDelay": {
+            "default": -2147483648,
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "INT"
+          },
+          "Dest": {
+            "default": "null",
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "STRING"
+          },
+          "Distance": {
+            "default": -2147483648,
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "INT"
+          },
+          "DistanceGroup": {
+            "default": -2147483648,
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "INT"
+          },
+          "Origin": {
+            "default": "null",
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "STRING"
+          },
+          "OriginState": {
+            "default": "null",
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "STRING"
+          },
+          "TailNum": {
+            "default": "null",
+            "indexes": {
+              "offline": []
+            },
+            "kind": "dimension",
+            "single_value": true,
+            "stores_nulls": false,
+            "time_unit": null,
+            "type": "STRING"
+          }
+        },
+        "name": "airlineStats",
+        "parts": [
+          "offline"
+        ],
+        "segment_time_columns": [
+          "DaysSinceEpoch"
+        ],
+        "star_trees": {
+          "offline": [
+            {
+              "aggregations": [
+                {
+                  "column": "*",
+                  "function": "COUNT",
+                  "parameters": {}
+                },
+                {
+                  "column": "ArrDelay",
+                  "function": "MAX",
+                  "parameters": {}
+                }
+              ],
+              "dimensions": [
+                "AirlineID",
+                "Origin",
+                "Dest"
+              ]
+            }
+          ]
+        },
+        "upsert": false
+      },
+      "version": "1.0.0"
+    }
+  ]
+}

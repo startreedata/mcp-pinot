@@ -61,7 +61,9 @@ class Column:
     """One column as the schema and the table config describe it.
 
     With ``hides_default``, a missing value is stored as a default that can't be read
-    from the schema, so any value may be it.
+    from the schema, so any value may be it. With ``segment_partitioned``, a part of
+    the table claims that no value is in two segments. Pinot doesn't check that, and
+    adds up the distinct counts of the segments.
     """
 
     name: str
@@ -72,6 +74,7 @@ class Column:
     stores_nulls: bool
     clock: Clock | None = None
     hides_default: bool = False
+    segment_partitioned: bool = False
 
     @property
     def marks_missing(self) -> bool:
@@ -129,6 +132,7 @@ def read_table(name: str, payload: Mapping[str, Any] | None) -> Table | None:
         _truthy((config.get("tableIndexConfig") or {}).get("nullHandlingEnabled"))
         for config in configs
     )
+    partitioned = _segment_partitioned(configs)
     columns: dict[str, Column] = {}
     times = [*(schema.get("dateTimeFieldSpecs") or []), *_older_time(schema)]
     schema = {**schema, "dateTimeFieldSpecs": times}
@@ -153,6 +157,7 @@ def read_table(name: str, payload: Mapping[str, Any] | None) -> Table | None:
                     else None
                 ),
                 hides_default=written is not None and default is None,
+                segment_partitioned=spec["name"] in partitioned,
             )
     for config in configs:
         own = (config.get("segmentsConfig") or {}).get("timeColumnName")
@@ -169,6 +174,19 @@ def read_table(name: str, payload: Mapping[str, Any] | None) -> Table | None:
         is_realtime=isinstance(payload.get("realtime"), dict),
         parts=_parts(payload, columns),
     )
+
+
+def _segment_partitioned(configs: Sequence[Mapping[str, Any]]) -> set[str]:
+    """Name the columns that any part of the table marks isSegmentPartitioned."""
+    return {
+        spec["name"]
+        for config in configs
+        for spec in _listed(config.get("fieldConfigList"))
+        if isinstance(spec, dict)
+        and isinstance(spec.get("name"), str)
+        and isinstance(properties := spec.get("properties"), dict)
+        and _truthy(properties.get("isSegmentPartitioned"))
+    }
 
 
 # Each index's column list and optional per-column settings in tableIndexConfig.

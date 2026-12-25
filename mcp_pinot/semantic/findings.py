@@ -20,6 +20,7 @@ RETRY: Mapping[str, Retry] = {
     "TIME_RANGE_TOO_LARGE": "fix_request",
     "GRAIN_WINDOW_EXCEEDED": "fix_request",
     "GROUP_BUDGET_EXCEEDED": "fix_request",
+    "COST_CLASS_NOT_ALLOWED": "fix_request",
     "SKETCH_STATE_EXCEEDED": "fix_request",
     "EXACTNESS_UNAVAILABLE": "fix_request",
     "NUM_GROUPS_LIMIT_REACHED": "fix_request",
@@ -40,6 +41,10 @@ RETRY: Mapping[str, Retry] = {
     "CHECK_TIMEOUT": "retry_later",
     "TIMEOUT": "fix_request",
     "BROKER_EXCEPTION": "do_not_retry",
+    # Tenant mode: the startup proof hasn't passed, or a statement lost a lock.
+    "MODEL_UNAVAILABLE": "retry_later",
+    "RLS_NOT_CONFIRMED": "do_not_retry",
+    "TENANT_PREDICATE_UNVERIFIED": "do_not_retry",
 }
 
 

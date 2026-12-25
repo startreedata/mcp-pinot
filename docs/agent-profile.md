@@ -14,7 +14,8 @@ Without `--agent-profile`, the server is exactly as before: 18 tools, or 23 with
 There are no resources, prompts, schema or table tools, and no writes. A tool that a
 caller may not use isn't listed, and calling it gives the same error as a tool that
 doesn't exist. Only approved models are served. Drafts never are. Access is for internal
-callers of one organization: there are no tenants or partners (see [Tenants](#tenants)).
+callers of one organization, unless the opt-in [tenant mode](tenant-mode.md) is on (see
+[Tenants](#tenants)).
 
 Every tool returns a [`psm.result/v1` answer](agent-answers.md) and declares its
 output schema. `status` and `verdict` agree. Read `answered` before using rows.
@@ -144,19 +145,22 @@ The agent audit record omits query text, argument values and rows.
 
 ## Tenants
 
-Tenants aren't supported, and a policy that mentions `tenant`, `tenants` or `tenant_...`
-stops the server. Datasets limit what the semantic tools ask, but the server queries Pinot
-with one credential of its own, so nothing in Pinot keeps one tenant's rows from another.
-Before tenants can be supported, a deployment needs proof that:
+The policy file is for internal callers, and one that mentions `tenant`, `tenants` or
+`tenant_...` still stops the server. Tenants are configured apart from it, in an opt-in
+[tenant file](tenant-mode.md) given with `--agent-tenants` (or `MCP_AGENT_TENANTS`). It
+needs OAuth over HTTP, and then:
 
-- the broker enforces row-level security for each tenant on its own credential, so that
-  a query with no tenant filter, or a wrong one, returns only that tenant's rows,
-- the server passes a credential per tenant, or an identity that the broker maps to one,
-  instead of a shared credential that can read every row,
-- SQL, verified queries and value lookups are all limited in the same way, and
-- these are tested against the real broker, not only against this server.
+- a verified token of a tenant issuer is bound to one tenant by its issuer and subject or
+  one claim, and is never internal,
+- each tenant queries Pinot with its own credential, and the broker must confirm its row
+  filter on every answer,
+- every statement of the semantic tools carries the tenant predicate, which the server
+  proves before sending it, and tenants never get `read_query`,
+- a startup proof against two canary tenants on the real broker must pass before any
+  tenant is served, and runs again every ten minutes at most.
 
-A shared credential, such as the static token, can never be a tenant.
+Without `--agent-tenants`, nothing of this is active. A shared credential, such as the
+static token, can never be a tenant.
 
 ## Limits
 

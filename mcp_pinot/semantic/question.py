@@ -1,6 +1,6 @@
 """Answer a structured question: settle it, hold it against the limits, and run it."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import partial
@@ -25,6 +25,7 @@ from .budget import (
     fixed_count,
     format_bytes,
     groups_limit,
+    why_untrusted,
 )
 from .compiler import (
     ALL,
@@ -288,15 +289,30 @@ class Question:
             )
 
     def _exactness(self, metric: Metric) -> Metric:
-        """Use the exact variant of a metric if the caller insists on one."""
+        """Use the exact variant of a metric if the caller insists on one.
+
+        An exact count that Pinot may get wrong is refused, whoever asks for it.
+        """
+        measures = map(self.bound.measures.get, self.bound.model.measures_of(metric))
+        if columns := _partitioned(measures):
+            self.findings.refuse(
+                "EXACTNESS_UNAVAILABLE",
+                f"{metric.id} needs an exact distinct count, but "
+                f"{why_untrusted(columns)}. Use a metric with an approximate distinct "
+                "count, if there is one.",
+            )
+            return metric
         if self.request.exactness != "exact" or not self._estimated(metric):
             return metric
         name = metric.exact_measure or ""
         exact = self.bound.measures.get(name)
-        if exact and not how_estimated(exact, self.rules):
+        columns = _partitioned([exact])
+        if exact and not columns and not how_estimated(exact, self.rules):
             return metric.model_copy(update={"measure": name, "exact_measure": None})
         why = "has no exact variant here"
-        if reason := self.bound.problems.get(f"measures[{name}]"):
+        if columns:
+            why = f"its exact variant can't be trusted: {why_untrusted(columns)}"
+        elif reason := self.bound.problems.get(f"measures[{name}]"):
             why = f"its exact variant can't be computed: {reason}"
         self.findings.refuse(
             "EXACTNESS_UNAVAILABLE",
@@ -555,7 +571,9 @@ class Question:
             count_rows=not keys,
         )
         options = self._options(size)
-        self.session.plan_cost(statement.sql)
+        if denied := self.session.plan_cost(statement.sql):
+            self.findings.reasons.append(denied)
+            return Outcome()
         if self.request.dry_run:
             return Outcome("planned", self._plan(statement, size, options))
         answer = self.session.select(statement, options)
@@ -1160,6 +1178,19 @@ def how_estimated(measure: BoundMeasure, rules: BrokerRules) -> str:
     if spec.aggregation == "distinct_count" and not rules.exact_distinct:
         return "a sketch that Pinot uses for distinct counts"
     return ""
+
+
+def _partitioned(measures: Iterable[BoundMeasure | None]) -> list[str]:
+    """Name the columns marked isSegmentPartitioned that measures count exactly."""
+    names = [
+        item.column.name
+        for item in measures
+        if item
+        and item.spec.aggregation == "distinct_count"
+        and item.column
+        and item.column.segment_partitioned
+    ]
+    return list(dict.fromkeys(names))
 
 
 def _odd_bucket(key: Key, window: Window) -> Reason:

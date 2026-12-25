@@ -320,6 +320,25 @@ def test_unsuccessful_dry_run_keeps_counts_but_never_rates_the_plan(refused):
     assert cost["evidence"]["class"] == "unknown"
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_cost_policy_stops_the_planned_answer_before_submission(dry_run):
+    pinot, service = start(policy={"allowed_cost_classes": ["A"]})
+    request = QueryRequest.model_validate(
+        {
+            "dataset": "events",
+            "metrics": ["event_count"],
+            "time": WEEK,
+            "dry_run": dry_run,
+        }
+    )
+    with deadlines.agent_budget():
+        compiled = service.query_metrics(request).content
+    for result in (compiled, run(service, dry_run=dry_run)):
+        assert reasons(result) == ["COST_CLASS_NOT_ALLOWED"]
+        assert result["cost"]["prediction"]["class"] in {"B", "C"}
+    assert not sent(pinot, COUNT)
+
+
 def test_a_grain_specific_time_limit_is_class_d():
     _, service = start()
     request = QueryRequest.model_validate(

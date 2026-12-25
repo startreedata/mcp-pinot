@@ -1,0 +1,228 @@
+# Operating semantic models
+
+`scripts/semantic_ops.py` has read-only checks for whoever runs semantic models in
+production. `drift` compares trusted models with their lock file and, for a named
+target, with the tables in Pinot. `scheduled` runs `drift` as the deployment configures
+it, and is what the hourly workflow
+[`semantic-drift.yml`](../.github/workflows/semantic-drift.yml) runs. `distributed` is a
+repeatable validation that an operator runs by hand on a cluster: it compares star-tree
+on and off for fixed time windows and keeps the evidence of how the cluster answered.
+
+All of them build on the commands in [semantic-lifecycle.md](semantic-lifecycle.md) and on
+the same `PINOT_*` settings as the server. None writes to Pinot, changes a model or a
+lock, or prints rows, SQL text, plan operators or Pinot's error messages. Addresses and
+tokens are masked in anything that is printed.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The checks passed. Without a target, only the files were checked, and the report says so. A scheduled check with nothing configured at all is skipped with 0 and says so. |
+| 1 | Drift, or rows that differ between star-tree on and off. |
+| 2 | Refused: a wrong argument, a target that the deployment doesn't name, a path outside `--within`, a cases file that doesn't fit, or a scheduled check whose paths are configured only in part. |
+| 3 | Inconclusive: Pinot couldn't be reached, an answer was partial, rows couldn't be compared, the control didn't apply, or a configured environment names no target. Nothing can be said either way. |
+
+## Naming a target
+
+Pinot is only asked when you pass `--target NAME`, and `NAME` must equal the
+`SEMANTIC_OPS_TARGET` variable of the environment. That variable belongs to the
+deployment configuration, next to `PINOT_CONTROLLER_URL` and `PINOT_BROKER_URL` (or
+`PINOT_BROKER_HOST`), which must also be set in the environment itself. The script
+refuses to fall back to the quickstart addresses on localhost. This way a shell that
+points at production can't be used by mistake for a check meant for staging, and the
+other way round.
+
+```bash
+export SEMANTIC_OPS_TARGET=staging-internal       # from the deployment, not by hand
+python scripts/semantic_ops.py drift models/ --lock models/semantic.lock \
+  --target staging-internal --approved-only
+```
+
+`--model ID` restricts either command to some models, and can be repeated. `--within DIR`
+refuses models, a lock or a cases file outside `DIR`. `--report FILE` also writes the
+JSON report, and `--json` prints it instead of the text.
+
+## Drift
+
+```bash
+python scripts/semantic_ops.py drift models/ --lock models/semantic.lock
+```
+
+Without `--target`, the models are compared with the lock only: a changed version, a
+changed model with the same version, a model missing from the lock and the other way
+round. The status is `no_drift_offline` and `pinot_checked` is false. With a target, the
+table definitions are read from its controller as `mcp-pinot semantic drift` does, and
+column types, null handling, time units, indexes and star-trees are compared too. Only
+table definitions are read for drift, never rows.
+
+A definition that can't be read is reported as `unreachable` with exit code 3, not as
+drift. Fix the access or the address, and run it again. Drift is fixed by the model's
+owner: either change the model and run `mcp-pinot semantic sync` to write a new lock, or
+put the table back as the lock describes it.
+
+## Scheduled drift
+
+`scheduled` reads its configuration from the environment, so that CI passes no paths or
+names on the command line:
+
+| Variable | Meaning |
+| --- | --- |
+| `SEMANTIC_MODELS_PATH`, `SEMANTIC_LOCK_PATH` | The trusted models and their lock. |
+| `SEMANTIC_DRIFT_ENVIRONMENT` | The deployment environment with a target, if there is one. |
+| `SEMANTIC_OPS_TARGET` | The target of that environment. |
+| `SEMANTIC_APPROVED_ONLY` | `false` to include drafts; anything else leaves them out. |
+
+It never passes on a configuration that is only partly there:
+
+| Configured | Status | Exit |
+| --- | --- | --- |
+| None of the paths and no environment | `skipped_unconfigured` | 0 |
+| Only one path, or an environment without paths | `incomplete_configuration`, naming what is missing | 2 |
+| Both paths, no environment, or `--offline` | `drift` of the files against the lock | 0 or 1 |
+| Both paths and an environment, but no `SEMANTIC_OPS_TARGET` | `target_not_named`, naming the environment | 3 |
+| Both paths, an environment and its target | `drift` against the target's tables | 0, 1 or 3 |
+
+```bash
+SEMANTIC_MODELS_PATH=models SEMANTIC_LOCK_PATH=models/semantic.lock \
+  python scripts/semantic_ops.py scheduled --offline --within .
+```
+
+## Drift in CI
+
+The workflow runs hourly, on pull requests to `main`, and by manual dispatch, with
+`contents: read` only. It has two jobs.
+
+`offline` runs for every event and never sees a secret. It first compares
+`examples/semantic_models` with each `*.lock` file there, and says so when there is none.
+It then runs `scheduled --offline` on the repository variables `SEMANTIC_MODELS_PATH` and
+`SEMANTIC_LOCK_PATH`, with paths relative to the repository. On a pull request this is
+the only check, since the code of a pull request must not run next to the secrets.
+
+`target` runs on the schedule and on manual dispatch, never on a pull request, and only
+when `SEMANTIC_DRIFT_ENVIRONMENT` names a GitHub deployment environment, or a manual run
+names one. Protect that environment with required reviewers or a branch rule. It holds:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `SEMANTIC_OPS_TARGET` | variable | Name of the cluster. Without it the job fails as inconclusive. |
+| `PINOT_CONTROLLER_URL`, `PINOT_BROKER_URL` | secrets | Where the cluster is. |
+| `PINOT_TOKEN`, `PINOT_CONTROLLER_TOKEN` | secrets | Only if the cluster needs them. Use a read-only identity. |
+| `PINOT_DATABASE` | variable | Only for a database other than the default. |
+
+A manual run can override the models, the lock and the environment, and can include
+drafts. Scheduled runs and pull requests leave drafts out, as a server does. Each job
+keeps its JSON reports as an artifact for 14 days and adds the text to the run summary.
+The log of a failed job says whether it was drift (exit 1), a configuration that is
+incomplete (exit 2), or an inconclusive run (exit 3).
+
+## Distributed validation
+
+This is for an internal operator, on data that the operator owns and that belongs to no
+tenant, such as a synthetic events table loaded for this purpose. The cases file has to
+say so, and the script refuses it otherwise. That line is an attestation by whoever
+writes the file; the script can't tell whose data a table holds.
+
+```json
+{
+  "format": "pinot.semantic.ops-cases/v1",
+  "data": {"owner": "internal", "tenant": false},
+  "cases": [
+    {
+      "id": "flights_by_carrier_jan",
+      "request": {
+        "dataset": "airline_stats",
+        "metrics": ["total_flights"],
+        "dimensions": ["carrier"],
+        "time": {"start": "2014-01-01", "end": "2014-02-01"}
+      }
+    }
+  ]
+}
+```
+
+Each request is a `query_metrics` request, or a `run_verified_query` one when it has an
+`id`. It must have a fixed `start` and `end`, so that every run asks for the same window.
+
+```bash
+python scripts/semantic_ops.py distributed models/ cases.json \
+  --target staging-internal --runs 10 --report reports/distributed.json
+```
+
+For each case the semantic layer plans the SQL once, as `mcp-pinot semantic compile`
+does; that asks Pinot what a plan needs, but doesn't run the query. Then Pinot is asked
+for `EXPLAIN PLAN FOR` that SQL once in each arm, with the same options. Both plans are
+done before the first timed run, so they are neither timed nor between timed runs. After
+that the SQL runs `--runs` times with the star-tree allowed and as many times with the
+control `useStarTree=false`, in alternating order so that neither arm always runs on a
+warm cache. Every answer is judged as the server judges it: one with exceptions, missing
+servers, a partial flag, an early stop or trimmed groups is `incomplete` and its rows are
+not compared. A call that fails is recorded by its error type and HTTP status only.
+
+Every complete answer is compared with the first one, by the types of its columns:
+
+- `INT`, `LONG`, `BIG_DECIMAL`, texts and the rest must be equal, digit for digit. A
+  whole number that comes as a float is only taken up to 2^53; above that, or as a
+  fraction, it is ambiguous.
+- `FLOAT` and `DOUBLE` may differ by a relative 1e-9, since a star-tree adds up stored
+  partial sums.
+- If the SQL has an `ORDER BY`, rows are compared in their order. Rows that are the same
+  but in another order may be ties, so that is ambiguous. Without one, the order doesn't
+  count.
+- Answers whose columns or types differ, and rows that can't be paired because their
+  exact values are the same but their `DOUBLE` values differ, are ambiguous.
+
+A case is
+
+- `match` when every run of both arms was complete and every comparison was equal;
+- `mismatch` when any two complete answers differ;
+- `ambiguous` when they couldn't be told apart, which is never a pass;
+- `incomplete` when some answers were incomplete or failed, or an arm has no complete
+  answer;
+- `failed` when the request couldn't be planned or no call returned;
+- `control_not_applied` when the rows match but the plan of the control arm reads a
+  star-tree, so the arms were not star-tree on and off;
+- `not_distributed` with `--require-distributed`, when the rows match but not every
+  complete answer came from two or more servers.
+
+Only `match` passes. `mismatch` exits with 1, and everything else with 3.
+
+The report keeps, for each run of each arm, the status, the reason code, the client
+latency, the servers queried and responded, the row count, and Pinot's counters:
+`numDocsScanned`, `totalDocs`, `numEntriesScannedInFilter`,
+`numEntriesScannedPostFilter`, `numSegmentsQueried`, `numSegmentsProcessed`,
+`numSegmentsMatched`, the pruned and consuming segment counts, `timeUsedMs`, and the
+offline and realtime CPU times, when Pinot sends them. It also keeps a SHA-256 of the SQL,
+so that runs on different days can be told to have asked the same thing, and whether the
+SQL has an `ORDER BY`.
+
+### What the evidence does and doesn't show
+
+- `multiple_servers` is `every_complete_answer`, `some_complete_answers`, `no` or
+  `unknown`, from `numServersResponded`. Only `every_complete_answer` shows that the
+  query was answered by more than one server. A table on one server is a valid result,
+  just not evidence of a distributed run.
+- `segment_types` names `offline`, `realtime` and `consuming` only when a counter shows
+  them: offline or realtime CPU time above zero, or consuming segments queried. CPU time
+  is only sent when the cluster measures it, so an empty list means "not shown", not
+  "none". `table_parts` lists the parts that the table definition has.
+- `star_tree.plans` has, for each arm, whether its plan is `available`, how many
+  operators it has, and how many of them read a star-tree, such as
+  `FILTER_STARTREE_INDEX`. The operators themselves are not kept, since they can hold
+  the values of filters. A plan is `unavailable`, with a reason code, when the call
+  failed, the answer was incomplete, it had no operator column, or the broker answered
+  without planning any segment.
+- `star_tree.finding` comes from the plans alone: `plan_shows_star_tree`,
+  `plan_shows_no_star_tree`, `unavailable`, or `control_plan_shows_star_tree`.
+  `median_docs_scanned` is shown for each arm, but nothing is concluded from it, since
+  fewer documents can also come from pruning. The number of star-tree operators is not
+  a number of segments.
+- `latency_ms` has the nearest-rank p50 and p95 of the complete runs of each arm, with
+  the number of samples. It is client wall time from this machine, network and caches
+  included. With fewer than about 20 samples, p95 is close to the slowest run. These are
+  measurements of one run on one cluster, not a performance claim, and no comparison
+  between the arms is made for you.
+
+### Repeating it
+
+Keep the cases file and the models under version control, run the same command with the
+same `--runs` after every Pinot upgrade, table change or model approval, and keep the
+reports. A `match` on a single server, or with no segment types shown, should be reported
+as exactly that.

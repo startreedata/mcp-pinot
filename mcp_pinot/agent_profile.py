@@ -10,11 +10,13 @@ process on stdio. Nothing in the arguments of a call can change it. Each princip
 only the approved datasets that the policy grants it, in discovery as in calls, and a
 tool that it may not use looks like a tool that doesn't exist. Only whoami is open to
 every known caller, and tells one without a grant or a scope why. Every decision is
-logged without query text, rows or argument values. Access is for internal callers.
+logged without query text, rows or argument values.
 
-Tenants aren't supported: a policy that mentions one is refused at startup. Rows of one
-tenant can only be kept from another by the broker's row-level security, and this
-profile doesn't prove that yet. docs/agent-profile.md says what such a proof needs.
+Without ``--agent-tenants``, access is for internal callers, and a policy that
+mentions a tenant is refused at startup. With it, ``mcp_pinot.tenant`` binds verified
+tokens of tenant issuers to tenants, which get the semantic tools on their own
+datasets through their own Pinot credential, with the tenant predicate on every
+statement, and never SQL. docs/tenant-mode.md says how.
 """
 
 from collections import OrderedDict
@@ -27,6 +29,7 @@ import logging
 from pathlib import Path
 import re
 from threading import Lock
+import time
 from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
@@ -45,7 +48,9 @@ from mcp_pinot.agent_answers import (
     render_answer,
     semantic_answer,
     sql_answer,
+    tenant_view,
 )
+from mcp_pinot.agent_audit import DEFAULT_SLOTS, RETRY_LATER, AuditFull, AuditSlots
 from mcp_pinot.agent_replay import Replay, ReplayToken
 from mcp_pinot.agent_sql import MAX_CHARS, MAX_ROWS
 from mcp_pinot.config import AGENT_SEMANTIC_SCOPE, AGENT_SQL_SCOPE
@@ -58,6 +63,7 @@ from mcp_pinot.semantic.loader import Loaded
 from mcp_pinot.semantic.results import Result, build, invalid
 from mcp_pinot.semantic.service import UNREACHABLE, Service
 from mcp_pinot.semantic.source import TRANSPORT_TIMEOUTS
+from mcp_pinot.tenant import TENANT, Facts, Tenancy, tracking
 
 logger = logging.getLogger("mcp-pinot")
 
@@ -167,6 +173,15 @@ class Caller:
     via: Literal["local", "token"]
     scopes: frozenset[str]
     grant: Grant | None
+    # The tenant that the binding found for a token of a tenant issuer.
+    tenant: str | None = None
+    # A token of a tenant issuer, bound or not. Such a caller is never internal.
+    from_tenant_issuer: bool = False
+
+    @property
+    def audience(self) -> str:
+        """Say whether the caller acts for a tenant, or is internal."""
+        return TENANT if self.from_tenant_issuer else "internal"
 
     @property
     def may_ask(self) -> bool:
@@ -180,9 +195,15 @@ class Caller:
 
     @property
     def may_run_sql(self) -> bool:
-        """Whether the SQL tool is open: it needs the scope and the policy."""
+        """Whether the SQL tool is open: it needs the scope and the policy.
+
+        A tenant never has it: SQL that a caller writes can't be kept to its rows.
+        """
         return (
-            self.grant is not None and self.grant.sql and AGENT_SQL_SCOPE in self.scopes
+            not self.from_tenant_issuer
+            and self.grant is not None
+            and self.grant.sql
+            and AGENT_SQL_SCOPE in self.scopes
         )
 
     @property
@@ -301,12 +322,16 @@ class AgentProfile:
         allow_local: bool,
         budget: Budget | None = None,
         issuer: str | None = None,
+        tenancy: Tenancy | None = None,
+        audit_slots: int = DEFAULT_SLOTS,
     ) -> None:
         """Serve the approved models of a service.
 
         ``allow_local`` lets a call without a token act as the local principal, which
         is right only for stdio. ``issuer`` is the one OAuth issuer of the deployment:
-        a subject counts only in a token that this issuer signed.
+        a subject counts only in a token that this issuer signed. ``tenancy`` turns on
+        tenant mode, which only a verified OAuth token can use. With it, at most
+        ``audit_slots`` calls are in flight before their audit record is written.
         """
         self.service = service
         self.pinot = pinot
@@ -314,7 +339,9 @@ class AgentProfile:
         self.allow_local = allow_local
         self.budget = budget
         self.issuer = issuer
-        self._scoped: OrderedDict[tuple[str, Grant], Service] = OrderedDict()
+        self.tenancy = tenancy
+        self.audit_slots = AuditSlots(audit_slots) if tenancy is not None else None
+        self._scoped: OrderedDict[tuple[str, str, Grant], Service] = OrderedDict()
         self._lock = Lock()
 
     # Who calls, and what they may do.
@@ -340,8 +367,39 @@ class AgentProfile:
             and (token.claims or {}).get("iss") != self.issuer
         ):
             return None
+        granted = frozenset(token.scopes)
+        if self.tenancy is not None and (match := self.tenancy.bind(token)):
+            # A tenant issuer's token is a tenant or nothing, never internal.
+            if not self._is_current_tenant_token(token):
+                return None
+            name = match.tenant
+            grant = Grant(self.tenancy.datasets(name)) if name else None
+            return Caller(principal, "token", granted, grant, name, True)
         grant = self.policy.principals.get(principal, self.policy.default)
-        return Caller(principal, "token", frozenset(token.scopes), grant)
+        return Caller(principal, "token", granted, grant)
+
+    def _is_current_tenant_token(self, token: AccessToken) -> bool:
+        """Check what the binding relies on, beyond the provider's signature check.
+
+        A tenant token names the deployment's issuer and a subject, and it has an
+        expiry that hasn't passed. A token without one of these is nobody.
+        """
+        claims = token.claims or {}
+        if self.issuer is None or claims.get("iss") != self.issuer:
+            return False
+        subject = claims.get("sub")
+        if not isinstance(subject, str) or not subject:
+            return False
+        expires = token.expires_at
+        if expires is None:
+            expires = claims.get("exp")
+        now = time.time()
+        if isinstance(expires, bool) or not isinstance(expires, int | float):
+            return False
+        not_before = claims.get("nbf")
+        if isinstance(not_before, int | float) and not isinstance(not_before, bool):
+            return now < expires and not_before <= now
+        return now < expires
 
     def decide(self, caller: Caller | None, tool: str) -> str:
         """Return why a caller may not use a tool, or nothing if it may.
@@ -361,22 +419,35 @@ class AgentProfile:
             return "unknown_tool"
         return "" if allowed else "not_permitted"
 
-    def scoped(self, grant: Grant, principal: str) -> Service:
-        """Keep lookup values and probe caches separate for each caller and grant."""
-        key = (principal, grant)
+    def scoped(
+        self, grant: Grant, principal: str, tenant: str | None = None
+    ) -> Service:
+        """Keep lookup values and probe caches separate for each caller and grant.
+
+        A tenant's service reads only through its own tenant client, so no cache, no
+        definition and no statement is shared with another tenant or with the server.
+        """
+        key = (principal, tenant or "", grant)
         with self._lock:
             if key in self._scoped:
                 self._scoped.move_to_end(key)
                 return self._scoped[key]
+            source = self.service.source
+            pinot: Any = source.pinot
+            own: frozenset[str] | None = None
+            if tenant is not None:
+                if self.tenancy is None:
+                    raise ToolError("This call has no tenant configuration.")
+                pinot = self.tenancy.client(tenant)
+                own = self.tenancy.datasets(tenant)
             models = {
                 name: entry.model
                 for name, entry in self.service.entries.items()
-                if grant.covers(name)
+                if grant.covers(name) and (own is None or name in own)
             }
-            source = self.service.source
             scoped = Service(
                 Loaded(models, {}),
-                source.pinot,
+                pinot,
                 source.now,
                 source.call_id,
                 canonical_ids=True,
@@ -441,8 +512,9 @@ class AgentProfile:
         ]
         datasets = []
         if caller.may_ask and caller.grant is not None:
-            entries = self.scoped(caller.grant, caller.principal).entries.values()
-            visible = self.pinot.is_table_visible
+            scoped = self.scoped(caller.grant, caller.principal, caller.tenant)
+            entries = scoped.entries.values()
+            visible = scoped.source.pinot.is_table_visible
             datasets = [
                 {"id": entry.model.id, "description": entry.model.description}
                 for entry in entries
@@ -468,7 +540,16 @@ class AgentProfile:
                 "max_concurrency": self.budget.max_concurrency,
                 "max_response_bytes": self.budget.max_response_bytes,
             }
-        return {
+        if (
+            caller.tenant is not None
+            and self.tenancy is not None
+            and not self.tenancy.guard.serving(caller.tenant)
+        ):
+            summary += (
+                " Tenant answers are off until the server proves again that Pinot "
+                "keeps tenants apart, so the other tools answer MODEL_UNAVAILABLE."
+            )
+        answer: dict[str, Any] = {
             "contract": CONTRACT,
             "tool": WHOAMI,
             "tier": "context",
@@ -478,7 +559,7 @@ class AgentProfile:
             "executed": False,
             "summary": summary,
             "identity": _identity(caller),
-            "access": "internal",
+            "access": caller.audience,
             "permissions": permissions,
             "tools": tools,
             "datasets": datasets,
@@ -487,19 +568,39 @@ class AgentProfile:
                 "describe_dataset says up to when the data of a dataset is complete."
             ),
         }
+        if caller.tenant is not None and self.tenancy is not None:
+            answer["tenant_binding"] = {
+                "value": "redacted",
+                "enforced_by": ["compiler", "broker_row_filter"],
+                "startup_proof": self.tenancy.guard.state_for(caller.tenant),
+            }
+        return answer
 
     def ask(self, tool: str, request: BaseModel, token: str = "") -> ToolResult:
         """Resolve a replay only after selecting the caller's approved datasets."""
         caller = _checked()
         if caller.grant is None:
             raise NotFoundError(f"Unknown tool: {tool!r}")
-        service = self.scoped(caller.grant, caller.principal)
+        if caller.tenant is not None and (
+            self.tenancy is None or not self.tenancy.guard.serving(caller.tenant)
+        ):
+            findings = Findings()
+            findings.refuse(
+                "MODEL_UNAVAILABLE",
+                "Tenant answers are off until the server proves again that Pinot "
+                "keeps tenants apart. Try again later.",
+            )
+            return self._wrap(caller, tool, build("refused", findings, executed=False))
+        service = self.scoped(caller.grant, caller.principal, caller.tenant)
         replay = None
         instant = None
         if isinstance(request, semantic.QueryRequest | semantic.VerifiedRequest):
             entry = service._find(request.dataset, Findings())
             if entry:
-                replay = Replay(caller.principal, caller.via, entry.model)
+                binding = ""
+                if caller.tenant is not None and self.tenancy is not None:
+                    binding = self.tenancy.binding_hash(caller.tenant)
+                replay = Replay(caller.principal, caller.via, entry.model, binding)
             if token:
                 instant = replay.resolve(token) if replay else None
                 if not instant:
@@ -509,7 +610,7 @@ class AgentProfile:
                         "This as_of is no longer valid here. Omit it for a new answer.",
                     )
                     denied = build("refused", findings, executed=False)
-                    return wrap(semantic_answer(tool, denied))
+                    return self._wrap(caller, tool, denied)
                 request = request.model_copy(update={"as_of": instant})
         try:
             with agent_budget():
@@ -533,6 +634,9 @@ class AgentProfile:
         except ToolError:
             raise
         except Exception as error:
+            if caller.from_tenant_issuer:
+                logger.error("tenant tool %s failed (%s)", tool, type(error).__name__)
+                raise ToolError(_UNAVAILABLE) from None
             logger.exception("agent tool %s failed", tool)
             raise ToolError(_UNAVAILABLE) from error
         if replay:
@@ -545,12 +649,19 @@ class AgentProfile:
                 result.content["as_of"] = (
                     token if anchor == instant else replay.issue(anchor)
                 )
-        return wrap(semantic_answer(tool, result))
+        return self._wrap(caller, tool, result)
+
+    @staticmethod
+    def _wrap(caller: Caller, tool: str, result: Result) -> ToolResult:
+        """Write the answer, and keep a tenant's to what a tenant may see."""
+        answer = semantic_answer(tool, result)
+        return wrap(tenant_view(answer) if caller.from_tenant_issuer else answer)
 
     def run_sql(self, query: str) -> ToolResult:
         """Run read-only SQL for a caller that the policy allows it."""
         caller = _checked()
-        if caller.grant is None:  # The gate lets no such caller through.
+        if caller.grant is None or caller.from_tenant_issuer:
+            # The gate lets no such caller through.
             raise NotFoundError(f"Unknown tool: {READ_QUERY!r}")
         service = self.scoped(caller.grant, caller.principal)
         try:
@@ -590,18 +701,81 @@ def _checked() -> Caller:
     return caller
 
 
-def audit(caller: Caller | None, tool: str, decision: str, outcome: str) -> None:
-    """Log a decision and its outcome, without the arguments or the rows."""
+def audit(
+    caller: Caller | None,
+    tool: str,
+    decision: str,
+    outcome: str,
+    *,
+    tenancy: Tenancy | None = None,
+    facts: Facts | None = None,
+    latency_ms: int = 0,
+    result_bytes: int = 0,
+) -> None:
+    """Log a decision and its outcome, without the arguments or the rows.
+
+    For a tenant caller, the principal and the tenant are named by the keyed HMAC
+    of the tenant configuration, with its key id, and the record says what the
+    statements of the call showed: how many carried the tenant predicate, how many
+    the broker confirmed under its row filter, their clientQueryIds for the broker
+    log, the docs and broker time they reported, the call's latency and the size of
+    its answer. It never holds SQL, literals, secrets, tokens or rows.
+    """
+    request_id = query_request_id() or "-"
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", tool)[:64]
+    if caller is None or not caller.from_tenant_issuer or tenancy is None:
+        logger.info(
+            "agent_audit request_id=%s principal_id=%s via=%s tool=%s decision=%s "
+            "outcome=%s",
+            request_id,
+            caller.audit_id if caller else "unknown",
+            caller.via if caller else "-",
+            name,
+            decision,
+            outcome,
+        )
+        return
+    facts = facts or Facts()
+    tenant = (
+        tenancy.pseudonym(f"tenant:{caller.tenant}") if caller.tenant else "unbound"
+    )
     logger.info(
         "agent_audit request_id=%s principal_id=%s via=%s tool=%s decision=%s "
-        "outcome=%s",
-        query_request_id() or "-",
-        caller.audit_id if caller else "unknown",
-        caller.via if caller else "-",
-        re.sub(r"[^A-Za-z0-9_.-]", "_", tool)[:64],
+        "outcome=%s audience=tenant tenant_id=%s hmac_key_id=%s startup_proof=%s "
+        "statements=%d predicate_bound=%d rls_confirmed=%d rls_missing=%d "
+        "refused=%d client_query_ids=%s docs_scanned=%d broker_ms=%d latency_ms=%d "
+        "result_bytes=%d",
+        request_id,
+        tenancy.pseudonym(f"principal:{caller.principal}"),
+        caller.via,
+        name,
         decision,
         outcome,
+        tenant,
+        tenancy.audit.key_id,
+        tenancy.guard.state_for(caller.tenant),
+        facts.statements,
+        facts.predicate_bound,
+        facts.rls_confirmed,
+        facts.rls_missing,
+        facts.refused,
+        ",".join(facts.request_ids) or "-",
+        facts.docs_scanned,
+        facts.broker_ms,
+        latency_ms,
+        result_bytes,
     )
+
+
+def _size(result: Any) -> int:
+    """Measure the structured answer in bytes, for the record. Not its content."""
+    content = getattr(result, "structured_content", None)
+    if not isinstance(content, dict):
+        return 0
+    try:
+        return len(json.dumps(content, default=str).encode())
+    except (TypeError, ValueError):
+        return 0
 
 
 def _outcome(result: Any) -> str:
@@ -629,10 +803,25 @@ class AgentGate(Middleware):
     async def on_call_tool(
         self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
     ) -> Any:
+        slots = self.profile.audit_slots
+        if slots is None:
+            return await self._call(context, call_next)
+        # With tenants, every call, denied or internal too, needs room for its record.
+        try:
+            with slots.admitted():
+                return await self._call(context, call_next)
+        except AuditFull:
+            logger.warning("agent_audit_full slots=%d", slots.slots)
+            raise ToolError(RETRY_LATER) from None
+
+    async def _call(
+        self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
+    ) -> Any:
         name = context.message.name
         caller = self.profile.caller()
+        tenancy = self.profile.tenancy
         if reason := self.profile.decide(caller, name):
-            audit(caller, name, f"deny:{reason}", "-")
+            audit(caller, name, f"deny:{reason}", "-", tenancy=tenancy)
             # A tool that may not be used looks like one that doesn't exist.
             raise NotFoundError(f"Unknown tool: {name!r}")
         request = semantic.TOOLS.get(name)
@@ -641,20 +830,37 @@ class AgentGate(Middleware):
             message = context.message.model_copy(update={"arguments": arguments})
             context = context.copy(message=message)
         token = _caller.set(caller)
-        outcome = "error"
-        try:
+        outcome, size, started = "error", 0, time.monotonic()
+        with tracking() as facts:
             try:
-                result = await call_next(context)
-            except ArgumentError as error:
-                if request is None or not isinstance(error.__cause__, ValidationError):
-                    raise
-                lines = semantic.misfits(error.__cause__, request)
-                result = wrap(semantic_answer(name, invalid(lines)))
-            outcome = _outcome(result)
-            return result
-        finally:
-            _caller.reset(token)
-            audit(caller, name, "allow", outcome)
+                try:
+                    result = await call_next(context)
+                except ArgumentError as error:
+                    if request is None or not isinstance(
+                        error.__cause__, ValidationError
+                    ):
+                        raise
+                    lines = semantic.misfits(error.__cause__, request)
+                    answer = semantic_answer(name, invalid(lines))
+                    if caller is not None and caller.from_tenant_issuer:
+                        answer = tenant_view(answer)
+                    result = wrap(answer)
+                outcome = _outcome(result)
+                if caller is not None and caller.from_tenant_issuer:
+                    size = _size(result)
+                return result
+            finally:
+                _caller.reset(token)
+                audit(
+                    caller,
+                    name,
+                    "allow",
+                    outcome,
+                    tenancy=tenancy,
+                    facts=facts,
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    result_bytes=size,
+                )
 
 
 def build_agent_server(

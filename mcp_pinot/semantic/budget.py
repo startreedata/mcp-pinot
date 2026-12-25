@@ -227,8 +227,11 @@ def partitioned_counts(select: exp.Select, table: Mapping[str, Column]) -> list[
         if call_name(call) not in _EXACT_COUNTS:
             continue
         names = {node.name.lower() for node in columns_in(call)}
-        for name in names & aliases.keys():
-            names |= {node.name.lower() for node in columns_in(aliases[name])}
+        # Pinot's AliasApplier only substitutes SELECT aliases in these clauses.
+        # In a sibling SELECT expression the same name still means the column.
+        if call.find_ancestor(exp.Group, exp.Having, exp.Order) is not None:
+            for name in names & aliases.keys():
+                names |= {node.name.lower() for node in columns_in(aliases[name])}
         for name in sorted(names):
             if (column := table.get(name)) and column.segment_partitioned:
                 found[column.name] = None

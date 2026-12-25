@@ -156,7 +156,7 @@ warm cache. Every answer is judged as the server judges it: one with exceptions,
 servers, a partial flag, an early stop or trimmed groups is `incomplete` and its rows are
 not compared. A call that fails is recorded by its error type and HTTP status only.
 
-Every complete answer is compared with the first one, by the types of its columns:
+The comparison checks every pair of complete answers using each column’s type.
 
 - `INT`, `LONG`, `BIG_DECIMAL`, texts and the rest must be equal, digit for digit. A
   whole number that comes as a float is only taken up to 2^53; above that, or as a

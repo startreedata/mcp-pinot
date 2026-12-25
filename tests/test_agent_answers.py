@@ -399,6 +399,19 @@ def test_sql_outside_of_the_plain_form_is_refused_and_never_sent(
     assert render_answer(answer).startswith(f"REFUSED {code}")
 
 
+@pytest.mark.parametrize("column", ["city", "CITY", "CiTy"])
+def test_governed_cost_uses_physical_column_names_without_rewriting_sql(column):
+    model = events_model(policy={"allowed_cost_classes": ["A", "B"]})
+    pinot = events_pinot(
+        tableIndexConfig={"nullHandlingEnabled": True, "invertedIndexColumns": ["city"]}
+    )
+    sql = GOOD.replace(" LIMIT", f" AND {column}='city_01' LIMIT")
+    answer, client = ask(sql, model=model, pinot=pinot)
+    assert answer["verdict"] == "complete"
+    [call] = client.calls
+    assert call["query"] == write(sql)
+
+
 def test_governed_sql_observes_the_same_cost_policy() -> None:
     model = events_model(policy={"allowed_cost_classes": ["A"]})
     answer, client = ask(GROUPS, model=model)

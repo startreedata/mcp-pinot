@@ -160,12 +160,8 @@ def run(
         return Answer(sql, sent, (), (), (), refusal.reason, {})
     reason = judge(native) if native else UNREADABLE
     if reason:
-        logger.warning(
-            "Semantic query %s: %s %s",
-            request_id,
-            reason.code,
-            native.exceptions if native else "",
-        )
+        # Broker error text can include SQL, filter values and server addresses.
+        logger.warning("Semantic query %s: %s", request_id, reason.code)
     return Answer(
         sql=sql,
         request_id=request_id,

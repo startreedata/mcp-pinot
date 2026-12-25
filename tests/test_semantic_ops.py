@@ -523,7 +523,11 @@ def test_only_operator_names_count_as_star_tree_evidence(
 
 
 def test_a_plan_that_fails_is_unavailable_evidence(
-    capsys: pytest.CaptureFixture[str], models: Path, pinot: FakePinot, tmp_path: Path
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    models: Path,
+    pinot: FakePinot,
+    tmp_path: Path,
 ) -> None:
     def change(_: bool, request_id: str, payload: dict[str, Any]) -> None:
         if request_id.endswith("-plan"):
@@ -544,8 +548,9 @@ def test_a_plan_that_fails_is_unavailable_evidence(
             "operators": None,
             "star_tree_operators": None,
         }
-    assert "secret plan detail" not in out
-    assert "broker.internal.example" not in out
+    assert "BROKER_EXCEPTION" in caplog.text
+    assert "secret plan detail" not in out + caplog.text
+    assert "broker.internal.example" not in out + caplog.text
 
 
 def test_a_plan_without_segments_is_unavailable_evidence(
@@ -776,6 +781,17 @@ def test_rows_compare_by_their_types(
     assert semantic_ops.compare(other, one, ordered) == expected
 
 
+@pytest.mark.parametrize("ordered", [False, True])
+def test_every_pair_of_complete_answers_must_agree(ordered: bool) -> None:
+    # Both extremes are close to the first value, but not to each other.
+    middle = rows([[1.0]], ("DOUBLE",))
+    high = rows([[1.0 + 7.5e-10]], ("DOUBLE",))
+    low = rows([[1.0 - 7.5e-10]], ("DOUBLE",))
+    for first, second in [([middle, high], [low, low]), ([low, low], [middle, high])]:
+        arms = {"star_tree": first, "no_star_tree": second}
+        assert semantic_ops._verdict(arms, ordered) == "mismatch"
+
+
 def test_an_order_is_read_from_the_sql() -> None:
     assert semantic_ops._is_ordered('SELECT "a" FROM "t" ORDER BY "a" LIMIT 5')
     assert not semantic_ops._is_ordered('SELECT COUNT(*) FROM "t" LIMIT 5')
@@ -907,12 +923,23 @@ def test_the_workflow_is_hourly_read_only_and_offline_for_pull_requests() -> Non
     triggers = content[True]
     assert {"schedule", "workflow_dispatch", "pull_request"} <= triggers.keys()
     assert triggers["schedule"] == [{"cron": "17 * * * *"}]
+    assert triggers["workflow_dispatch"]["inputs"]["approved_only"]["default"] is True
+    assert content["env"][APPROVED_VARIABLE] == (
+        "${{ github.event_name != 'workflow_dispatch' || inputs.approved_only }}"
+    )
     assert content["permissions"] == {"contents": "read"}
     offline, online = content["jobs"]["offline"], content["jobs"]["target"]
     assert "environment" not in offline
     assert "secrets." not in json.dumps(offline)
     steps = json.dumps(offline["steps"])
     assert "examples/semantic_models" in steps
+    example = next(
+        step["run"]
+        for step in offline["steps"]
+        if "semantic_ops.py drift" in step.get("run", "")
+    )
+    assert '"$SEMANTIC_APPROVED_ONLY" == true' in example
+    assert "--approved-only" in example and '"${approval[@]}"' in example
     assert "scheduled --offline" in steps
     assert "--target" not in steps
     assert "github.event_name != 'pull_request'" in online["if"]

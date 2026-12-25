@@ -201,10 +201,20 @@ def validate_manifest(path: Path, data: bytes) -> Loaded:
         partner = manifest.partner
         own = _cases(path.parent, partner.cases_file, partner.cases_sha256)
         partner_ids = frozenset(own)
+        # Partner prompts come from the case descriptions. Check both halves
+        # together, without printing held-out questions or treating the same
+        # golden question in two different tenant scopes as a duplicate.
+        prompts: set[str] = set()
         for name in [*partner.development, *partner.held_out]:
             if name in found:
                 raise CasesError([f"{name} is both a golden and a partner case"])
-            found[name] = own.get(name)
+            case = own.get(name)
+            if case is not None:
+                prompt = " ".join(case.description.split())
+                if prompt in prompts:
+                    raise CasesError(["duplicate partner question under different ids"])
+                prompts.add(prompt)
+            found[name] = case
     problems = [f"{name} isn't in its case file" for name, c in found.items() if not c]
     counts = Counter(entry.id for entry in manifest.cases)
     problems += [f"{name} is listed twice" for name, n in counts.items() if n > 1]

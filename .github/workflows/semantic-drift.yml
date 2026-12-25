@@ -82,11 +82,13 @@ jobs:
           echo "::notice::There is no lock in examples/semantic_models, so no example was compared."
           exit 0
         fi
+        approval=()
+        if [[ "$SEMANTIC_APPROVED_ONLY" == true ]]; then approval+=(--approved-only); fi
         worst=0
         for lock in "${locks[@]}"; do
           set +e
           uv run --frozen --no-dev python scripts/semantic_ops.py drift \
-            examples/semantic_models --lock "$lock" --within "$GITHUB_WORKSPACE" \
+            examples/semantic_models --lock "$lock" "${approval[@]}" --within "$GITHUB_WORKSPACE" \
             --report "$RUNNER_TEMP/semantic-ops/example-$(basename "$lock").json" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           code=${PIPESTATUS[0]}

@@ -827,13 +827,26 @@ def _failure(error: BaseException) -> str:
 
 
 def _verdict(arms: Mapping[str, Sequence[_Call]], ordered: bool) -> str:
-    """Compare every complete answer with the first. What can't be told is no match."""
+    """Require all complete answers to agree, regardless of arm or run order."""
     calls = [call for calls in arms.values() for call in calls]
     complete = [call for call in calls if call.rows is not None]
-    found = {compare(complete[0], call, ordered) for call in complete[1:]}
-    if DIFFERENT in found:
-        return "mismatch"
-    if AMBIGUOUS in found:
+    # Closeness isn't transitive. Keep distinct results, up to two arms of
+    # _MOST_RUNS each, and stop at the first mismatch.
+    seen: list[_Call] = []
+    ambiguous = False
+    for call in complete:
+        for other in seen:
+            result = compare(call, other, ordered)
+            if result == DIFFERENT:
+                return "mismatch"
+            if result == AMBIGUOUS:
+                ambiguous = True
+            elif call.rows == other.rows:
+                # An identical answer has already been compared with the rest.
+                break
+        else:
+            seen.append(call)
+    if ambiguous:
         return "ambiguous"
     if all(call.status == "failed" for call in calls):
         return "failed"

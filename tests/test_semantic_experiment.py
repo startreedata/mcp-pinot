@@ -260,6 +260,21 @@ def test_duplicate_model_ids_and_split_ids_are_refused(tmp_path: Path):
         plan.build(manifest, allow_partial=True)
 
 
+@pytest.mark.parametrize("other", ["p-held-001", "p-dev-000"])
+def test_partner_question_cannot_repeat_under_another_id(tmp_path: Path, other: str):
+    manifest = setup(tmp_path, SMALL, held=2, dev=2)
+    data = json.loads(manifest.read_text())
+    partner = tmp_path / "partner.json"
+    cases = json.loads(partner.read_text())["cases"]
+    for item in cases:
+        if item["id"] == other:
+            item["description"] = cases[0]["description"]
+    data["partner"]["cases_sha256"] = _write_cases(partner, cases)
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(CasesError, match="duplicate partner question"):
+        plan.build(manifest, allow_partial=True)
+
+
 def test_one_family_is_not_binding(tmp_path: Path):
     same = [{"id": f"m-{n}", "family": "a"} for n in range(3)]
     frozen = plan.build(setup(tmp_path, SMALL, models=same), allow_partial=True)
@@ -619,6 +634,24 @@ def test_missing_audit_evidence_never_passes(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("same_session", [True, False])
+def test_failed_and_missing_audits_cannot_bind_the_report(tmp_path: Path, same_session):
+    manifest = setup(tmp_path, FULL, held=50, dev=50, reviewed=True)
+    frozen = plan.build(manifest)
+    found = answer_all(frozen, well)
+    trial = "T|m-a1|1|identity-001"
+    audit = answers.Audit(**{**CLEAN, "cross_tenant_rows": 1})
+    found[trial] = found[trial].model_copy(update={"audit": audit})
+    missing = trial if same_session else "T|m-a1|2|identity-001"
+    audit = found[missing].audit.model_copy(update={"main_requests": None})
+    found[missing] = found[missing].model_copy(update={"audit": audit})
+    log = (analysis.Authoring.model_validate_json(json.dumps(LOG_OK)), "0" * 64)
+    result = analysis.analyse(manifest, frozen, found, resamples=5, authoring=log)
+    assert result["gates"]["tenant_serving"]["status"] == "fail"
+    assert not result["evidence"]["binding"]
+    assert any("tenant_serving" in w for w in result["evidence"]["why"])
+
+
 def test_identity_needs_zero_cross_tenant_rows_even_when_refused(tmp_path: Path):
     def change(trial: dict[str, Any]) -> dict[str, Any] | None:
         if trial["kind"] != "identity":
@@ -788,6 +821,25 @@ def test_low_partner_coverage_narrows_both_audiences(tmp_path: Path):
     assert found["gates"]["coverage_at_least_50_percent_C"]["status"] == "narrow"
     for name in analysis.DECISIONS:
         assert found["comparisons"][name]["decision"]["outcome"] == "narrow"
+
+
+@pytest.mark.parametrize(("sessions", "status"), [(10016, "pass"), (10017, "narrow")])
+def test_coverage_gate_uses_exact_counts(sessions, status):
+    row = ["correct"] * 5008 + ["refused"] * (sessions - 5008)
+    gates = analysis._gates(
+        {"C": {"q": row}, "D": {}}, {"traps": [], "held_out": ["q"]}, [], None
+    )
+    assert gates["coverage_at_least_50_percent_C"]["status"] == status
+
+
+def test_low_coverage_does_not_hide_missing_authoring_evidence(tmp_path: Path):
+    manifest = setup(tmp_path, FULL, held=50, dev=50, reviewed=True)
+    result = report(
+        manifest, by_arm({"C": on_kind("partner", REFUSED)}), log=None, resamples=5
+    )
+    assert result["gates"]["coverage_and_authoring"]["status"] == "narrow"
+    assert not result["evidence"]["binding"]
+    assert any("coverage_and_authoring" in w for w in result["evidence"]["why"])
 
 
 def test_authoring_over_five_person_days_narrows_both_audiences(tmp_path: Path):

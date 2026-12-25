@@ -263,6 +263,7 @@ def test_verified_sql_with_an_exact_count_is_refused(item, agent):
         ('DISTINCTCOUNTHLL("user_id", 12)', USERS),
         ('DISTINCTCOUNT("city")', CITIES),
         ('COUNT(DISTINCT "city")', CITIES),
+        ('COUNT("user_id") AS "city", DISTINCTCOUNT("city")', f"{CITIES} {USERS}"),
     ],
 )
 def test_other_verified_counts_still_run(item, where, agent):
@@ -277,6 +278,11 @@ def test_other_verified_counts_still_run(item, where, agent):
         (
             '"user_id" AS "u", COUNT(*) AS "n"',
             'GROUP BY "user_id" ORDER BY DISTINCTCOUNT("u")',
+            ["user_id"],
+        ),
+        (
+            '"user_id" AS "u", COUNT(*) AS "n"',
+            'GROUP BY "u" HAVING COUNT(DISTINCT "u") > 0 ORDER BY "u"',
             ["user_id"],
         ),
         (
@@ -330,4 +336,10 @@ def test_governed_sql_with_an_exact_count_is_refused(item):
 @pytest.mark.parametrize("item", ["COUNT(DISTINCT city)", "DISTINCTCOUNT(city)"])
 def test_other_governed_counts_still_run(item):
     answer, client = ask(governed(item, CITIES), pinot=flagged())
+    assert answer["status"] == "complete" and len(client.calls) == 1
+
+
+def test_governed_count_uses_the_column_even_when_another_output_has_its_name():
+    sql = governed("COUNT(user_id) AS city, COUNT(DISTINCT city)", f"{CITIES} {USERS}")
+    answer, client = ask(sql, execution([[23, 4]], ["city", "total"]), pinot=flagged())
     assert answer["status"] == "complete" and len(client.calls) == 1

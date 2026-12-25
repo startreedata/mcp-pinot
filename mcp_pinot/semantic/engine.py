@@ -240,12 +240,24 @@ def _fresh(native: NativeQueryResult) -> int | None:
 
 
 def _cost(native: NativeQueryResult) -> dict[str, int]:
-    names = {"numDocsScanned": "docs_scanned", "timeUsedMs": "time_ms"}
+    names = {
+        "numDocsScanned": "docs_scanned",
+        "timeUsedMs": "time_ms",
+        # What an agent is told, to judge how much a query read.
+        "numEntriesScannedInFilter": "entries_scanned_in_filter",
+        "numEntriesScannedPostFilter": "entries_scanned_post_filter",
+        "numSegmentsProcessed": "segments_processed",
+        "totalDocs": "total_docs",
+    }
     return {
         name: value
         for key, name in names.items()
         if type(value := native.query_statistics.get(key)) is int
     }
+
+
+class WaitTimeout(TimeoutError):
+    """The load that a caller waited for did not end before its deadline."""
 
 
 class _Entry[V]:
@@ -269,13 +281,22 @@ class Cache[K: Hashable, V]:
         self._entries: dict[K, _Entry[V]] = {}
         self._lock = Lock()
 
-    def get(self, key: K, load: Callable[[], V], keep: bool = False) -> V:
+    def get(
+        self,
+        key: K,
+        load: Callable[[], V],
+        keep: bool = False,
+        until: float | None = None,
+    ) -> V:
         """Return a value, and load it if there is none or it is too old.
 
         If a load fails, everyone who waited for it gets its error, because trying one
         after the other could take minutes. With ``keep``, an old value is better than
         waiting for a new one, unless it has expired, and always better than the error
         of a failed load. After a failure there is a minute without a new try.
+
+        Waiting for another loader ends at ``until``, on the monotonic clock, with a
+        ``WaitTimeout``. The load of this caller is bounded by its own queries.
         """
         with self._lock:
             entry = self._entries.pop(key, None) or _Entry[V]()
@@ -286,7 +307,11 @@ class Cache[K: Hashable, V]:
         if held and time.monotonic() < held[1]:
             return held[0]
         old = held if keep else None
-        if not entry.lock.acquire(blocking=old is None or old[1] == -math.inf):
+        waits = old is None or old[1] == -math.inf
+        if waits and until is not None:
+            if not entry.lock.acquire(timeout=max(0.0, until - time.monotonic())):
+                raise WaitTimeout(f"The load of {key} did not end in time.")
+        elif not entry.lock.acquire(blocking=waits):
             return old[0]  # type: ignore[index]
         try:
             held = entry.held

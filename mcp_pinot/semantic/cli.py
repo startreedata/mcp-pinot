@@ -1,4 +1,4 @@
-"""The commands for whoever writes models: draft one, check it, and try it."""
+"""The commands for whoever writes models: draft, check, lock, compile and try them."""
 
 import argparse
 from collections.abc import Iterator, Mapping, Sequence
@@ -12,15 +12,20 @@ from typing import Any
 from pydantic import ValidationError
 
 from .checks import Finding, check, trouble, unfinished
+from .deadlines import agent_budget
 from .draft import draft, without_type
 from .engine import Pinot
 from .loader import Loaded, ModelError, load_models
+from .locks import check_drift, lock_text, write_lock
 from .model import Model
 from .request import TOOLS, misfits
-from .service import UNREACHABLE, Service
+from .service import QUERY, UNREACHABLE, VERIFIED, Service
 from .terms import closest
 
 logger = logging.getLogger("mcp-pinot.semantic")
+_ALL = tuple(TOOLS)
+# The tools that can plan a query without running it.
+_PLANNED = (QUERY, VERIFIED)
 
 
 def main(argv: Sequence[str], pinot: Pinot) -> int:
@@ -34,7 +39,18 @@ def main(argv: Sequence[str], pinot: Pinot) -> int:
         if args.command == "init":
             return _init(args.table, args.output, pinot)
         if args.command == "validate":
-            return _validate(args.path, pinot, args.offline, args.strict)
+            return _validate(args.path, pinot, args.offline, args.strict, args.lock)
+        if args.command == "sync":
+            return _sync(args.path, args.lock, pinot)
+        if args.command == "drift":
+            return _drift(args.path, args.lock, pinot)
+        if args.command == "compile":
+            return _compile(args.path, args.request, pinot, args.json)
+        if args.command == "eval":
+            # Only this command needs it.
+            from .evaluation import evaluate
+
+            return evaluate(args.path, args.cases, pinot, as_json=args.json)
         return _query(args.path, args.request, pinot, args.json)
     except UNREACHABLE as error:
         print(trouble(error), file=sys.stderr)
@@ -63,12 +79,38 @@ def _parser() -> argparse.ArgumentParser:
         "--offline", action="store_true", help="only read the files, without Pinot"
     )
     validate.add_argument("--strict", action="store_true", help="fail on warnings, too")
-    query = commands.add_parser("query", help="ask a model something, also a draft")
-    query.add_argument("path", type=Path, help="model file, or a folder of them")
-    query.add_argument(
-        "request", help="arguments of a tool as JSON, a file with them, or - for stdin"
+    validate.add_argument(
+        "--lock", type=Path, help="lock file to compare the models and tables with"
     )
-    query.add_argument(
+    sync = commands.add_parser(
+        "sync", help="write a lock file with the facts of the tables that models use"
+    )
+    sync.add_argument("path", type=Path, help="model file, or a folder of them")
+    sync.add_argument("--lock", type=Path, required=True, help="lock file to write")
+    drift = commands.add_parser(
+        "drift", help="tell how models and their tables differ from a lock file"
+    )
+    drift.add_argument("path", type=Path, help="model file, or a folder of them")
+    drift.add_argument("--lock", type=Path, required=True, help="lock file to read")
+    for name, text in (
+        ("query", "ask a model something, also a draft"),
+        ("compile", "plan a query_metrics or run_verified_query call, without it"),
+    ):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("path", type=Path, help="model file, or a folder of them")
+        command.add_argument(
+            "request",
+            help="arguments of a tool as JSON, a file with them, or - for stdin",
+        )
+        command.add_argument(
+            "--json", action="store_true", help="print the structured result"
+        )
+    evaluation = commands.add_parser(
+        "eval", help="ask the models the questions of some cases, and grade them"
+    )
+    evaluation.add_argument("path", type=Path, help="model file, or a folder of them")
+    evaluation.add_argument("cases", type=Path, help="file with the cases")
+    evaluation.add_argument(
         "--json", action="store_true", help="print the structured result"
     )
     return parser
@@ -87,7 +129,9 @@ def _init(table: str, output: Path | None, pinot: Pinot) -> int:
     return 0
 
 
-def _validate(path: Path, pinot: Pinot, offline: bool, strict: bool) -> int:
+def _validate(
+    path: Path, pinot: Pinot, offline: bool, strict: bool, lock: Path | None = None
+) -> int:
     loaded = load_models(path)
     errors = warnings = 0
     for name, problems in loaded.problems.items():
@@ -104,8 +148,57 @@ def _validate(path: Path, pinot: Pinot, offline: bool, strict: bool) -> int:
             print(f"  {kind}: {finding.place}: {finding.text}")
             errors += finding.is_error
             warnings += not finding.is_error
+    if lock is not None:
+        # Offline, only the models are compared with the lock, and not their tables.
+        found = check_drift(loaded, lock, None if offline else pinot)
+        print(f"{lock}: {'drift' if found else 'no drift'}")
+        for item in found:
+            print(f"  error: {item}")
+        errors += len(found)
     print(f"{_count(errors, 'error')}, {_count(warnings, 'warning')}")
     return int(errors > 0 or (strict and warnings > 0))
+
+
+def _sync(path: Path, lock: Path, pinot: Pinot) -> int:
+    text = lock_text(path, pinot)
+    for entry in json.loads(text)["models"]:
+        table = entry["table"]
+        print(
+            f"{entry['id']} ({entry['status']}) {entry['version']}: "
+            f"{_count(len(table['columns']), 'column')} of {table['name']}"
+        )
+    if write_lock(lock, text, path):
+        print(f"Wrote {lock}. Review the change, and keep it with the models.")
+    else:
+        print(f"{lock} is up to date.")
+    return 0
+
+
+def _drift(path: Path, lock: Path, pinot: Pinot) -> int:
+    found = check_drift(path, lock, pinot)
+    for item in found:
+        print(item)
+    print(f"{_count(len(found), 'difference')} from {lock}")
+    return int(bool(found))
+
+
+def _compile(path: Path, text: str, pinot: Pinot, as_json: bool) -> int:
+    """Plan a query as the server would, and show its SQL without running it."""
+    loaded = load_models(path)
+    if not loaded.models:
+        raise ModelError(loaded.lines)
+    service = Service(loaded, pinot, drafts=True)
+    tool, request = _request(_read_request(text), service, _PLANNED, dry_run=True)
+    with agent_budget():
+        result = getattr(service, tool)(request)
+    if as_json:
+        print(json.dumps(result.content, indent=2, ensure_ascii=False))
+    else:
+        print(result.text)
+    if result.content.get("status") != "planned":
+        print("This request can't be planned, so it has no SQL.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _found(service: Service, model: Model) -> Iterator[Finding]:
@@ -128,15 +221,7 @@ def _query(path: Path, text: str, pinot: Pinot, as_json: bool) -> int:
     if not loaded.models:
         raise ModelError(loaded.lines)
     service = Service(loaded, pinot, drafts=True)
-    content = _read_request(text)
-    if len(service.entries) == 1:
-        content.setdefault("dataset", *service.entries)
-    tool = _tool_for(content)
-    try:
-        request = TOOLS[tool].model_validate(content)
-    except ValidationError as error:
-        lines = [f"This was read as a request for {tool}."]
-        raise ValueError("\n".join(lines + misfits(error, TOOLS[tool]))) from None
+    tool, request = _request(_read_request(text), service)
     result = getattr(service, tool)(request)
     if as_json:
         print(json.dumps(result.content, indent=2, ensure_ascii=False))
@@ -145,7 +230,26 @@ def _query(path: Path, text: str, pinot: Pinot, as_json: bool) -> int:
     return 0
 
 
-def _tool_for(content: Mapping[str, Any]) -> str:
+def _request(
+    content: dict[str, Any],
+    service: Service,
+    tools: Sequence[str] = _ALL,
+    dry_run: bool = False,
+) -> tuple[str, Any]:
+    """Read a request for one of some tools, and name the tool."""
+    if len(service.entries) == 1:
+        content.setdefault("dataset", *service.entries)
+    tool = _tool_for(content, tools)
+    if dry_run:
+        content["dry_run"] = True
+    try:
+        return tool, TOOLS[tool].model_validate(content)
+    except ValidationError as error:
+        lines = [f"This was read as a request for {tool}."]
+        raise ValueError("\n".join(lines + misfits(error, TOOLS[tool]))) from None
+
+
+def _tool_for(content: Mapping[str, Any], tools: Sequence[str]) -> str:
     """Find the tool whose arguments are the most like the fields of a request."""
 
     def likeness(tool: str) -> tuple[int, int]:
@@ -156,7 +260,7 @@ def _tool_for(content: Mapping[str, Any]) -> str:
         ]
         return sum(found), -len(fields)
 
-    return max(TOOLS, key=likeness)
+    return max(tools, key=likeness)
 
 
 def _read_request(text: str) -> dict[str, Any]:

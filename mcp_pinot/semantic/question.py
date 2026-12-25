@@ -555,6 +555,7 @@ class Question:
             count_rows=not keys,
         )
         options = self._options(size)
+        self.session.plan_cost(statement.sql)
         if self.request.dry_run:
             return Outcome("planned", self._plan(statement, size, options))
         answer = self.session.select(statement, options)
@@ -992,6 +993,17 @@ def settle_time(
     path: Path,
 ) -> tuple[Coverage | None, Window | None]:
     """Find out which data there is, and which of it a request covers."""
+    time = session.bound.time
+    if (
+        time is not None
+        and not time.spec.range_required
+        and not is_set(spec.range)
+        and spec.grain == "total"
+        and not as_of
+    ):
+        # All rows include new arrivals beyond a cached end. Refresh the bounds
+        # before offering a replay, and let that replay see the same coverage.
+        session.source.times.expire(session.bound.model.id)
     coverage = session.coverage()
     # The look at the data may have changed what the conditions on the time have to say.
     time = session.bound.time

@@ -9,10 +9,18 @@ from typing import Any
 
 from sqlglot import exp
 
-from . import resolver
+from . import deadlines, resolver
 from .answers import number, scaled
 from .binding import condition
-from .budget import groups_limit
+from .budget import (
+    Counts,
+    Size,
+    call_name,
+    format_bytes,
+    groups_limit,
+    shape_of,
+    written_size,
+)
 from .engine import EVERY_GROUP, UNREADABLE, Answer
 from .findings import Findings, Reason
 from .model import OutputColumn, Parameter, SavedRequest, VerifiedQuery
@@ -300,8 +308,19 @@ class _Written:
         if request.limit > most:
             findings.notice(f"The limit was lowered to {most}, the most allowed.")
         extra = [f"{expr} AS {quote(name)}" for expr, name in self.extra.items()]
-        sql = self.template.render({**slots, LIMIT: str(limit + 1)}, extra)
+        fetch = limit + 1
         options = [*EVERY_GROUP, f"numGroupsLimit={groups_limit(self.policy)}"]
+        plan: dict[str, str] = {}
+        groups: int | None = None
+        if deadlines.is_agent():
+            options, plan, groups = self._budget()
+            if findings.stop:
+                return Outcome()
+            if groups is not None:
+                # Rows up to one more than the groups that are allowed count them.
+                fetch = max(fetch, groups + 1)
+        sql = self.template.render({**slots, LIMIT: str(fetch)}, extra)
+        session.plan_cost(sql)
         covers = f"For {covered(coverage, window)}"
         if self.said:
             covers += f"{',' if window else ''} with {', and '.join(self.said)}"
@@ -312,9 +331,16 @@ class _Written:
             **time_content(session, coverage, window),
         }
         if request.dry_run:
-            return Outcome("planned", content | {"plan": {"sql": sql}})
-        found = session.run(sql, options)
-        self._check(found, limit + 1)
+            return Outcome("planned", content | {"plan": {"sql": sql} | plan})
+        if groups is not None and self.template.select.args.get("having"):
+            probe = self.template.render(
+                {**slots, LIMIT: str(groups + 1)}, extra, before_having=True
+            )
+            if self._over_budget(session.run(probe, options), groups + 1, groups):
+                return Outcome()
+        found = session.run(sql, options, main=True)
+        if self._over_budget(found, fetch, groups):
+            return Outcome()
         if window and coverage:
             describe(window, coverage, findings)
         describe_batch(session, coverage, window, findings)
@@ -327,6 +353,84 @@ class _Written:
         }
         self._repeat_rules()
         return Outcome("truncated" if more else "complete", content, most=most)
+
+    # What the SQL may take, in a call with a budget.
+
+    def _over_budget(self, found: Answer, fetch: int, groups: int | None) -> bool:
+        self._check(found, fetch)
+        if groups is None or len(found.rows) <= groups:
+            return False
+        self.findings.refuse(
+            "GROUP_BUDGET_EXCEEDED",
+            f"The SQL of {self.query.id} has too many groups. Use other parameters "
+            "or a shorter time range.",
+            limit=groups,
+            requested=f"at least {len(found.rows)}",
+        )
+        return True
+
+    def _budget(self) -> tuple[list[str], dict[str, str], int | None]:
+        """Hold the SQL against the groups and memory that the policy allows.
+
+        A dry run and a real run do the same here. Exact distinct counts, and sketches
+        that are grouped, need a probe of the rows. Its rows are exact, but its values
+        are estimates, so the memory that it gives is an estimate, too. The groups are
+        counted when the SQL runs. A state that has no size that can be told is refused.
+        The last value is the most groups that are allowed, if the SQL has groups.
+        """
+        policy, session, query = self.policy, self.session, self.query
+        shape = shape_of(self.template.select, self.table)
+        most = min(policy.max_groups, session.broker_rules().rows - 1)
+        options = [
+            *EVERY_GROUP,
+            f"numGroupsLimit={groups_limit(policy, shape.sketch_bytes)}",
+        ]
+        if shape.open:
+            self.findings.refuse(
+                "SKETCH_STATE_EXCEEDED",
+                f"The SQL of {query.id} has {', '.join(shape.open)}, and its memory "
+                "can't be bounded here. Its owner can use DISTINCTCOUNTHLL, "
+                "PERCENTILETDIGEST, or DISTINCTCOUNT of a column with one value.",
+            )
+            return options, {}, None
+        size = Size(1, 1, shape.sketch_bytes, 0)
+        probed = bool(shape.counted or (shape.keys and shape.sketch_bytes))
+        if probed:
+            used = {
+                slot_of(node)
+                for node in self.template.select.find_all(exp.Column)
+                if slot_of(node)
+            }
+            rules = [
+                *(session.near if TIME_RANGE in used else ()),
+                *(self.bound.default_conditions if DEFAULT_FILTERS in used else ()),
+            ]
+            named = [*filter(None, shape.keys), *shape.counted]
+            columns = list({column.name: column for column in named}.values())
+            if columns:
+                counts = session.counts(columns, rules)
+            else:
+                counts = Counts(session.count(["COUNT(*)"], rules)[0])
+            size = written_size(shape, counts)
+        state = size.state(size.at_most)
+        if state > policy.max_sketch_state_bytes:
+            self.findings.refuse(
+                "SKETCH_STATE_EXCEEDED",
+                f"The SQL of {query.id} would need too much memory for its sketches "
+                "and distinct counts. Use other parameters or a shorter time range.",
+                limit=format_bytes(policy.max_sketch_state_bytes),
+                requested=f"up to {format_bytes(state)}",
+            )
+        groups = "counted when run, up to"
+        if probed:
+            groups = f"estimated up to {size.at_most} of"
+        plan = {
+            "options": ";".join(options),
+            "groups": f"{groups} {most} allowed" if shape.keys else "1",
+            "memory": f"estimated up to {format_bytes(state)} of "
+            f"{format_bytes(policy.max_sketch_state_bytes)} allowed",
+        }
+        return options, plan, most if shape.keys else None
 
     # What goes into the SQL.
 
@@ -611,7 +715,7 @@ class _Written:
         swapped = set() if is_exact else {"DISTINCTCOUNT", "PERCENTILE"}
         found = []
         for item in self.template.select.expressions:
-            calls = [function_name(call) for call in item.find_all(exp.Anonymous)]
+            calls = [call_name(call) for call in item.find_all(exp.Anonymous)]
             names = [
                 name for name in calls if _ESTIMATES.search(name) or name in swapped
             ]

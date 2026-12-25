@@ -173,6 +173,7 @@ async def test_health_routes_are_available_outside_mcp_header_guard(path, body):
 def test_main_rejects_partial_tls_configuration(keyfile, certfile):
     with patch("mcp_pinot.server.server_config") as config:
         config.semantic_models = None
+        config.agent_profile = None
         config.transport = "http"
         config.ssl_keyfile = keyfile
         config.ssl_certfile = certfile

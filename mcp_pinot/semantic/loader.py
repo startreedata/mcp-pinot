@@ -27,6 +27,8 @@ _MAX_PROBLEMS = 50
 # How many other metrics one metric can be built on.
 _MAX_STEPS = 100
 _ESTIMATES = {"distinct_count_hll", "percentile_tdigest"}
+_FORMAT = get_args(Model.model_fields["format"].annotation)[0]
+_MIGRATION = "docs/semantic-layer.md#models-in-the-proposal-syntax"
 _JSON_TEXT = re.compile(r'"(?:[^"\\]|\\.)*"')
 # What the YAML reader says about a text that needs quotes, such as one with a colon.
 _UNQUOTED = re.compile("mapping values are not allowed|found character '[%@`]'")
@@ -129,6 +131,8 @@ def _read(file: Path) -> Model:
             raise ModelError([f"the file is larger than {_MAX_BYTES} bytes"])
         text = file.read_text(encoding="utf-8-sig")
         content = _parsed(text, is_json=file.suffix.lower() == ".json")
+        if problems := _proposal(content):
+            raise ModelError(problems)
         model = Model.model_validate(content)
     except ValidationError as error:
         raise ModelError(
@@ -228,6 +232,47 @@ for _tag, _pattern, _starts in (
     _YamlLoader.add_implicit_resolver(
         f"tag:yaml.org,2002:{_tag}", re.compile(_pattern), list(_starts)
     )
+
+
+def _proposal(content: object) -> list[str]:
+    """Say how to move a model in the syntax of the proposal, if the file has it.
+
+    Nothing of it is read: a model for one tenant without its tenant would answer for
+    the rows of every tenant.
+    """
+    if not isinstance(content, dict) or "psm" not in content:
+        return []
+    dataset = content.get("dataset")
+    dataset = dataset if isinstance(dataset, dict) else {}
+    time = dataset.get("time")
+    time = time if isinstance(time, dict) else {}
+    found = [
+        "psm: this is the syntax of the proposal, which the server doesn't read. Write "
+        f"format: {_FORMAT} instead, and move the rest as {_MIGRATION} says. "
+        "examples/semantic_models/airline_stats.yaml is a model in this format"
+    ]
+    # A tenant of null is a model for all tenants, with nothing to lose by a move.
+    if dataset.get("tenant") is not None:
+        found.append(
+            "dataset.tenant: a model for one tenant isn't supported. Without this key "
+            "it would answer for the rows of every tenant, so it can't be moved"
+        )
+    if "lock" in dataset:
+        found.append(
+            "dataset.lock: remove this key, generate a lock with semantic sync "
+            "and pass it to the server with --semantic-lock"
+        )
+    if "week_start" in time:
+        found.append(
+            "dataset.time.week_start: weeks always start on Monday in this format, so "
+            "leave it out only if it says Monday"
+        )
+    if "profile" in time:
+        found.append(
+            "dataset.time.profile: the format has no profiles; say the same with zone, "
+            "completeness_lag, batch_grain or complete_through"
+        )
+    return found
 
 
 def _yaml_problem(error: yaml.YAMLError, text: str) -> str:

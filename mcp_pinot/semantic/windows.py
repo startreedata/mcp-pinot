@@ -50,7 +50,8 @@ class Coverage:
     refers to. ``earliest`` and ``latest`` are the times of the first and of the newest
     row, as far as they are known. ``end`` is where the newest row ends, which for whole
     days is the end of its day. With ``is_held``, a caller has gone back to the time of
-    an earlier answer, so ``now`` and ``through`` are both the end of that. Without
+    an earlier answer, so ``now`` and ``through`` are both the end of that, which is
+    never after the end of the complete data, as far as that is known. Without
     ``is_known``, there are no rows that would tell how far the data goes. With
     ``has_future``, some rows seem to have a time after now.
     """
@@ -196,10 +197,19 @@ def hold(
             f"whole {time.unit_name}."
         )
     if instant > coverage.through and coverage.is_known:
-        findings.notice(
-            f"as_of is later than {format_instant(coverage.through)}, up to which the "
-            "data is complete now, so some rows may still be missing."
+        # The rows between the complete data and as_of can still change, so no answer
+        # could be had again, and none may say that its data goes that far.
+        through = format_instant(coverage.through, zone)
+        findings.refuse(
+            "PARAMETER_INVALID",
+            f"as_of: the data is complete only up to {through}, so nothing can be "
+            "complete as of a later time yet. Pass an as_of up to then, or leave it "
+            "out.",
+            limit=through,
+            requested=format_instant(instant, zone),
         )
+        return coverage
+    # Only up to the end of the complete data, which the caller goes back to.
     return replace(coverage, now=instant, through=instant, is_held=True)
 
 
@@ -212,12 +222,11 @@ def same_again(
     end = coverage.through - coverage.through % time.unit
     if window is not None:
         return window.show(end) if window.end <= end else ""
-    if not coverage.is_held:
-        # Without a range, rows after the end of the complete data count, too. So do
-        # those from the future, but no ``as_of`` can take them in.
-        if coverage.has_future:
-            return ""
-        end = max(end, coverage.end or 0)
+    # Without a range, rows after the end of the complete data count, too. So do those
+    # from the future. No ``as_of`` can take them in, because one after the complete
+    # data is refused.
+    if not coverage.is_held and (coverage.has_future or (coverage.end or 0) > end):
+        return ""
     return format_instant(end) if end <= coverage.now else ""
 
 

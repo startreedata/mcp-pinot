@@ -3,11 +3,17 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import math
+import re
+
+from sqlglot import exp
 
 from .binding import Bound, BoundDimension, BoundMeasure
 from .compiler import DEFAULT_COMPRESSION, DEFAULT_LOG2M
 from .conditions import Condition
 from .model import Policy
+from .physical import Column
+from .syntax import function_name, literal_value
+from .templates import slot_of
 from .windows import Window
 
 # What one distinct value takes in a hash set on a server.
@@ -40,15 +46,30 @@ class Size:
         return groups * self.state_per_group + self.distinct_bytes
 
 
+def hll_bytes(log2m: int) -> int:
+    """Return the bytes of a HyperLogLog with 2 ** log2m registers."""
+    # Five bits for each register, six of them in a word, plus the headers.
+    return math.ceil(2**log2m / 6) * 4 + 68
+
+
+def tdigest_bytes(compression: float) -> int:
+    """Return the bytes of a t-digest at its largest."""
+    return round(243.6 * compression)
+
+
 def state_bytes(measure: BoundMeasure) -> int:
     """Return the bytes that a sketch takes for one group, at its largest."""
     spec = measure.spec
     if spec.aggregation == "distinct_count_hll":
-        # Five bits for each register, six of them in a word, plus the headers.
-        return math.ceil(2 ** (spec.log2m or DEFAULT_LOG2M) / 6) * 4 + 68
+        return hll_bytes(spec.log2m or DEFAULT_LOG2M)
     if spec.aggregation == "percentile_tdigest":
-        return round(243.6 * (spec.compression or DEFAULT_COMPRESSION))
+        return tdigest_bytes(spec.compression or DEFAULT_COMPRESSION)
     return 0
+
+
+def hash_bytes(column: Column) -> int:
+    """Return what one distinct value takes in a hash set on a server."""
+    return _VALUE_BYTES.get(column.type, _OTHER_BYTES)
 
 
 def fixed_count(
@@ -89,8 +110,7 @@ def estimate(
             entries = at_most * counts.values[measure.column.name]
             if counts.rows is not None:
                 entries = min(entries, counts.rows)
-            size = _VALUE_BYTES.get(measure.column.type, _OTHER_BYTES)
-            distinct += entries * size
+            distinct += entries * hash_bytes(measure.column)
     return Size(
         # The probe's sketch may be off by some percent.
         at_least=min(at_most, int(max([1, *probed]) * 0.9) or 1),
@@ -98,6 +118,156 @@ def estimate(
         state_per_group=sum(state_bytes(bound.measures[name]) for name in measures),
         distinct_bytes=distinct,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class Shape:
+    """What the memory of approved SQL depends on, as far as its text tells.
+
+    ``keys`` are the columns that it groups by, with None for a key that is computed.
+    ``sketch_bytes`` is what the sketches take for one group. ``counted`` are the
+    columns of exact distinct counts, and ``open`` the functions whose state has no
+    size that can be told.
+    """
+
+    keys: Sequence[Column | None] = ()
+    sketch_bytes: int = 0
+    counted: Sequence[Column] = ()
+    open: Sequence[str] = ()
+
+
+_HLL = re.compile(r"DISTINCTCOUNT(RAW)?HLL(MV)?")
+_TDIGEST = re.compile(r"PERCENTILE(RAW)?TDIGEST(\d*)(MV)?")
+# Aggregates with variable state or their own size limits.
+_OPEN = re.compile(
+    r"DISTINCT\w*|PERCENTILE\w*|\w*SKETCH\w*|\w*(HLL|KLL)\w*|MODE|ARRAYAGG|LISTAGG"
+    r"|IDSET|HISTOGRAM|FUNNEL\w*|SUMPRECISION"
+)
+# The cardinality of a column comes from a sketch with an error of a few percent.
+_MARGIN = 1.2
+
+
+def shape_of(select: exp.Select, table: Mapping[str, Column]) -> Shape:
+    """Read the groups and the states from SQL, with the columns by lower case name."""
+    items = select.expressions
+    names = {item.alias.lower(): item.this for item in items if item.alias}
+    group = select.args.get("group")
+    written = group.expressions if group else []
+    if not group and select.args.get("distinct"):
+        written = items
+    keys = [_key(node, items, names, table) for node in written]
+    sketch, counted, unsized = 0, [], []
+    for key in keys:
+        if key is not None and not key.single_value:
+            # A single row can belong to multiple groups.
+            unsized.append(f"GROUP BY {key.name}, which has several values")
+    for node in select.find_all(exp.Anonymous):
+        name, arguments = call_name(node), call_arguments(node)
+        state = None
+        if _HLL.fullmatch(name):
+            size = _whole(arguments, 1, DEFAULT_LOG2M)
+            state = hll_bytes(size) if size and 4 <= size <= 30 else None
+        elif tdigest := _TDIGEST.fullmatch(name):
+            # PERCENTILETDIGEST95(x, compression) has no percentile to give.
+            size = _whole(arguments, 1 if tdigest[2] else 2, DEFAULT_COMPRESSION)
+            state = tdigest_bytes(size) if size and size > 0 else None
+        elif name == "DISTINCTCOUNT":
+            # Each call, also with a FILTER of its own, is a set of its own.
+            column = _stored(arguments[0], table) if arguments else None
+            if column and column.single_value:
+                counted.append(column)
+            else:
+                unsized.append(name)
+            continue
+        elif not _OPEN.fullmatch(name):
+            continue
+        if state is None:
+            unsized.append(name)
+        else:
+            sketch += state
+    return Shape(keys, sketch, counted, sorted(set(unsized)))
+
+
+def call_arguments(call: exp.Anonymous) -> Sequence[exp.Expr]:
+    """Return the arguments of a call, those of COUNT(DISTINCT x) being x."""
+    arguments = call.expressions
+    if (
+        function_name(call) == "COUNT"
+        and arguments
+        and isinstance(arguments[0], exp.Distinct)
+    ):
+        return arguments[0].expressions
+    return arguments
+
+
+def call_name(call: exp.Expr) -> str:
+    """Name a call as Pinot does, which reads COUNT(DISTINCT x) as DISTINCTCOUNT(x)."""
+    name = function_name(call)
+    is_distinct = name == "COUNT" and call.expressions
+    if is_distinct and isinstance(call.expressions[0], exp.Distinct):
+        return "DISTINCTCOUNT"
+    return name
+
+
+def _whole(arguments: Sequence[exp.Expr], place: int, default: int) -> int | None:
+    """Read a whole number from an argument that may be left out."""
+    if len(arguments) <= place:
+        return default
+    value = literal_value(arguments[place])
+    if isinstance(value, float) and math.isfinite(value) and value == int(value):
+        return int(value)
+    return None
+
+
+def _stored(node: exp.Expr, table: Mapping[str, Column]) -> Column | None:
+    """Return the column that an expression is, if it is one and not a slot."""
+    node = node.unnest()
+    if isinstance(node, exp.Column) and not slot_of(node):
+        return table.get(node.name.lower())
+    return None
+
+
+def _key(
+    node: exp.Expr,
+    items: Sequence[exp.Expr],
+    names: Mapping[str, exp.Expr],
+    table: Mapping[str, Column],
+) -> Column | None:
+    """Return the column that a group key is, or None if it is computed."""
+    node = node.unnest()
+    if isinstance(node, exp.Literal) and not node.is_string:
+        # GROUP BY 2 is the second item.
+        place = int(node.name) if node.name.isdigit() else 0
+        # Only a valid place is followed, and only once. A number there stays computed.
+        if 1 <= place <= len(items):
+            return _stored(items[place - 1].unalias(), table)
+        return None
+    if isinstance(node, exp.Column) and node.name.lower() in names:
+        # An alias can have the name of a column and be something else.
+        return _stored(names[node.name.lower()], table)
+    return _stored(node, table)
+
+
+def written_size(shape: Shape, counts: Counts) -> Size:
+    """Estimate the groups and memory of approved SQL from a probe of its rows.
+
+    A parameter or a condition of its own can only leave out rows, so what holds for
+    all of them is a limit. The number of rows is exact, so it is a proven limit on
+    the groups. The values of a column are a sketch's estimate, raised by a margin, so
+    what is derived from them is an estimate and not a proof.
+    """
+    rows = max(1, counts.rows or 0)
+
+    def values(column: Column) -> int:
+        return min(rows, math.ceil(max(1, counts.values[column.name]) * _MARGIN))
+
+    product = math.prod(rows if key is None else values(key) for key in shape.keys)
+    groups = min(rows, product)
+    distinct = sum(
+        min(rows, groups * values(column)) * hash_bytes(column)
+        for column in shape.counted
+    )
+    return Size(1, groups, shape.sketch_bytes, distinct)
 
 
 def fits(size: Size, groups: int, most: int, policy: Policy) -> bool:

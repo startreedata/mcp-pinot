@@ -1453,6 +1453,7 @@ class TestMainFunction:
         """main() serves the guarded ASGI app for HTTP."""
         with patch("mcp_pinot.server.server_config") as mock_server_config:
             mock_server_config.semantic_models = None
+            mock_server_config.agent_profile = None
             mock_server_config.transport = "http"
             mock_server_config.host = "127.0.0.1"
             mock_server_config.port = 8000
@@ -1481,6 +1482,7 @@ class TestMainFunction:
         """Test the main function with HTTP transport and SSL"""
         with patch("mcp_pinot.server.server_config") as mock_server_config:
             mock_server_config.semantic_models = None
+            mock_server_config.agent_profile = None
             mock_server_config.transport = "http"
             mock_server_config.host = "0.0.0.0"
             mock_server_config.port = 8000
@@ -1509,6 +1511,7 @@ class TestMainFunction:
         """Test the main function with streamable-http transport"""
         with patch("mcp_pinot.server.server_config") as mock_server_config:
             mock_server_config.semantic_models = None
+            mock_server_config.agent_profile = None
             mock_server_config.transport = "streamable-http"
             mock_server_config.host = "0.0.0.0"
             mock_server_config.port = 8000
@@ -1534,6 +1537,7 @@ class TestMainFunction:
         """Test the main function with STDIO transport"""
         with patch("mcp_pinot.server.server_config") as mock_server_config:
             mock_server_config.semantic_models = None
+            mock_server_config.agent_profile = None
             mock_server_config.transport = "stdio"
             mock_server_config.host = "0.0.0.0"
             mock_server_config.port = 8000
@@ -1553,6 +1557,7 @@ class TestMainFunction:
         """Test HTTP transport fails closed on non-loopback hosts without OAuth."""
         with patch("mcp_pinot.server.server_config") as mock_server_config:
             mock_server_config.semantic_models = None
+            mock_server_config.agent_profile = None
             mock_server_config.transport = "http"
             mock_server_config.host = "0.0.0.0"
             mock_server_config.port = 8000
@@ -1571,6 +1576,7 @@ class TestMainFunction:
         """Test TLS alone is not accepted as HTTP authentication."""
         with patch("mcp_pinot.server.server_config") as mock_server_config:
             mock_server_config.semantic_models = None
+            mock_server_config.agent_profile = None
             mock_server_config.transport = "http"
             mock_server_config.host = "0.0.0.0"
             mock_server_config.port = 8000
@@ -1589,6 +1595,7 @@ class TestMainFunction:
         """STDIO never opens a listener, even when TLS paths were provided."""
         with patch("mcp_pinot.server.server_config") as mock_server_config:
             mock_server_config.semantic_models = None
+            mock_server_config.agent_profile = None
             mock_server_config.transport = "stdio"
             mock_server_config.host = "0.0.0.0"
             mock_server_config.port = 8000

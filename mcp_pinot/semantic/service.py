@@ -13,9 +13,10 @@ import httpx
 import httpx2
 import requests
 
-from . import verified
+from . import deadlines, verified
 from .binding import Bound
 from .catalog import Match, best_matches, brief, describe, example, match, within
+from .cost import evidence
 from .engine import Cache, Pinot
 from .findings import Findings, OpenItem, Reason
 from .findings import Path as Place
@@ -34,7 +35,7 @@ from .request import (
 )
 from .resolver import listed, shown
 from .results import FollowUp, Result, build, clean, compact
-from .source import CheckFailedError, Session, Source
+from .source import TRANSPORT_TIMEOUTS, CheckFailedError, Session, Source
 from .templates import Template
 from .terms import Word, beyond_the_data, has_cause, words
 from .timeline import format_instant
@@ -87,9 +88,12 @@ class Service:
         now: Callable[[], int] = lambda: clock.time_ns() // 1_000_000,
         call_id: Callable[[], str | None] = lambda: None,
         drafts: bool = False,
+        *,
+        canonical_ids: bool = False,
     ) -> None:
         """Serve the approved models, and with ``drafts`` the others, too."""
         self.source = Source(pinot, now, call_id)
+        self.canonical_ids = canonical_ids
         # The datasets that the log has named, because their SQL runs without a check,
         # and whether that is because their table can't be read.
         self._unchecked: Cache[tuple[str, bool], None] = Cache(600)
@@ -116,12 +120,12 @@ class Service:
     @classmethod
     def load(
         cls,
-        path: Path,
+        path: Path | Loaded,
         pinot: Pinot,
         call_id: Callable[[], str | None] = lambda: None,
     ) -> "Service":
         """Read a model file, or a folder of them, of which one has to be usable."""
-        loaded = load_models(path)
+        loaded = path if isinstance(path, Loaded) else load_models(path)
         service = cls(loaded, pinot, call_id=call_id)
         if not service.entries:
             drafts = [f"{name}: it is a draft" for name in loaded.models]
@@ -206,6 +210,10 @@ class Service:
     def _find(self, name: str, findings: Findings) -> Entry | None:
         """Find a dataset by its id, or by its table."""
         entries = self._visible()
+        # A physical table name can be another model's id. A caller with a
+        # restricted catalog must never silently get that model's sibling.
+        if self.canonical_ids:
+            entries = [entry for entry in entries if entry.model.id == name]
         for wanted in (
             lambda model: model.id == name,
             lambda model: model.dataset.table == name,
@@ -277,7 +285,11 @@ class Service:
         if left:
             findings.notice(
                 f"This leaves out {_count(left, 'dataset')}. To find others, use other "
-                "words in query, or name a table from list_tables in dataset."
+                + (
+                    "words in query, or a dataset id from whoami."
+                    if self.canonical_ids
+                    else "words in query, or name a table from list_tables in dataset."
+                )
             )
         content = {
             "verdict": verdict,
@@ -306,7 +318,7 @@ class Service:
         facts: dict[str, Bound] = {}
         unread: defaultdict[str, list[str]] = defaultdict(list)
         silent = "Pinot's controller doesn't answer right now"
-        deadline = clock.monotonic() + _FACTS_SECONDS
+        deadline = deadlines.cap(clock.monotonic() + _FACTS_SECONDS)
         for entry in entries:
             name = entry.model.id
             if silent in unread:
@@ -504,11 +516,24 @@ class Service:
         if entry is None:
             return build("refused", findings, executed=False)
         session = self._open(entry)
+        if isinstance(request, QueryRequest | VerifiedRequest):
+            # Refusals and failed probes are still dry runs, including on retry.
+            session.dry_run = request.dry_run
         result = self._answer(tool, request, work, session)
         if session.is_stale:
             # The table has changed since its definition was read, and what the request
             # needs can still be there. So start once more, in what is left of the time.
-            bound = self._open(entry).bound
+            try:
+                bound = self._open(entry).bound
+            except (TimeoutError, *UNREACHABLE) as error:
+                if not deadlines.is_agent():
+                    raise
+                # The first attempt already sent SQL. Keep its cost and request id.
+                if isinstance(error, (TimeoutError, *TRANSPORT_TIMEOUTS)):
+                    reason = Reason("TIMEOUT", "The model refresh timed out.")
+                else:
+                    reason = Reason("BROKER_UNAVAILABLE", "Pinot is unavailable.")
+                return _failed(session, reason, findings)
             session = replace(session, bound=bound, near=(), is_stale=False)
             result = self._answer(tool, request, work, session)
         return result
@@ -531,6 +556,8 @@ class Service:
             return build("refused", findings, _origin(session), executed=ran)
         try:
             done = work(session, findings)
+            # A late answer is not whole, even if every query of it came in time.
+            session.ensure_in_time()
         except CheckFailedError as error:
             if not findings.stop:
                 return _failed(session, error.reason, findings)
@@ -539,6 +566,17 @@ class Service:
         outcome = done.outcome
         content = dict(outcome.content or {})
         if not outcome.status:
+            if deadlines.is_agent():
+                limits = {
+                    "TIME_RANGE_TOO_LARGE",
+                    "GRAIN_WINDOW_EXCEEDED",
+                    "GROUP_BUDGET_EXCEEDED",
+                    "SKETCH_STATE_EXCEEDED",
+                }
+                for reason in findings.reasons:
+                    if reason.code in limits:
+                        session.forecast = {"class": "D", "limit": reason.code}
+                        break
             status = "refused" if findings.reasons else "needs_clarification"
             return build(
                 status,  # type: ignore[arg-type]
@@ -592,7 +630,10 @@ def _failed(session: Session, reason: Reason, findings: Findings) -> Result:
 
 
 def _origin(session: Session, query: VerifiedQuery | None = None) -> dict[str, Any]:
-    """Tell where the numbers come from, and what they cost."""
+    """Tell where the numbers come from, and what they cost.
+
+    An agent call also gets what Pinot reported, and how much that was.
+    """
     model, ran = session.bound.model, session.ran
     last = ran[-1] if ran else None
     checked = query.verified if query else None
@@ -606,12 +647,22 @@ def _origin(session: Session, query: VerifiedQuery | None = None) -> dict[str, A
         "sql": last.sql if last else "",
         "request_id": last.request_id if last else "",
     }
-    cost = {
+    cost: dict[str, Any] = {
         "queries": len(ran),
         "docs_scanned": sum(item.cost.get("docs_scanned", 0) for item in ran),
         "time_ms": sum(item.cost.get("time_ms", 0) for item in ran),
     }
-    return compact({"provenance": compact(provenance), "cost": cost if ran else {}})
+    if ran and deadlines.is_agent():
+        cost["evidence"] = evidence(ran, not session.dry_run)
+        cost["answer_query_sent"] = session.answer_query_sent
+    if session.forecast:
+        cost["prediction"] = session.forecast
+    return compact(
+        {
+            "provenance": compact(provenance),
+            "cost": cost if ran or session.forecast else {},
+        }
+    )
 
 
 def _narrower(bound: Bound, query: VerifiedQuery | None) -> str:

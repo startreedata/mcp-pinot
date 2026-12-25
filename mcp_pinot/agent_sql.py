@@ -18,13 +18,13 @@ from sqlglot import exp
 from .models import QueryExecutionResult, ReadQueryOptions
 from .query_shape import group_trimming, returns_one_row
 from .semantic.binding import Bound, condition
-from .semantic.budget import call_name
+from .semantic.budget import call_name, partitioned_counts, why_untrusted
 from .semantic.findings import Reason
 from .semantic.guard import mistakes
 from .semantic.model import Model
 from .semantic.physical import Clock
 from .semantic.service import Service
-from .semantic.source import Session
+from .semantic.source import CheckFailedError, Session
 from .semantic.syntax import columns_in, conditions_of, function_name
 from .semantic.timeline import DAY
 from .sql_text import DEFAULT_DATABASE, bound_rows, read_statement, referenced_tables
@@ -248,6 +248,24 @@ def check(query: str, pinot: SqlClient, service: Service) -> Checked:
     distinct = any(
         call_name(call) == "DISTINCTCOUNT" for call in select.find_all(exp.Anonymous)
     )
+    try:
+        columns = session.exact_columns() if distinct else bound.table.columns
+    except CheckFailedError as error:
+        if error.reason.code == "TIMEOUT":
+            raise TimeoutError from error
+        raise Refusal([error.reason], _FIX) from error
+    table_columns = {name.lower(): it for name, it in columns.items()}
+    if untrusted := partitioned_counts(select, table_columns):
+        raise _refuse(
+            "EXACTNESS_UNAVAILABLE",
+            f"The SQL needs an exact distinct count, but {why_untrusted(untrusted)}.",
+            next_step=(
+                f"Use query_metrics with dataset {model.id} and a metric with an "
+                "approximate distinct count, if there is one."
+            ),
+        )
+    if denied := session.plan_cost(statement):
+        raise Refusal([denied], _FIX)
     return Checked(
         model,
         session,

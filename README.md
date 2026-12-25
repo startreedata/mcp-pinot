@@ -266,7 +266,9 @@ The tools `find_metrics`, `describe_dataset`, `lookup_values`, `query_metrics` a
 
 For an internal agent, start with the [agent profile](docs/agent-profile.md).
 It exposes `whoami` and the five semantic tools. A separate policy can grant
-`read_query`. Tenant policies are unsupported and stop startup.
+`read_query`. For a tenant deployment, use [tenant mode](docs/tenant-mode.md)
+with OAuth, a dedicated read-only credential per tenant and a
+[verified broker](docs/tenant-proof.md). Tenants have no SQL tool.
 
 Run these commands from the checkout against Pinot's batch QuickStart.
 
@@ -286,7 +288,10 @@ Call `whoami`, then call `query_metrics` with this request.
 On the Pinot 1.5.1 fixture, expect `status: complete` and `rows: [[2157]]`.
 Pass back the returned `as_of` within ten minutes to reuse the time bounds.
 Check the [answer contract](docs/agent-answers.md) before quoting a number.
-See [managing models](docs/semantic-lifecycle.md) for lock review and scheduled drift checks.
+See [managing models](docs/semantic-lifecycle.md) for lock review and
+[operations](docs/semantic-operations.md) for hourly drift checks and distributed
+query comparisons. To test a change, start with the [140 synthetic questions](docs/semantic-benchmark.md).
+The [six-arm study](docs/semantic-experiment.md) separately measures agent answers.
 
 ## Incident evidence
 

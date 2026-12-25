@@ -3327,6 +3327,29 @@ def run(client, sql="SELECT 1", **changes):
     return client.run_generated_query(sql, **(given | changes))
 
 
+@pytest.mark.parametrize(
+    ("parameters", "audience"),
+    [(None, "internal"), ({}, "tenant"), ({"tenant_id": "4242"}, "tenant")],
+)
+def test_agent_workload_and_tenant_parameter_reach_the_broker(
+    broker, parameters, audience
+):
+    client = PinotClient(
+        a_client(token="Bearer scoped").config,
+        broker_parameters=parameters,
+    )
+    with deadlines.agent_budget():
+        run(client)
+    [request] = broker.asked
+    url = "http://broker.test:8099/query/sql"
+    assert str(request.url) == url + ("?tenant_id=4242" if parameters else "")
+    options = json.loads(request.content)["queryOptions"].split(";")
+    assert "sqlOptionsMode=REJECT" in options
+    assert [opt for opt in options if opt.startswith("workloadName=")] == [
+        f"workloadName=agents-{audience}"
+    ]
+
+
 def test_a_query_is_sent_as_written_with_its_options(broker):
     sql = "SELECT COUNT(*) AS \"100%%\" FROM events WHERE city = '%(x)s é'"
     client = a_client(database="shop", token="Bearer abc", use_msqe=True)

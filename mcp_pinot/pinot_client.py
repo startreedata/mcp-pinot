@@ -1,5 +1,5 @@
 import base64
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from fnmatch import fnmatch
 import hashlib
 import json
@@ -9,7 +9,7 @@ from threading import Lock
 import time
 from typing import Any
 import unicodedata
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlencode
 from uuid import uuid4
 
 from pinotdb import DataError, NativeQueryResult, connect
@@ -229,8 +229,23 @@ def create_connection(config: PinotConfig) -> connect:
 
 
 class PinotClient:
-    def __init__(self, config: PinotConfig):
+    def __init__(
+        self,
+        config: PinotConfig,
+        *,
+        broker_parameters: Mapping[str, str] | None = None,
+    ):
+        """Talk to Pinot with the credentials of ``config``.
+
+        ``broker_parameters`` go into the URL of every generated query, as a tenant
+        client of the agent profile needs for a broker row-filter template. The
+        server sets them. An empty mapping means a tenant with a static row
+        policy. Only non-tenant clients omit this argument.
+        """
         self.config = config
+        self.broker_parameters = (
+            dict(broker_parameters) if broker_parameters is not None else None
+        )
         self.insights: list[str] = []
         self._conn = None
         # Store filters separately to avoid mutating config
@@ -629,6 +644,7 @@ class PinotClient:
                 # Use the same engine settings as the semantic broker probe.
                 options.extend(
                     [
+                        "workloadName=agents-internal",
                         "useApproximateFunction=false",
                         "enableMaterializedViewRewrite=false",
                         "ignoreMissingSegments=false",
@@ -704,6 +720,10 @@ class PinotClient:
                 seconds = min(seconds, budget.left_ms() / 1000)
                 if seconds < 0.001:
                     raise BeforeSubmission("The agent call has no time left for Pinot.")
+            if self.broker_parameters is not None:
+                options = (*options, "workloadName=agents-tenant")
+            elif deadlines.is_agent():
+                options = (*options, "workloadName=agents-internal")
             response = self._post_sql(
                 cursor,
                 sql,
@@ -718,6 +738,7 @@ class PinotClient:
                     min(connect_timeout, seconds),
                     min(read_timeout, seconds + 5),
                 ),
+                parameters=self.broker_parameters,
             )
             response.raise_for_status()
             return self._decode_answer(response, sql)
@@ -772,13 +793,17 @@ class PinotClient:
         *,
         headers: dict[str, str],
         timeouts: tuple[float, float],
+        parameters: Mapping[str, str] | None = None,
     ) -> Any:
         connect_timeout, read_timeout = timeouts
+        url = cursor.url
+        if parameters:
+            url += ("&" if "?" in url else "?") + urlencode(dict(parameters))
         # Post through the SDK's session, not execute_native(): that formats the SQL
         # with % even without parameters, so '%%' would reach Pinot as '%' and '%('
         # would not reach it at all.
         return cursor.session.post(
-            cursor.url,
+            url,
             json={"sql": sql, "queryOptions": ";".join(options)},
             headers=headers,
             # Both httpx (pinotdb 9) and httpx2 (10) accept a tuple in

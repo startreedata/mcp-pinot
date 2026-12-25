@@ -12,11 +12,14 @@ these are all the rows.
 The tools are off until the server starts with a model file.
 
 This guide covers the default server. For a dedicated read-only server, start with
-the [internal agent profile](agent-profile.md). It has its own
+the [agent profile](agent-profile.md) and optional [tenant mode](tenant-mode.md). It has its own
 [answer format and SQL rules](agent-answers.md), [budgets and cost estimates](semantic-limits.md),
 and caller-bound time tokens. The regular tools still take timestamps.
 See [model lifecycle](semantic-lifecycle.md) for compiling, locking and comparing
 models, and [evaluation](semantic-evaluation.md) for replaying reference questions.
+[Operational checks](semantic-operations.md) cover scheduled drift and distributed
+query comparisons. The [synthetic benchmark](semantic-benchmark.md) also supplies
+the reference cases for the [six-arm experiment](semantic-experiment.md).
 
 - [Try it](#try-it)
 - [Add a model for your table](#add-a-model-for-your-table)
@@ -453,6 +456,7 @@ Without `applies_to`, it goes with every result.
 | `max_groups` | `10000` | The most groups that a query may have, up to 50,000. |
 | `max_sketch_state_bytes` | 32 MiB | Memory for percentiles and distinct counts, from 1 KiB to 1 GiB. |
 | `timeout_ms` | `10000` | Time limit for one query in Pinot, from 100 to 60,000. One call has 45 seconds for all of its queries, so more than that has no effect. |
+| `allowed_cost_classes` | `[A, B, C]` | Admit only these [predicted classes](semantic-limits.md) before dispatching a compiled, verified or agent SQL answer. |
 | `read_query` | `allow` | What to do with SQL on this table, see [below](#sql-next-to-the-models). |
 
 ### Models in the proposal syntax
@@ -470,7 +474,7 @@ others. It never drops a key to make a file fit. To move a model:
 | `dataset.time.profile` | Say the same with `zone`, `completeness_lag`, `batch_grain` and `complete_through` of [`dataset.time`](#datasettime). |
 | `dataset.lock` | Remove the inline key. Generate a [separate lock](semantic-lifecycle.md) with `semantic sync` and supply it at startup with `--semantic-lock`. |
 | `dataset.tenant: null` | The model is for all tenants. Leave the key out. |
-| `dataset.tenant` with a policy | Not supported. Without it, the model would answer for the rows of every tenant, so a model for one tenant can't be moved. |
+| `dataset.tenant` with a policy | Keep this key out of the model. Configure and validate [tenant mode](tenant-mode.md) separately before making any such dataset available. |
 
 Everything else is checked like any other model, so the error for a key that is left over
 names it. [`examples/semantic_models/airline_stats.yaml`](../examples/semantic_models/airline_stats.yaml)

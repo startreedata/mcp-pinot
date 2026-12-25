@@ -21,7 +21,7 @@ import secrets
 import sys
 from threading import Lock
 import time
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastmcp import FastMCP
@@ -150,7 +150,9 @@ class _ToolRateLimitMiddleware(Middleware):
         *,
         max_clients: int = 10_000,
         idle_ttl_seconds: float = 600,
+        agent_profile: "AgentProfile | None" = None,
     ) -> None:
+        self._agent_profile = agent_profile
         self._requests_per_second = requests_per_second
         self._burst_capacity = burst_capacity
         self._max_clients = max_clients
@@ -187,6 +189,12 @@ class _ToolRateLimitMiddleware(Middleware):
         self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
     ) -> Any:
         principal = _rate_limit_client_id(context)
+        profile = self._agent_profile
+        if profile and profile.tenancy and (caller := profile.caller()):
+            # Many subjects and tenants can use the same OAuth application.
+            principal = profile.tenancy.pseudonym(
+                json.dumps([caller.audience, caller.tenant, caller.principal])
+            )
         if not await self._limiter_for(principal).consume():
             raise RateLimitError("Tool invocation rate limit exceeded")
         return await call_next(context)
@@ -2694,7 +2702,11 @@ def table_config_resource(table_name: str) -> str:
     return json.dumps(_redact_sensitive(raw))
 
 
-def _agent_middleware() -> list[Middleware]:
+if TYPE_CHECKING:
+    from mcp_pinot.agent_profile import AgentProfile
+
+
+def _agent_middleware(profile: "AgentProfile | None" = None) -> list[Middleware]:
     """Give the agent profile the audit, rate, concurrency and size limits of mcp."""
     return [
         _AuditMiddleware(),
@@ -2703,14 +2715,48 @@ def _agent_middleware() -> list[Middleware]:
             _RATE_LIMIT_BURST,
             max_clients=_RATE_LIMIT_MAX_CLIENTS,
             idle_ttl_seconds=_RATE_LIMIT_IDLE_TTL_SECONDS,
+            agent_profile=profile,
         ),
         _ConcurrencyMiddleware(_MAX_CONCURRENCY),
         _SchemaPreservingResponseLimitMiddleware(_MAX_RESPONSE_BYTES),
     ]
 
 
+def _load_tenancy(path: str, service: SemanticService, issuer: str | None) -> Any:
+    """Read the tenant configuration, and run the proof once before serving.
+
+    Tenant mode needs verified OAuth tokens over HTTP. A configuration that can't be
+    used stops the server. A proof that fails doesn't: tenants then get
+    MODEL_UNAVAILABLE until a later proof passes, and internal callers are served.
+    """
+    from mcp_pinot.tenant import TenantError, load_tenancy
+
+    providers = (server_config.auth_provider or "").replace(" ", "").split("+")
+    if server_config.transport == "stdio" or "oauth" not in providers or not issuer:
+        raise SystemExit(
+            "Refusing to start: --agent-tenants needs HTTP with AUTH_PROVIDER=oauth "
+            "(or oauth+static), because a tenant comes only from a verified token."
+        )
+    models = {name: entry.model for name, entry in service.entries.items()}
+    try:
+        tenancy = load_tenancy(path, models, {issuer}, pinot_client)
+    except TenantError as exc:
+        raise SystemExit(f"The tenant configuration can't be used: {exc}") from exc
+    report = tenancy.guard.prove()
+    if report.state != "passed":
+        logger.error(
+            "Tenant answers are off: the startup proof failed. Internal callers are "
+            "still served. See docs/tenant-mode.md."
+        )
+    tenancy.guard.start()
+    return tenancy
+
+
 def _start_agent_profile(
-    policy: str, models: str | None, lock: Path | None = None
+    policy: str,
+    models: str | None,
+    lock: Path | None = None,
+    tenants: str | None = None,
 ) -> FastMCP:
     """Build the server of the opt-in agent profile instead of mcp."""
     # Imported here, so that the usual server never depends on the agent modules.
@@ -2747,6 +2793,7 @@ def _start_agent_profile(
     # With OAuth, the deployment has one issuer, and a subject counts only from it.
     providers = (server_config.auth_provider or "").replace(" ", "").split("+")
     issuer = load_oauth_config().issuer if "oauth" in providers else None
+    tenancy = _load_tenancy(tenants, service, issuer) if tenants else None
     profile = AgentProfile(
         service,
         pinot_client,
@@ -2754,14 +2801,16 @@ def _start_agent_profile(
         allow_local=is_local,
         budget=budget,
         issuer=issuer,
+        tenancy=tenancy,
     )
     logger.info(
-        "Serving the agent profile with %d approved dataset(s) over %s",
+        "Serving the agent profile with %d approved dataset(s) over %s%s",
         len(service.entries),
         "stdio" if is_local else "HTTP",
+        f", with {len(tenancy.tenants)} tenant(s)" if tenancy else "",
     )
     agent = build_agent_server(
-        profile, auth=_auth, middleware=_agent_middleware(), version=__version__
+        profile, auth=_auth, middleware=_agent_middleware(profile), version=__version__
     )
     for path, check in (("/livez", livez), ("/readyz", readyz)):
         agent.custom_route(path, methods=["GET"], include_in_schema=False)(check)
@@ -2832,7 +2881,19 @@ def main(argv: list[str] | None = None) -> None:
             "(default: MCP_AGENT_PROFILE; see docs/agent-profile.md)"
         ),
     )
+    parser.add_argument(
+        "--agent-tenants",
+        default=os.getenv("MCP_AGENT_TENANTS", "").strip() or None,
+        metavar="TENANTS",
+        help=(
+            "Opt-in tenant mode of the agent profile: a server-owned JSON file of "
+            "tenants, their credentials, token bindings and canaries "
+            "(default: MCP_AGENT_TENANTS; see docs/tenant-mode.md)"
+        ),
+    )
     args = parser.parse_args(arguments)
+    if args.agent_tenants and not args.agent_profile:
+        raise SystemExit("--agent-tenants needs --agent-profile.")
     if args.agent_profile and args.incident_profiles:
         raise SystemExit(
             "--agent-profile has no incident tools. Leave out --incident-profiles."
@@ -2848,7 +2909,10 @@ def main(argv: list[str] | None = None) -> None:
     server: FastMCP = mcp
     if args.agent_profile:
         server = _start_agent_profile(
-            args.agent_profile, args.semantic_models, args.semantic_lock
+            args.agent_profile,
+            args.semantic_models,
+            args.semantic_lock,
+            args.agent_tenants,
         )
     else:
         _serve_semantic_models(

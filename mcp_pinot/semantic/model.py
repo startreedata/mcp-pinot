@@ -380,6 +380,9 @@ class Policy(_Part):
     grain_limits: dict[Grain, Limit] = Field(default_factory=dict)
     max_rows: int = Field(default=1000, ge=1, le=1000)
     max_groups: int = Field(default=10_000, ge=1, le=MAX_GROUPS)
+    allowed_cost_classes: list[Literal["A", "B", "C"]] = Field(
+        default=["A", "B", "C"], min_length=1, max_length=3
+    )
     max_sketch_state_bytes: int = Field(default=32 * 1024 * 1024, ge=1024, le=2**30)
     timeout_ms: int = Field(default=10_000, ge=100, le=60_000)
     read_query: Literal["allow", "check", "refuse"] = "allow"

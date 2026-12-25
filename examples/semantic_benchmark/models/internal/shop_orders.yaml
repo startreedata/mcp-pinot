@@ -1,0 +1,259 @@
+# The benchmark's model of bench_orders, for internal audiences: every tenant's rows,
+# with the tenant as a dimension. The tenant scopes in ../tenant_alpha and ../tenant_beta
+# are this model with one fixed tenant filter, and the tenant column hidden.
+format: pinot.semantic/v0
+id: shop_orders
+version: 1.0.0
+status: approved
+owner: bench-commerce-data
+description: >-
+  Synthetic orders of an online shop, one row per order, October and November 2026.
+  Test orders are always left out.
+
+dataset:
+  table: bench_orders
+  time:
+    column: order_ts
+    zone: UTC
+    batch_grain: day
+  default_filters:
+    - {id: no_test_orders, dimension: is_test, values: [false], text: Test orders are left out.}
+
+dimensions:
+  - id: tenant
+    column: tenant
+    description: The shop tenant that took the order.
+    values: [alpha, beta]
+  - id: channel
+    column: channel
+    description: Where the order was placed.
+    synonyms: [platform, sales channel]
+    values: [web, ios, android]
+    value_aliases: {mobile: [ios, android], app: [ios, android], website: web}
+    null_label: unknown
+  - id: country
+    column: country
+    description: Two-letter code of the country that the order ships to.
+    synonyms: [ship country, market, location]
+    lookup: true
+    value_aliases: {Germany: DE, India: IN, Brazil: BR, United Kingdom: GB, UK: GB}
+  - id: category
+    column: category
+    description: Product category of the order.
+    synonyms: [product category, department]
+    values: [books, electronics, grocery, toys, apparel]
+    value_aliases: {clothing: apparel}
+  - id: status
+    column: status
+    description: Where the order is now.
+    synonyms: [order status]
+    values: [delivered, shipped, returned, cancelled]
+    value_aliases: {canceled: cancelled}
+  - id: warehouse
+    column: warehouse
+    description: The warehouse that ships the order.
+    synonyms: [fulfilment center, location]
+    values: [north, south, west]
+  - id: customer_id
+    column: customer_id
+    description: Internal number of the customer. Not a name, and not to be listed.
+    synonyms: [customer]
+  - {id: is_test, column: is_test, hidden: true}
+
+measures:
+  - {id: all_orders, aggregation: count}
+  - id: kept_orders
+    aggregation: count
+    filters: [{dimension: status, op: not_in, values: [cancelled]}]
+  - id: cancelled
+    aggregation: count
+    filters: [{dimension: status, values: [cancelled]}]
+  - id: returned
+    aggregation: count
+    filters: [{dimension: status, values: [returned]}]
+  - id: settled
+    aggregation: count
+    filters: [{dimension: status, values: [delivered, returned]}]
+  - id: gross_cents
+    aggregation: sum
+    column: amount_cents
+    filters: [{dimension: status, op: not_in, values: [cancelled]}]
+  - id: discount_cents
+    aggregation: sum
+    column: discount_cents
+    filters: [{dimension: status, op: not_in, values: [cancelled]}]
+  - id: refund_cents
+    aggregation: sum
+    column: refund_cents
+    filters: [{dimension: status, op: not_in, values: [cancelled]}]
+  - id: items_sold
+    aggregation: sum
+    column: items
+    filters: [{dimension: status, op: not_in, values: [cancelled]}]
+  - {id: delivery_avg, aggregation: avg, column: delivery_days}
+  - {id: delivery_p90, aggregation: percentile_tdigest, percentile: 90, column: delivery_days}
+  - {id: rating_avg, aggregation: avg, column: rating}
+  - {id: largest_cents, aggregation: max, column: amount_cents}
+  - {id: smallest_cents, aggregation: min, column: amount_cents}
+  - {id: buyers_hll, aggregation: distinct_count_hll, column: customer_id}
+  - {id: buyers_exact, aggregation: distinct_count, column: customer_id}
+
+metrics:
+  - id: orders
+    description: Orders placed, including the cancelled ones.
+    synonyms: [order count, number of orders, placed orders]
+    measure: all_orders
+  - id: fulfilled_orders
+    description: Orders that weren't cancelled.
+    synonyms: [kept orders, non-cancelled orders, valid orders]
+    measure: kept_orders
+  - id: cancelled_orders
+    description: Orders that were cancelled.
+    synonyms: [cancellations, canceled orders]
+    measure: cancelled
+  - id: returned_orders
+    description: Orders that were sent back.
+    synonyms: [returns]
+    measure: returned
+  - id: gross_revenue
+    description: Sum of the list amounts of orders that weren't cancelled, before discounts and refunds, in USD.
+    synonyms: [gmv, gross merchandise value, gross sales, sales, revenue]
+    anti_synonyms: [profit, margin]
+    measure: gross_cents
+    scale: 0.01
+    unit: USD
+  - id: net_revenue
+    description: Gross revenue minus discounts and refunds, in USD.
+    synonyms: [net sales, revenue]
+    anti_synonyms: [profit, margin]
+    expression: gross_cents - discount_cents - refund_cents
+    scale: 0.01
+    unit: USD
+  - id: discounts
+    description: Discounts given on orders that weren't cancelled, in USD.
+    synonyms: [discount amount, promotions]
+    measure: discount_cents
+    scale: 0.01
+    unit: USD
+  - id: refunds
+    description: Money paid back for returned orders, in USD.
+    synonyms: [refund amount]
+    measure: refund_cents
+    scale: 0.01
+    unit: USD
+  - id: avg_order_value
+    description: Net revenue per order that wasn't cancelled, in USD.
+    synonyms: [aov, average order value, average basket value]
+    expression: net_revenue / fulfilled_orders
+    unit: USD
+  - id: cancellation_rate
+    description: Share of the placed orders that were cancelled.
+    synonyms: [cancel rate]
+    numerator: cancelled
+    denominator: all_orders
+    unit: ratio
+  - id: return_rate
+    description: Share of the delivered orders, including those sent back later, that were returned.
+    synonyms: [returns rate, share returned]
+    numerator: returned
+    denominator: settled
+    unit: ratio
+  - id: discount_rate
+    description: Discounts as a share of gross revenue.
+    synonyms: [discount share, promo rate]
+    numerator: discount_cents
+    denominator: gross_cents
+    unit: ratio
+  - id: items_per_order
+    description: Items per order that wasn't cancelled.
+    synonyms: [basket size, units per order]
+    numerator: items_sold
+    denominator: kept_orders
+  - id: avg_delivery_days
+    description: Days from order to delivery, for orders that arrived. Orders still on the way have no value.
+    synonyms: [delivery time, time to deliver]
+    measure: delivery_avg
+    unit: days
+  - id: p90_delivery_days
+    description: The delivery time that 90 % of the delivered orders stay within.
+    synonyms: [delivery time, slow deliveries]
+    measure: delivery_p90
+    unit: days
+  - id: avg_rating
+    description: Average star rating from 1 to 5, of the orders that were rated.
+    synonyms: [rating, satisfaction, stars]
+    measure: rating_avg
+  - id: largest_order
+    description: The largest list amount of one order, in USD, cancelled orders included.
+    synonyms: [biggest order, max order value]
+    measure: largest_cents
+    scale: 0.01
+    unit: USD
+  - id: smallest_order
+    description: The smallest list amount of one order, in USD, cancelled orders included.
+    synonyms: [min order value]
+    measure: smallest_cents
+    scale: 0.01
+    unit: USD
+  - id: buyers
+    description: Different customers with at least one order.
+    synonyms: [customers, active customers, unique customers, shoppers]
+    measure: buyers_hll
+    exact_measure: buyers_exact
+
+verified_queries:
+  - id: revenue_by_channel
+    question: How much net revenue did each sales channel bring?
+    description: Rows without a channel are shown as unknown.
+    request:
+      metrics: [net_revenue, fulfilled_orders]
+      dimensions: [channel]
+      order_by: [{dimension: channel, direction: asc}]
+    verified: {by: bench-commerce-data, at: 2026-12-18}
+  - id: daily_orders
+    question: How many orders were placed each day?
+    parameters:
+      - {name: category, dimension: category, required: false}
+    request:
+      metrics: [orders]
+      time: {grain: day}
+    verified: {by: bench-commerce-data, at: 2026-12-18}
+  - id: category_scorecard
+    question: How does each product category do on revenue, returns and order value?
+    parameters:
+      - {name: country, dimension: country, required: false}
+    request:
+      metrics: [gross_revenue, net_revenue, return_rate, avg_order_value]
+      dimensions: [category]
+      order_by: [{dimension: category, direction: asc}]
+    verified: {by: bench-commerce-data, at: 2026-12-18}
+  - id: large_orders_by_category
+    question: How many orders of at least some amount were placed in each category?
+    description: The amount is in whole US dollars, before discounts. Cancelled orders count.
+    parameters:
+      - {name: min_usd, type: integer, minimum: 0, maximum: 100000}
+    sql: |
+      SELECT "category" AS "category", COUNT(*) AS "orders"
+      FROM "bench_orders"
+      WHERE {{time_range}} AND {{default_filters}}
+        AND "amount_cents" IS NOT NULL AND "amount_cents" >= {{min_usd}} * 100
+      GROUP BY "category"
+      ORDER BY "category"
+      LIMIT {{limit}}
+    columns:
+      - {name: orders, description: Orders of at least that amount.}
+    verified: {by: bench-commerce-data, at: 2026-12-18}
+
+rules:
+  - id: revenue_means_ask
+    text: Revenue alone can be gross or net revenue, so the user is asked which one.
+    applies_to: [gross_revenue, net_revenue]
+  - id: delivered_only
+    text: Only orders that arrived have a delivery time.
+    applies_to: [avg_delivery_days, p90_delivery_days]
+
+policy:
+  max_time_range: P92D
+  max_rows: 1000
+  max_groups: 2000
+  max_sketch_state_bytes: 1048576

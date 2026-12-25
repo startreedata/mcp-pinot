@@ -56,6 +56,15 @@ def test_offline_star_tree_is_class_a() -> None:
     }
 
 
+def test_forecast_resolves_only_unambiguous_column_spellings() -> None:
+    sql = "SELECT City, SUM(AMOUNT) FROM t WHERE COUNTRY = 'US' GROUP BY CITY"
+    table = _table(index={"invertedIndexColumns": ["country"]})
+    assert predict(sql, table)["class"] == "A"
+    columns = {**table.columns, "Country": table.columns["country"]}
+    ambiguous = Table("t", columns, False, False, table.parts)
+    assert predict(sql, ambiguous)["class"] == "C"
+
+
 def test_order_by_also_needs_its_aggregates_in_the_tree() -> None:
     sql = "SELECT city, COUNT(*) AS n FROM t GROUP BY city ORDER BY "
     table = _table()

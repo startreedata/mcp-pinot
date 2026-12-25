@@ -16,6 +16,7 @@ evidence for them is there.
 """
 
 from collections.abc import Callable, Mapping, Sequence
+import hashlib
 import json
 import re
 from time import monotonic
@@ -322,6 +323,80 @@ def _is_cut(content: Mapping[str, Any]) -> bool:
     """Tell whether a result says that there are more rows than it has."""
     total = content.get("total_rows")
     return isinstance(total, int) and total > len(content.get("rows", ()))
+
+
+# What a tenant may see.
+
+# The fields of an answer that a tenant gets. Anything else is left out, so that a new
+# field reaches tenants only when someone adds it here.
+_TENANT_FIELDS = frozenset(
+    {
+        *_ORDER,
+        "identity",
+        "access",
+        "permissions",
+        "tools",
+        "budget",
+        "freshness",
+        "tenant_binding",
+    }
+) - {"plan", "provenance", "cost"}
+_TENANT_PROVENANCE = ("model", "hash", "owner", "verified_query", "verified_by")
+# Physical scan counts can change when other tenants write to a shared segment.
+_TENANT_COST = ("queries", "time_ms", "answer_query_sent")
+# Reasons whose own words can describe the shared cluster, such as server counts.
+_CLUSTER_WORDS: Mapping[str, str] = {
+    "SERVERS_MISSING": "Pinot couldn't read all of the data right now.",
+    "PARTIAL_RESULT": "Pinot couldn't read all of the data right now.",
+    "BROKER_UNAVAILABLE": "Pinot can't take the query right now.",
+    "BROKER_EXCEPTION": "Pinot reported an error.",
+    "INTERNAL_ERROR": "Pinot refused the query.",
+    "STALE_MODEL": "The dataset isn't available as the model describes it.",
+}
+
+
+def tenant_view(answer: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only what a tenant may see of an answer.
+
+    SQL shows only as a hash, the physical table and the cost model's estimates are
+    left out, the cost keeps the counts of the tenant's own statements, and reasons
+    that could describe the shared cluster get plain words.
+    """
+    kept = {name: value for name, value in answer.items() if name in _TENANT_FIELDS}
+    source = answer.get("provenance")
+    if isinstance(source, Mapping):
+        shown = {name: source[name] for name in _TENANT_PROVENANCE if name in source}
+        if sql := source.get("sql"):
+            shown["sql_sha256"] = _sha256(str(sql))
+        if request_id := source.get("request_id"):
+            shown["request_id"] = request_id
+        kept["provenance"] = shown
+    cost = answer.get("cost")
+    if isinstance(cost, Mapping):
+        kept["cost"] = {name: cost[name] for name in _TENANT_COST if name in cost}
+    plan = answer.get("plan")
+    if isinstance(plan, Mapping) and plan.get("sql"):
+        kept["plan"] = {"sql_sha256": _sha256(str(plan["sql"]))}
+    dataset = answer.get("dataset")
+    if isinstance(dataset, Mapping):
+        kept["dataset"] = {name: v for name, v in dataset.items() if name != "table"}
+    if reasons := answer.get("reasons"):
+        kept["reasons"] = [_tenant_reason(item) for item in reasons]
+    return kept
+
+
+def _tenant_reason(reason: Mapping[str, Any]) -> dict[str, Any]:
+    code = str(reason.get("code", ""))
+    if code not in _CLUSTER_WORDS:
+        return dict(reason)
+    shown = {"code": code, "message": _CLUSTER_WORDS[code]}
+    if "retry" in reason:
+        shown["retry"] = reason["retry"]
+    return shown
+
+
+def _sha256(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
 
 
 # From governed SQL.

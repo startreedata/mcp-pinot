@@ -1,4 +1,20 @@
 {{- include "mcp-pinot.validateExposure" . }}
+{{- if and (or .Values.mcp.semanticLock .Values.mcp.agentProfile) (not .Values.mcp.semanticModels) }}
+{{- fail "mcp.semanticLock and mcp.agentProfile require mcp.semanticModels" }}
+{{- end }}
+{{- if .Values.mcp.agentTenants }}
+{{- if or (not .Values.mcp.agentProfile) (eq .Values.mcp.transport "stdio") (ne (include "mcp-pinot.authHas" (dict "root" . "name" "oauth")) "true") }}
+{{- fail "mcp.agentTenants requires mcp.agentProfile and OAuth over HTTP" }}
+{{- end }}
+{{- end }}
+{{- if .Values.mcp.agentProfile }}
+{{- if .Values.mcp.incidentProfilesFile }}
+{{- fail "Use separate servers for the agent and incident profiles" }}
+{{- end }}
+{{- if and (ne .Values.mcp.transport "stdio") (eq (include "mcp-pinot.authProvider" .) "none") }}
+{{- fail "The HTTP agent profile requires an auth provider" }}
+{{- end }}
+{{- end }}
 {{- if ne (int .Values.replicas) 1 }}
 {{- fail "replicas must be 1: confirmation replay protection and rate limits are process-local" }}
 {{- end }}
@@ -43,10 +59,24 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- with .Values.mcp.incidentProfilesFile }}
+          {{- if or .Values.mcp.incidentProfilesFile .Values.mcp.agentProfile .Values.mcp.semanticLock }}
           args:
+            {{- with .Values.mcp.incidentProfilesFile }}
             - --incident-profiles
             - {{ . | quote }}
+            {{- end }}
+            {{- with .Values.mcp.agentProfile }}
+            - --agent-profile
+            - {{ . | quote }}
+            {{- end }}
+            {{- with .Values.mcp.agentTenants }}
+            - --agent-tenants
+            - {{ . | quote }}
+            {{- end }}
+            {{- with .Values.mcp.semanticLock }}
+            - --semantic-lock
+            - {{ . | quote }}
+            {{- end }}
           {{- end }}
           ports:
             - name: http

@@ -1,6 +1,6 @@
 """The semantic layer on a real Pinot, against numbers computed from the raw rows.
 
-This needs Pinot's batch quickstart, and adds two small tables to it:
+This needs Pinot's batch quickstart, and adds five small tables to it:
 
     MCP_PINOT_QUICKSTART=1 pytest tests/test_semantic_quickstart.py
 """
@@ -15,6 +15,7 @@ import re
 import sys
 import time
 
+from examples.semantic_benchmark import build, data, pulse
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
@@ -25,6 +26,7 @@ from test_semantic_random import METRICS, ROWS, a_world, check
 
 from mcp_pinot.config import PinotConfig
 from mcp_pinot.pinot_client import PinotClient
+from mcp_pinot.semantic import evaluation
 from mcp_pinot.semantic.cli import main
 from mcp_pinot.semantic.loader import load_models
 from mcp_pinot.semantic.request import QueryRequest, VerifiedRequest
@@ -101,49 +103,81 @@ def flights():
 @pytest.fixture(scope="module")
 def tables():
     """Create the table of the random events, with and without null vectors."""
-    known = requests.get(f"{CONTROLLER}/tables", timeout=60).json()["tables"]
+    rows = [json.dumps(row).encode() for row in ROWS]
     for nulls, name in TABLES.items():
-        if name not in known:
-            load(name, nulls)
-        deadline = time.monotonic() + 90
-        # A table without its segments counts nothing, or isn't known to the broker.
-        while True:
-            content = requests.post(
-                f"{BROKER}/query/sql",
-                json={"sql": f'SELECT COUNT(*) FROM "{name}"'},  # noqa: S608
-                timeout=60,
-            ).json()
-            if not content["exceptions"]:
-                [[count]] = content["resultTable"]["rows"]
-                assert count <= len(ROWS), f"{name} has rows of something else"
-                if count == len(ROWS):
-                    break
-            assert time.monotonic() < deadline, f"{name} doesn't get its rows"
-            time.sleep(1)
+        definition = events_table(name, nulls=nulls)
+        config = {"tableType": "OFFLINE", "tenants": {}, "metadata": {}}
+        config |= definition["offline"]
+        config["segmentsConfig"]["replication"] = "1"
+        ensure_table(definition["schema"], config, rows)
     return TABLES
 
 
-def load(name: str, nulls: bool) -> None:
-    definition = events_table(name, nulls=nulls)
-    config = {"tableType": "OFFLINE", "tenants": {}, "metadata": {}}
-    config |= definition["offline"]
-    config["segmentsConfig"]["replication"] = "1"
-    for path, content in (("schemas", definition["schema"]), ("tables", config)):
+def ensure_table(schema: dict, config: dict, rows: list[bytes]) -> None:
+    """Load a fresh fixture once, then wait until all rows reach the broker."""
+    name = schema["schemaName"]
+    known = requests.get(f"{CONTROLLER}/tables", timeout=60).json()["tables"]
+    if name not in known:
+        schemas = requests.get(f"{CONTROLLER}/schemas", timeout=60)
+        schemas.raise_for_status()
+        assert name not in schemas.json(), f"Refusing to replace existing schema {name}"
+        load(schema, config, rows)
+    deadline = time.monotonic() + 90
+    # A table without its segments counts nothing, or isn't known to the broker.
+    while True:
+        content = requests.post(
+            f"{BROKER}/query/sql",
+            json={"sql": f'SELECT COUNT(*) FROM "{name}"'},  # noqa: S608
+            timeout=60,
+        ).json()
+        if not content["exceptions"]:
+            [[count]] = content["resultTable"]["rows"]
+            assert count <= len(rows), f"{name} has rows of something else"
+            if count == len(rows):
+                return
+        assert time.monotonic() < deadline, f"{name} doesn't get its rows"
+        time.sleep(1)
+
+
+def load(schema: dict, config: dict, rows: list[bytes]) -> None:
+    name = schema["schemaName"]
+    for path, content in (("schemas", schema), ("tables", config)):
         answer = requests.post(f"{CONTROLLER}/{path}", json=content, timeout=60)
         assert answer.ok, answer.text
     # Several segments, so that Pinot has something to merge.
     for part in range(3):
-        lines = "\n".join(json.dumps(row) for row in ROWS[part::3])
+        lines = b"\n".join(rows[part::3])
         answer = requests.post(
             f"{CONTROLLER}/ingestFromFile",
             params={
                 "tableNameWithType": f"{name}_OFFLINE",
                 "batchConfigMapStr": '{"inputFormat": "json"}',
             },
-            files={"file": (f"{name}_{part}.json", lines.encode())},
+            files={"file": (f"{name}_{part}.json", lines)},
             timeout=120,
         )
         assert answer.ok, answer.text
+
+
+@pytest.fixture(scope="module")
+def benchmark(tmp_path_factory) -> Path:
+    folder = tmp_path_factory.mktemp("benchmark")
+    files = build.write(folder)
+    for name in (data.ORDERS, data.CUSTOMERS, pulse.TABLE):
+        spec = json.loads(files[f"data/{name}.table.json"])
+        rows = files[f"data/{name}.jsonl"].splitlines()
+        ensure_table(spec["schema"], spec["tableConfig"], rows)
+    return folder
+
+
+@pytest.mark.parametrize("scope", sorted(build.SCOPES))
+def test_benchmark_replay_on_pinot(pinot, benchmark, scope):
+    """Replay the fixed scope's cases, including calls after clarification."""
+    models = load_models(benchmark / "models" / scope)
+    assert not models.problems, models.problems
+    service = Service(models, pinot, now=lambda: data.ms(data.END) + 23 * 86_400_000)
+    corpus, _ = evaluation.load_cases(benchmark / "replay" / f"{scope}.json")
+    assert evaluation.check(service, corpus) == []
 
 
 def mean(values: list) -> float:

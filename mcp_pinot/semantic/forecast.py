@@ -106,6 +106,19 @@ def _select(sql: str, table: Table) -> exp.Select:
     wanted = (_base(name.name), _base(table.name))
     if wanted[0] != wanted[1]:
         raise _Unsupported("the query reads another table")
+
+    # Governed SQL accepts case-insensitive column references. Resolve them
+    # only on this forecast's AST, leaving the submitted statement unchanged.
+    names: dict[str, str | None] = {}
+    for physical in table.columns:
+        key = physical.lower()
+        names[key] = physical if key not in names else None
+    for column in statement.find_all(exp.Column):
+        resolved = names.get(column.name.lower(), column.name)
+        if resolved is None:
+            raise _Unsupported(f"column {column.name!r} has ambiguous spelling")
+        if resolved != column.name:
+            column.set("this", exp.to_identifier(resolved))
     return statement
 
 

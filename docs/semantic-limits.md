@@ -28,6 +28,23 @@ Memory checks use fresh counts for each agent call. A backfill can change those
 counts between a probe and execution. Ordinary templates can still require probes
 for coverage or broker limits.
 
+## Exact distinct counts on partitioned columns
+
+A column marked `isSegmentPartitioned` in either table part can make Pinot add
+the segment counts. If the same 300 users occur in two segments, that returns
+600. The result can look complete even when it is wrong.
+
+The lock records `segment_partitioned: true` for a flagged column. Exact distinct
+counts check current table metadata even when the model is cached. Verified
+templates that explicitly sum segment counts with
+`SEGMENTPARTITIONEDDISTINCTCOUNT` are refused even on an unflagged column.
+Compiled metrics, verified templates and governed SQL return `EXACTNESS_UNAVAILABLE`
+before dispatching an exact count on it. This also applies to a correctly
+partitioned field. A sampled comparison with HLL cannot certify disjointness
+across every segment and time window. Use an explicitly approximate metric if
+the question allows one. Correct the table metadata and sync the reviewed lock
+before retrying an exact count.
+
 ## Before the main query
 
 `cost.prediction` describes the compiled or verified statement using the table config
@@ -48,6 +65,19 @@ a time boundary may still need a scan. Consuming segments have no star-tree.
 The classifier is conservative for complex expressions. It has no hard physical
 scan-row quota. Use SSE `EXPLAIN PLAN FOR` and compare results with `useStarTree=false`
 on representative data before relying on an index for latency.
+
+To allow only predicted class A and B answers, add the following to the model.
+
+```yaml
+policy:
+  allowed_cost_classes: [A, B]
+```
+
+A disallowed forecast returns `COST_CLASS_NOT_ALLOWED`. This check includes dry
+runs, verified queries and governed agent SQL. The compiler accounts for the
+tenant predicate. Setup probes and lookups can still run. Configure hard scan
+limits on Pinot. For agents, the broker receives the workload name
+`agents-internal` or `agents-tenant`. Configure quotas separately on the cluster.
 
 ## Cost evidence
 

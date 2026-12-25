@@ -31,7 +31,7 @@ from .engine import UNREADABLE, Answer, Cache, Pinot, WaitTimeout, run
 from .findings import Reason
 from .forecast import predict
 from .model import Model
-from .physical import NUMBERS, Clock, Column, Value, literal, quote, read_table
+from .physical import NUMBERS, Clock, Column, Table, Value, literal, quote, read_table
 from .resolver import Spellings
 from .syntax import calls
 from .templates import Template
@@ -137,11 +137,14 @@ class Source:
 
     def open(self, model: Model, templates: Mapping[str, Template]) -> "Session":
         """Start a request on one dataset."""
+        current: Table | None = None
 
         def load() -> Bound:
+            nonlocal current
             name = model.dataset.table
             definition = self.pinot.get_table_definition(name)
-            return bind(model, read_table(name, definition), templates)
+            current = read_table(name, definition)
+            return bind(model, current, templates)
 
         deadline = clock.monotonic() + CALL_SECONDS
         # Old definitions are still good for an outage. The rest is of no use any more.
@@ -158,7 +161,7 @@ class Source:
             # Someone may be fixing it, so look again next time.
             self.facts.drop(model.id)
         call_id = self.call_id() or uuid4().hex
-        return Session(self, bound, self.now(), deadline, call_id)
+        return Session(self, bound, self.now(), deadline, call_id, current=current)
 
 
 @dataclass(slots=True)
@@ -184,11 +187,42 @@ class Session:
     answer_query_sent: bool = False
     dry_run: bool = False
     forecast: dict[str, Any] = field(default_factory=dict)
+    current: Table | None = None
 
-    def plan_cost(self, sql: str) -> None:
-        """Predict from the exact SQL and the table snapshot used for binding."""
-        if deadlines.is_agent():
-            self.forecast = predict(sql, self.bound.table)
+    def exact_columns(self) -> Mapping[str, Column]:
+        """Check partition flags once per exact-count call, even on a cache hit."""
+        if self.current is None:
+            table = self.bound.table
+            self.ensure_in_time()
+            definition = self.source.pinot.get_table_definition(table.name)
+            self.ensure_in_time()
+            current = read_table(table.name, definition)
+            if current != table:
+                self.source.facts.drop(self.bound.model.id)
+            if current is None or not table.columns.keys() <= current.columns.keys():
+                raise CheckFailedError(
+                    Reason("STALE_MODEL", "The table definition changed.")
+                )
+            self.current = current
+        return self.current.columns
+
+    def plan_cost(self, sql: str) -> Reason | None:
+        """Apply the model's cost policy to the statement that would reach Pinot."""
+        allowed = self.bound.model.policy.allowed_cost_classes
+        if deadlines.is_agent() or set(allowed) != {"A", "B", "C"}:
+            table = self.bound.table
+            prepare = getattr(self.source.pinot, "forecast_sql", None)
+            if prepare is not None:
+                sql = prepare(sql, table.name)
+            self.forecast = predict(sql, table)
+            predicted = self.forecast["class"]
+            if predicted not in allowed:
+                return Reason(
+                    "COST_CLASS_NOT_ALLOWED",
+                    f"This query is predicted to be class {predicted}. "
+                    f"The dataset allows {', '.join(allowed)}. Narrow the request.",
+                )
+        return None
 
     def run(
         self, sql: str, options: Sequence[str] = (), *, main: bool = False
@@ -216,6 +250,10 @@ class Session:
                     request_id=request_id,
                     options=options,
                 )
+                if answer.reason and not answer.request_id:
+                    # Refused before it was sent, as tenant mode does, so it is no
+                    # query of this call.
+                    return answer
             except (requests.Timeout, httpx.HTTPError, httpx2.HTTPError) as error:
                 if not budget:
                     raise
@@ -554,14 +592,17 @@ class Session:
             column = bound.time.column if bound.time else None
             column = column or next(iter(bound.table.columns.values()))
             counted = [
-                measure.column.name
+                measure.column
                 for measure in bound.measures.values()
                 if measure.spec.aggregation == "distinct_count" and measure.column
             ]
             if check_distinct or any(map(_counts_distinct, bound.templates.values())):
-                counted.append(column.name)
+                counted += [column, *bound.table.columns.values()]
+            # For a column marked isSegmentPartitioned, Pinot swaps in another function,
+            # so its plan doesn't tell what becomes of the counts of other columns.
+            plain = [item.name for item in counted if not item.segment_partitioned]
             items = [quote(column.name), "COUNT(*)"]
-            items += [f"DISTINCTCOUNT({quote(name)})" for name in counted[:1]]
+            items += [f"DISTINCTCOUNT({quote(name)})" for name in plain[:1]]
             sql = (
                 f"EXPLAIN PLAN FOR SELECT {', '.join(items)}\n"
                 f"FROM {quote(bound.table.name)}\n"

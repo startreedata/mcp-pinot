@@ -1,0 +1,181 @@
+name: Semantic model drift
+
+# Read-only. Compares the trusted semantic models with their lock file and, when a
+# protected deployment environment is configured, with the tables of its Pinot
+# cluster. Pull requests only get the offline comparison, without any secret. See
+# docs/semantic-operations.md.
+#
+# Repository variables:
+#   SEMANTIC_MODELS_PATH        model file or folder, relative to the repository
+#   SEMANTIC_LOCK_PATH          lock file, relative to the repository
+#   SEMANTIC_DRIFT_ENVIRONMENT  name of the protected environment; unset = files only
+# In that environment:
+#   variable SEMANTIC_OPS_TARGET, and secrets PINOT_CONTROLLER_URL, PINOT_BROKER_URL
+#   and, if the cluster needs them, PINOT_TOKEN or PINOT_CONTROLLER_TOKEN.
+# Nothing configured skips. Paths set in part fail (exit 2). An environment without
+# SEMANTIC_OPS_TARGET fails as inconclusive (exit 3).
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Model file or folder in this repository (default: SEMANTIC_MODELS_PATH)"
+        required: false
+        default: ""
+      lock:
+        description: "Lock file in this repository (default: SEMANTIC_LOCK_PATH)"
+        required: false
+        default: ""
+      environment:
+        description: "Protected environment with the target (default: SEMANTIC_DRIFT_ENVIRONMENT; none compares files only)"
+        required: false
+        default: ""
+      approved_only:
+        description: "Leave drafts out, as a server does"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: semantic-drift-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SEMANTIC_MODELS_PATH: ${{ inputs.models || vars.SEMANTIC_MODELS_PATH }}
+  SEMANTIC_LOCK_PATH: ${{ inputs.lock || vars.SEMANTIC_LOCK_PATH }}
+  SEMANTIC_DRIFT_ENVIRONMENT: ${{ inputs.environment || vars.SEMANTIC_DRIFT_ENVIRONMENT }}
+  # Scheduled runs and pull requests have no inputs, and then drafts are left out.
+  SEMANTIC_APPROVED_ONLY: ${{ github.event_name != 'workflow_dispatch' || inputs.approved_only }}
+
+jobs:
+  offline:
+    name: Models against their lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.8.22"
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: uv sync --frozen --no-dev
+
+    - name: Compare the example models with their locks
+      shell: bash
+      run: |
+        shopt -s nullglob
+        locks=(examples/semantic_models/*.lock)
+        if [ "${#locks[@]}" -eq 0 ]; then
+          echo "::notice::There is no lock in examples/semantic_models, so no example was compared."
+          exit 0
+        fi
+        approval=()
+        if [[ "$SEMANTIC_APPROVED_ONLY" == true ]]; then approval+=(--approved-only); fi
+        worst=0
+        for lock in "${locks[@]}"; do
+          set +e
+          uv run --frozen --no-dev python scripts/semantic_ops.py drift \
+            examples/semantic_models --lock "$lock" "${approval[@]}" --within "$GITHUB_WORKSPACE" \
+            --report "$RUNNER_TEMP/semantic-ops/example-$(basename "$lock").json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then
+            echo "::error::$lock: semantic drift check exited with $code"
+            worst=$code
+          fi
+        done
+        exit "$worst"
+
+    - name: Compare the configured models with their lock
+      shell: bash
+      run: |
+        set +e
+        uv run --frozen --no-dev python scripts/semantic_ops.py scheduled --offline \
+          --within "$GITHUB_WORKSPACE" \
+          --report "$RUNNER_TEMP/semantic-ops/drift-offline.json" \
+          | tee -a "$GITHUB_STEP_SUMMARY"
+        code=${PIPESTATUS[0]}
+        set -e
+        if [ "$code" -ne 0 ]; then echo "::error::semantic drift check exited with $code"; fi
+        exit "$code"
+
+    - name: Keep the reports
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: semantic-drift-offline
+        path: ${{ runner.temp }}/semantic-ops/
+        if-no-files-found: ignore
+        retention-days: 14
+
+  target:
+    name: Models against the target cluster
+    # Never for a pull request, so that its code never runs next to the secrets.
+    if: github.event_name != 'pull_request' && (inputs.environment || vars.SEMANTIC_DRIFT_ENVIRONMENT) != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.environment || vars.SEMANTIC_DRIFT_ENVIRONMENT }}
+    env:
+      SEMANTIC_OPS_TARGET: ${{ vars.SEMANTIC_OPS_TARGET }}
+      PINOT_CONTROLLER_URL: ${{ secrets.PINOT_CONTROLLER_URL }}
+      PINOT_BROKER_URL: ${{ secrets.PINOT_BROKER_URL }}
+      PINOT_TOKEN: ${{ secrets.PINOT_TOKEN }}
+      PINOT_CONTROLLER_TOKEN: ${{ secrets.PINOT_CONTROLLER_TOKEN }}
+      PINOT_DATABASE: ${{ vars.PINOT_DATABASE }}
+      PINOT_REQUEST_TIMEOUT: "30"
+      PINOT_CONNECTION_TIMEOUT: "10"
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.8.22"
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: uv sync --frozen --no-dev
+
+    - name: Compare the models with the target's tables
+      shell: bash
+      run: |
+        set +e
+        uv run --frozen --no-dev python scripts/semantic_ops.py scheduled \
+          --within "$GITHUB_WORKSPACE" \
+          --report "$RUNNER_TEMP/semantic-ops/drift-target.json" \
+          | tee -a "$GITHUB_STEP_SUMMARY"
+        code=${PIPESTATUS[0]}
+        set -e
+        case "$code" in
+          0) ;;
+          1) echo "::error::Drift between the models, their lock and the target." ;;
+          2) echo "::error::Refused: the configuration is incomplete or wrong (exit 2)." ;;
+          3) echo "::error::Inconclusive: no target is named, or it could not be read (exit 3)." ;;
+          *) echo "::error::semantic drift check exited with $code" ;;
+        esac
+        exit "$code"
+
+    - name: Keep the report
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: semantic-drift-target
+        path: ${{ runner.temp }}/semantic-ops/
+        if-no-files-found: ignore
+        retention-days: 14

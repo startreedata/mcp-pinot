@@ -1,0 +1,47 @@
+"""Read and verify the same benchmark inputs at preparation and plan replay."""
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+from mcp_pinot.semantic.evaluation import CasesError, _parse, _read
+
+BENCHMARK_FORMAT = "pinot.semantic.benchmark/v1"
+
+
+def benchmark_inputs(root: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """Return the checked manifest and the two digests pinned by prepare."""
+    data = _read(root / "manifest.json", 20_000_000)
+    stated = _parse(data)
+    if not isinstance(stated, dict) or stated.get("format") != BENCHMARK_FORMAT:
+        raise CasesError([f"{root}/manifest.json isn't {BENCHMARK_FORMAT}"])
+    if problems := _check_files(root, stated):
+        raise CasesError(problems)
+    return stated, {
+        "benchmark_manifest_sha256": hashlib.sha256(data).hexdigest(),
+        "benchmark_corpus_sha256": stated["corpus_sha256"],
+    }
+
+
+def _check_files(root: Path, stated: dict[str, Any]) -> list[str]:
+    # Reuse the benchmark's own digest, rather than a second copy of it.
+    from examples.semantic_benchmark.build import corpus_sha
+
+    files = stated.get("files")
+    if not isinstance(files, dict) or not files:
+        return ["the benchmark manifest lists no files"]
+    found = []
+    base = root.resolve()
+    for name, sha in sorted(files.items()):
+        target = (root / name).resolve()
+        if not target.is_relative_to(base):
+            found.append(f"{name} is outside the benchmark folder")
+        elif not target.is_file():
+            found.append(f"{name} is missing")
+        elif hashlib.sha256(target.read_bytes()).hexdigest() != sha:
+            found.append(f"{name} doesn't match its hash in the benchmark manifest")
+    if stated.get("corpus_sha256") != corpus_sha(files):
+        found.append("corpus_sha256 doesn't match the file hashes")
+    if "cases.json" not in files or stated.get("cases_sha256") != files["cases.json"]:
+        found.append("cases_sha256 isn't the hash of cases.json")
+    return found

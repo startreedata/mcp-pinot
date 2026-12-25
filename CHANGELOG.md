@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.2.0] - 2026-12-25
+
+### Added
+- The agent profile can serve OAuth tenants using separate read-only credentials,
+  mandatory row predicates and recurring broker checks. Tenant mode is opt-in.
+- Models can limit predicted query costs with `policy.allowed_cost_classes`.
+- Added a synthetic 140-question benchmark, a six-arm evaluation harness,
+  hourly drift checks and distributed star-tree comparisons.
+- The Helm chart accepts agent, tenant and model lock file paths.
+
 ### Fixed
+- Exact distinct counts can double count values when a field is incorrectly marked
+  `isSegmentPartitioned`. The semantic layer now refuses those counts and records
+  the flag in the model lock.
 - Semantic evaluation now scores equivalent integer and floating-point results
   consistently at the tolerance boundary and preserves large integer precision.
 

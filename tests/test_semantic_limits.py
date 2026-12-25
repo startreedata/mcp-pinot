@@ -147,6 +147,38 @@ def test_transport_timeout_discards_rows_and_tracks_submission(error, sent):
     assert content["cost"]["answer_query_sent"] is sent
 
 
+@pytest.mark.parametrize("sdk", [httpx, httpx2])
+@pytest.mark.parametrize(
+    "failure, code, sent",
+    [
+        ("ReadError", "BROKER_UNAVAILABLE", True),
+        ("RemoteProtocolError", "BROKER_UNAVAILABLE", True),
+        ("ConnectError", "BROKER_UNAVAILABLE", False),
+        ("ConnectTimeout", "TIMEOUT", False),
+        ("PoolTimeout", "TIMEOUT", False),
+    ],
+)
+def test_transport_failure_preserves_dispatched_queries(sdk, failure, code, sent):
+    pinot, service = start()
+    error = getattr(sdk, failure)
+
+    def fail(sql, payload):
+        if 'AS "n"' in sql:
+            raise error("private broker details")
+
+    pinot.tamper = fail
+    content = run(service)
+    assert content["incomplete"]["code"] == code
+    assert "rows" not in content and "private broker details" not in str(content)
+    # The fake records every attempt, including connection setup failures.
+    dispatched = pinot.queries if sent else pinot.queries[:-1]
+    assert content["cost"]["queries"] == len(dispatched) > 0
+    assert content["cost"]["answer_query_sent"] is sent
+    assert content["provenance"]["request_id"] == dispatched[-1].request_id
+    with pytest.raises(error):
+        run(service, agent=False)
+
+
 def test_waiting_for_another_loader_ends_at_the_deadline():
     cache: Cache[str, int] = Cache(60)
     started, release = Event(), Event()
@@ -266,6 +298,28 @@ def test_cost_evidence_is_for_agent_calls_and_claims_no_index():
     assert run(service)["cost"]["evidence"]["class"] == "small"
 
 
+@pytest.mark.parametrize("refused", [True, False])
+def test_unsuccessful_dry_run_keeps_counts_but_never_rates_the_plan(refused):
+    pinot, service = start('DISTINCTCOUNT("user_id") AS "u"', USERS)
+
+    def probe(sql, payload):
+        payload["totalDocs"] = 100_000
+        if 'AS "values_1"' in sql:
+            if refused:
+                payload["resultTable"]["rows"] = [[10_000_000, 10_000_000]]
+            else:
+                payload["resultTable"]["rows"] = []
+
+    pinot.tamper = probe
+    content = run(service, dry_run=True)
+    assert content["status"] == ("refused" if refused else "incomplete")
+    cost = content["cost"]
+    assert cost["queries"] == len(pinot.queries) > 0
+    assert cost["answer_query_sent"] is False
+    assert cost["evidence"]["observed"]["docs_scanned"] > 0
+    assert cost["evidence"]["class"] == "unknown"
+
+
 def test_a_grain_specific_time_limit_is_class_d():
     _, service = start()
     request = QueryRequest.model_validate(
@@ -330,6 +384,17 @@ def test_sql_that_needs_too_much_memory_is_refused_in_a_call_with_a_budget(
     assert not sent(pinot, 'AS "u"')
     _, service = start(sql, where, BY_CITY, policy=policy)
     assert "refusal" not in run(service, agent=False, dry_run=dry_run)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_idset_cannot_run_with_unaccounted_state(dry_run):
+    pinot, service = start(
+        'IDSET("user_id") AS "ids"', USERS, policy={"max_sketch_state_bytes": 1024}
+    )
+    content = run(service, dry_run=dry_run)
+    assert reasons(content) == ["SKETCH_STATE_EXCEEDED"]
+    assert "IDSET" in content["refusal"]["reasons"][0]["message"]
+    assert not sent(pinot, "IDSET")
 
 
 def test_a_state_without_a_size_is_refused_but_a_default_size_is_not():

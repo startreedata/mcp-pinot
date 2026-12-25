@@ -42,6 +42,23 @@ from .windows import Coverage, cover
 # How long one call may take. Hosts give up after a minute or less.
 CALL_SECONDS = 45
 TRANSPORT_TIMEOUTS = (requests.Timeout, httpx.TimeoutException, httpx2.TimeoutException)
+# These failures occur before the HTTP client sends SQL to the broker.
+BEFORE_DISPATCH = (
+    BeforeSubmission,
+    requests.ConnectTimeout,
+    httpx.ConnectTimeout,
+    httpx2.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx2.PoolTimeout,
+    httpx.ConnectError,
+    httpx2.ConnectError,
+    httpx.ProxyError,
+    httpx2.ProxyError,
+    httpx.UnsupportedProtocol,
+    httpx2.UnsupportedProtocol,
+    httpx.LocalProtocolError,
+    httpx2.LocalProtocolError,
+)
 # The most values that are listed to compare a misspelt one with.
 _LISTED = 10_000
 # How many values one query asks for, and how many with the same start are compared.
@@ -165,6 +182,7 @@ class Session:
     ran: list[Answer] = field(default_factory=list)
     waited: dict[str, float] = field(default_factory=dict)
     answer_query_sent: bool = False
+    dry_run: bool = False
     forecast: dict[str, Any] = field(default_factory=dict)
 
     def plan_cost(self, sql: str) -> None:
@@ -198,21 +216,22 @@ class Session:
                     request_id=request_id,
                     options=options,
                 )
-            except BeforeSubmission:
+            except (requests.Timeout, httpx.HTTPError, httpx2.HTTPError) as error:
                 if not budget:
                     raise
-                reason = Reason("TIMEOUT", "The call expired before submission.")
-                return Answer(sql, "", (), (), (), reason, {})
-            except TRANSPORT_TIMEOUTS:
-                if not budget:
-                    raise
-                reason = Reason("TIMEOUT", "Pinot did not answer before the timeout.")
-                answer = Answer(sql, request_id, (), (), (), reason, {})
-            except (httpx.HTTPStatusError, httpx2.HTTPStatusError):
-                if not budget:
-                    raise
-                # An HTTP response confirms dispatch, even when the probe failed.
-                reason = Reason("BROKER_UNAVAILABLE", "Pinot is unavailable.")
+                unsent = isinstance(error, BEFORE_DISPATCH)
+                if isinstance(error, TRANSPORT_TIMEOUTS):
+                    message = (
+                        "The call expired before submission."
+                        if unsent
+                        else "Pinot did not answer before the timeout."
+                    )
+                    reason = Reason("TIMEOUT", message)
+                else:
+                    reason = Reason("BROKER_UNAVAILABLE", "Pinot is unavailable.")
+                if unsent:
+                    return Answer(sql, "", (), (), (), reason, {})
+                # A lost response still counts as a query sent to Pinot.
                 answer = Answer(sql, request_id, (), (), (), reason, {})
             self.answer_query_sent |= main
             if budget:

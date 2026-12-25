@@ -1,6 +1,7 @@
 """Time in the semantic layer, compared with a calendar in plain Python."""
 
 from collections import Counter
+from contextlib import nullcontext
 from datetime import date, timedelta
 from functools import cache
 from itertools import product
@@ -12,6 +13,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from semantic_pinot import DAY, EPOCH, HOUR, MINUTE, FakePinot, ms, serve, table
 
+from mcp_pinot.semantic.deadlines import agent_budget
 from mcp_pinot.semantic.request import (
     DescribeRequest,
     LookupRequest,
@@ -1709,6 +1711,26 @@ def test_there_is_no_as_of_within_a_whole_hour_or_day(column, streams):
     service = serve(pinot, model(column=column), now=now)
     assert "as_of" not in ask(service, {"to_date": "month"})
     assert "as_of" in ask(service, last(1, "day"))
+
+
+@pytest.mark.parametrize("agent", [True, False])
+def test_all_rows_rechecks_coverage_before_offering_an_anchor(agent):
+    service = steady(range_required=False)
+    budget = agent_budget if agent else nullcontext
+    with budget():
+        first = ask(service)
+    service.source.pinot = hits([*STEADY, NEWEST + HOUR])
+    with budget():
+        second = ask(service)
+    assert second["rows"] == [[len(STEADY) + 1]]
+    with budget():
+        replay = ask(service, as_of=second["as_of"])
+    assert replay["rows"] == second["rows"]
+    assert second["as_of"] != first["as_of"]
+    service.source.pinot = hits([*STEADY, NOW + DAY])
+    with budget():
+        future = ask(service)
+    assert "as_of" not in future
 
 
 def test_as_of_covers_the_same_data_without_a_range():

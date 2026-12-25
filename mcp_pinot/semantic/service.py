@@ -516,6 +516,9 @@ class Service:
         if entry is None:
             return build("refused", findings, executed=False)
         session = self._open(entry)
+        if isinstance(request, QueryRequest | VerifiedRequest):
+            # Refusals and failed probes are still dry runs, including on retry.
+            session.dry_run = request.dry_run
         result = self._answer(tool, request, work, session)
         if session.is_stale:
             # The table has changed since its definition was read, and what the request
@@ -582,7 +585,7 @@ class Service:
                 _choices(tool, request, findings) or done.follow_ups,
                 executed=bool(session.ran),
             )
-        origin = _origin(session, done.query, is_plan=outcome.status == "planned")
+        origin = _origin(session, done.query)
         if outcome.status == "planned":
             # The last statement was a check, and not the one of the plan.
             for name in ("sql", "request_id"):
@@ -626,9 +629,7 @@ def _failed(session: Session, reason: Reason, findings: Findings) -> Result:
     return build("incomplete", findings, _origin(session), reason=reason)
 
 
-def _origin(
-    session: Session, query: VerifiedQuery | None = None, is_plan: bool = False
-) -> dict[str, Any]:
+def _origin(session: Session, query: VerifiedQuery | None = None) -> dict[str, Any]:
     """Tell where the numbers come from, and what they cost.
 
     An agent call also gets what Pinot reported, and how much that was.
@@ -652,7 +653,7 @@ def _origin(
         "time_ms": sum(item.cost.get("time_ms", 0) for item in ran),
     }
     if ran and deadlines.is_agent():
-        cost["evidence"] = evidence(ran, not is_plan)
+        cost["evidence"] = evidence(ran, not session.dry_run)
         cost["answer_query_sent"] = session.answer_query_sent
     if session.forecast:
         cost["prediction"] = session.forecast

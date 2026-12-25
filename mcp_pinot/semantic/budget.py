@@ -141,7 +141,7 @@ _TDIGEST = re.compile(r"PERCENTILE(RAW)?TDIGEST(\d*)(MV)?")
 # Aggregates with variable state or their own size limits.
 _OPEN = re.compile(
     r"DISTINCT\w*|PERCENTILE\w*|\w*SKETCH\w*|\w*(HLL|KLL)\w*|MODE|ARRAYAGG|LISTAGG"
-    r"|HISTOGRAM|FUNNEL\w*|SUMPRECISION"
+    r"|IDSET|HISTOGRAM|FUNNEL\w*|SUMPRECISION"
 )
 # The cardinality of a column comes from a sketch with an error of a few percent.
 _MARGIN = 1.2

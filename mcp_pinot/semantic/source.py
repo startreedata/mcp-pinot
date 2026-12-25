@@ -17,16 +17,21 @@ import time as clock
 from typing import Any
 from uuid import uuid4
 
+import requests
+
+from ..pinot_client import BeforeSubmission
+from . import deadlines
 from .binding import Bound, BoundDimension, BoundTime, bind
-from .budget import Counts
+from .budget import Counts, call_name
 from .compiler import Statement, sketched, times, where
 from .conditions import Condition
-from .engine import UNREADABLE, Answer, Cache, Pinot, run
+from .engine import UNREADABLE, Answer, Cache, Pinot, WaitTimeout, run
 from .findings import Reason
+from .forecast import predict
 from .model import Model
 from .physical import NUMBERS, Clock, Column, Value, literal, quote, read_table
 from .resolver import Spellings
-from .syntax import calls, function_name
+from .syntax import calls
 from .templates import Template
 from .terms import closest, fold
 from .timeline import DAY, FIRST_MS, UTC, Grain, bucket_start, is_instant, shift
@@ -125,7 +130,10 @@ class Source:
         self.buckets.drop_old()
         self.counted.drop_old()
         self.values.drop_old()
-        bound = self.facts.get(model.id, load, keep=True)
+        budget = deadlines.current()
+        bound = self.facts.get(
+            model.id, load, keep=not budget, until=budget.deadline if budget else None
+        )
         if bound.problem:
             # Someone may be fixing it, so look again next time.
             self.facts.drop(model.id)
@@ -153,32 +161,82 @@ class Session:
     compared: float = 0
     ran: list[Answer] = field(default_factory=list)
     waited: dict[str, float] = field(default_factory=dict)
+    answer_query_sent: bool = False
+    forecast: dict[str, Any] = field(default_factory=dict)
 
-    def run(self, sql: str, options: Sequence[str] = ()) -> Answer:
+    def plan_cost(self, sql: str) -> None:
+        """Predict from the exact SQL and the table snapshot used for binding."""
+        if deadlines.is_agent():
+            self.forecast = predict(sql, self.bound.table)
+
+    def run(
+        self, sql: str, options: Sequence[str] = (), *, main: bool = False
+    ) -> Answer:
         """Run a statement on the table of the dataset."""
-        model = self.bound.model
-        left = int((self.deadline - clock.monotonic()) * 1000)
+        model, budget = self.bound.model, deadlines.current()
+        started = clock.monotonic()
+        left = int((deadlines.cap(self.deadline) - started) * 1000)
         if left < 100:
             answer = Answer(sql, "", (), (), (), self._late(), {})
+            if budget:
+                # Nothing was sent, so it is no query of this call.
+                return answer
         else:
-            answer = run(
-                self.source.pinot,
-                sql,
-                table=self.bound.table.name,
-                timeout_ms=min(model.policy.timeout_ms, left),
-                request_id=f"{self.call_id}-{len(self.ran) + 1}",
-                options=options,
-            )
+            timeout = min(model.policy.timeout_ms, left)
+            if budget:
+                timeout = min(timeout, budget.statement_ms)
+            request_id = f"{self.call_id}-{len(self.ran) + 1}"
+            try:
+                answer = run(
+                    self.source.pinot,
+                    sql,
+                    table=self.bound.table.name,
+                    timeout_ms=timeout,
+                    request_id=request_id,
+                    options=options,
+                )
+            except BeforeSubmission:
+                if not budget:
+                    raise
+                reason = Reason("TIMEOUT", "The call expired before submission.")
+                return Answer(sql, "", (), (), (), reason, {})
+            except requests.Timeout:
+                if not budget:
+                    raise
+                reason = Reason("TIMEOUT", "Pinot did not answer before the timeout.")
+                answer = Answer(sql, request_id, (), (), (), reason, {})
+            self.answer_query_sent |= main
+            if budget:
+                took = int((clock.monotonic() - started) * 1000)
+                answer = replace(answer, cost={**answer.cost, "wall_ms": took})
+                if answer.reason is None and budget.is_late(started, timeout):
+                    # The broker may not keep to its timeout. Late rows are not used.
+                    answer = replace(answer, rows=[], reason=self._overrun(took))
         self.ran.append(answer)
         if answer.reason and answer.reason.code == "STALE_MODEL":
             self.source.facts.expire(model.id)
             self.is_stale = True
         return answer
 
+    def _overrun(self, took: int) -> Reason:
+        """Say that Pinot answered after the time that the call has."""
+        return Reason(
+            "TIMEOUT",
+            f"Pinot answered after {took} ms, which is later than this call may take. "
+            "Its rows are not used.",
+        )
+
+    def ensure_in_time(self) -> None:
+        """Stop a call that has used all of its time, whatever took it."""
+        if deadlines.is_agent() and deadlines.cap(self.deadline) < clock.monotonic():
+            raise CheckFailedError(self._late())
+
     def _late(self) -> Reason:
         """Say what took the time of this call, so that none is left for a query."""
-        said = f"The checks before this query took {CALL_SECONDS} seconds already."
-        if sum(self.waited.values()) <= CALL_SECONDS / 2:
+        budget = deadlines.current()
+        seconds = deadlines.TOTAL_MS / 1000 if budget else CALL_SECONDS
+        said = f"The checks before this query took {seconds:g} seconds already."
+        if sum(self.waited.values()) <= seconds / 2:
             return Reason("TIMEOUT", said)
         longest = max(self.waited, key=self.waited.__getitem__)
         return Reason(
@@ -194,6 +252,17 @@ class Session:
             raise CheckFailedError(answer.reason)
         return answer
 
+    def _cached[K: Hashable, V](
+        self, kept: Cache[K, V], key: K, load: Callable[[], V]
+    ) -> V:
+        """Read a cache, and in a call with a budget, wait for no loader beyond it."""
+        budget = deadlines.current()
+        try:
+            return kept.get(key, load, until=budget.deadline if budget else None)
+        except WaitTimeout:
+            said = "Another request was still loading what this one needs."
+            raise CheckFailedError(Reason("TIMEOUT", said)) from None
+
     def _common[K: Hashable, V](
         self, what: str, kept: Cache[K, V], key: K, load: Callable[[], V]
     ) -> V:
@@ -203,7 +272,7 @@ class Session:
         """
         start = clock.monotonic()
         try:
-            return kept.get(key, load)
+            return self._cached(kept, key, load)
         except CheckFailedError as error:
             if error.reason.code not in _UNFINISHED:
                 raise
@@ -215,9 +284,11 @@ class Session:
             spent = clock.monotonic() - start
             self.waited[what] = self.waited.get(what, 0) + spent
 
-    def select(self, statement: Statement, options: Sequence[str]) -> Answer:
+    def select(
+        self, statement: Statement, options: Sequence[str], *, main: bool = True
+    ) -> Answer:
         """Run a statement, and hold the form of the answer against it."""
-        answer = self.run(statement.sql, options)
+        answer = self.run(statement.sql, options, main=main)
         if answer.reason is None and not _fits(statement, answer):
             raise CheckFailedError(UNREADABLE)
         return answer
@@ -314,7 +385,7 @@ class Session:
                 raise CheckFailedError(UNREADABLE)
             return [row[0] for row in rows]
 
-        values = self.source.values.get(sql, load) if keep else load()
+        values = self._cached(self.source.values, sql, load) if keep else load()
         return list(values), len(values) < limit
 
     def seen(self) -> Seen | None:
@@ -510,14 +581,17 @@ class Session:
             *values, total = map(_count, row)
             return Counts(total, dict(zip(names, values, strict=True)))
 
-        return self.source.counted.get(sql, load)
+        if deadlines.is_agent():
+            # What decides about memory has to be about the table as it is now.
+            return load()
+        return self._cached(self.source.counted, sql, load)
 
     def groups(self, statement: Statement, options: Sequence[str]) -> int | None:
         """Count the groups of a statement, up to its LIMIT.
 
         Returns None if there are more than Pinot was allowed to have.
         """
-        answer = self.select(statement, options)
+        answer = self.select(statement, options, main=False)
         if answer.reason and answer.reason.code == "NUM_GROUPS_LIMIT_REACHED":
             return None
         if answer.reason:
@@ -662,7 +736,7 @@ class Session:
 
 def _counts_distinct(template: Template) -> bool:
     return any(
-        function_name(call) in {"DISTINCTCOUNT", "PERCENTILE"}
+        call_name(call) in {"DISTINCTCOUNT", "PERCENTILE"}
         for call in calls(template.select)
     )
 

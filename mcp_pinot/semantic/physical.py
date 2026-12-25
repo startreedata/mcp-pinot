@@ -1,9 +1,10 @@
 """What Pinot says about a table: columns, types and how a missing value is stored."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import tzinfo
 from decimal import Decimal, InvalidOperation
+import json
 import math
 import re
 import sys
@@ -91,6 +92,11 @@ class Table:
     columns: Mapping[str, Column]
     is_upsert: bool
     is_realtime: bool
+    # Per part ("offline", "realtime"): the indexes of each column and the star-trees,
+    # as read_table sanitized them. See forecast.py.
+    parts: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def misspelled(self, name: str) -> str | None:
         """Find the column that differs from a name only in case."""
@@ -161,7 +167,124 @@ def read_table(name: str, payload: Mapping[str, Any] | None) -> Table | None:
             for config in configs
         ),
         is_realtime=isinstance(payload.get("realtime"), dict),
+        parts=_parts(payload, columns),
     )
+
+
+# The lists of columns in tableIndexConfig, and the index that each stands for.
+_LISTED = {
+    "invertedIndexColumns": "inverted",
+    "rangeIndexColumns": "range",
+    "bloomFilterColumns": "bloom_filter",
+    "jsonIndexColumns": "json",
+    "noDictionaryColumns": "no_dictionary",
+    "sortedColumn": "sorted",
+}
+
+
+def column_indexes(config: Mapping[str, Any]) -> dict[str, set[str]]:
+    """Find the indexes on each column in one part of the table."""
+    found: dict[str, set[str]] = {}
+
+    def add(column: object, index: str) -> None:
+        if isinstance(column, str) and index:
+            found.setdefault(column, set()).add(index.lower())
+
+    indexing = config.get("tableIndexConfig") or {}
+    for key, index in _LISTED.items():
+        for column in _listed(indexing.get(key)):
+            add(column, index)
+    for spec in _listed(config.get("fieldConfigList")):
+        if not isinstance(spec, dict):
+            continue
+        name = spec.get("name")
+        if str(spec.get("encodingType", "")).upper() == "RAW":
+            add(name, "no_dictionary")
+        for kind in [spec.get("indexType"), *_listed(spec.get("indexTypes"))]:
+            add(name, str(kind or ""))
+        named = spec.get("indexes")
+        for index, settings in (named if isinstance(named, dict) else {}).items():
+            if not (isinstance(settings, dict) and settings.get("disabled") is True):
+                add(name, str(index))
+    return found
+
+
+def star_trees(config: Mapping[str, Any], used: set[str]) -> list[dict[str, Any]]:
+    """Describe the star-trees of one part that hold a column the model uses.
+
+    A tree is its dimensions in split order, and its aggregations: a function, a
+    column and the parameters of the function. How it is stored is left out.
+    """
+    indexing = config.get("tableIndexConfig") or {}
+    trees: list[dict[str, Any]] = []
+    for tree in _listed(indexing.get("starTreeIndexConfigs")):
+        if not isinstance(tree, dict):
+            continue
+        dimensions = [str(name) for name in _listed(tree.get("dimensionsSplitOrder"))]
+        aggregations: dict[tuple[str, str], dict[str, Any]] = {}
+        for pair in _listed(tree.get("functionColumnPairs")):
+            function, _, column = str(pair).partition("__")
+            aggregations[function.upper(), column] = {}
+        for item in _listed(tree.get("aggregationConfigs")):
+            if isinstance(item, dict):
+                function = str(item.get("aggregationFunction", "")).upper()
+                column = str(item.get("columnName", ""))
+                aggregations[function, column] = _parameters(
+                    item.get("functionParameters")
+                )
+        if used.isdisjoint({*dimensions, *(column for _, column in aggregations)}):
+            continue
+        trees.append(
+            {
+                "dimensions": dimensions,
+                "aggregations": [
+                    {"function": function, "column": column, "parameters": given}
+                    for (function, column), given in sorted(aggregations.items())
+                ],
+            }
+        )
+    return sorted(trees, key=lambda tree: json.dumps(tree, sort_keys=True))
+
+
+def _parameters(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): value[key]
+        for key in sorted(value, key=str)
+        if isinstance(value[key], str | int | float | bool)
+    }
+
+
+def _listed(value: object) -> list[Any]:
+    if isinstance(value, list):
+        return value
+    return [] if value is None else [value]
+
+
+def _parts(
+    payload: Mapping[str, Any], columns: Mapping[str, Column]
+) -> dict[str, dict[str, Any]]:
+    """Keep only the indexes and star-trees of each part, never the config itself."""
+    parts: dict[str, dict[str, Any]] = {}
+    for key in ("offline", "realtime"):
+        config = payload.get(key)
+        if not isinstance(config, dict):
+            continue
+        try:
+            parts[key] = {
+                "indexes": {
+                    column: sorted(kinds)
+                    for column, kinds in column_indexes(config).items()
+                },
+                "star_trees": star_trees(config, {*columns, "*"}),
+                "time_column": (config.get("segmentsConfig") or {}).get(
+                    "timeColumnName"
+                ),
+            }
+        except (AttributeError, TypeError, ValueError):
+            parts[key] = {"indexes": {}, "star_trees": []}
+    return parts
 
 
 def _own_time(column: Column) -> Column:

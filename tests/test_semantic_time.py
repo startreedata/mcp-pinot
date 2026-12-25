@@ -1102,11 +1102,40 @@ def test_an_as_of_within_a_stored_hour_or_day_goes_back_to_its_start(column, end
     assert f"as_of was read as {shown(ms(end))}" in notes(content)
 
 
-def test_an_as_of_after_the_data_warns_of_missing_rows():
-    content = ask(steady(), last(1, "day"), "2026-06-10T01:00:00Z")
-    assert content["time"]["start"] == "2026-06-09T00:00:00Z"
-    assert "some rows may still be missing" in notes(content)
-    assert shown(NEWEST + 1) in notes(content)
+@pytest.mark.parametrize("chosen", [last(1, "day"), between("2026-06-08"), None])
+@pytest.mark.parametrize("held", ["2026-06-10T01:00:00Z", shown(NEWEST + 2)])
+def test_an_as_of_after_the_complete_data_is_refused(chosen, held):
+    # Nothing tells which rows the time after the complete data will have yet.
+    content = ask(steady(range_required=chosen is not None), chosen, held)
+    [reason] = content["refusal"]["reasons"]
+    assert reason["code"] == "PARAMETER_INVALID"
+    assert reason["limit"] == shown(NEWEST + 1)
+    assert reason["requested"] == shown(ms(held))
+    assert reason["message"].startswith("as_of: the data is complete only up to")
+    assert not {"rows", "time", "as_of"} & content.keys()
+
+
+@pytest.mark.parametrize("chosen", [last(1, "day"), None])
+def test_an_as_of_at_the_end_of_the_complete_data_is_kept(chosen):
+    service = steady(range_required=chosen is not None)
+    before = ask(service, chosen)
+    held = ask(service, chosen, shown(NEWEST + 1))
+    assert held["status"] == "complete" and held["rows"] == before["rows"]
+    assert held["time"]["data_through"] == shown(NEWEST + 1)
+
+
+def test_an_as_of_within_the_lag_is_refused():
+    service = steady(completeness_lag="PT2H")
+    content = ask(service, last(1, "hour"), shown(NEWEST - HOUR))
+    reason = reasons(content)["PARAMETER_INVALID"]
+    assert reason["limit"] == shown(NEWEST + 1 - 2 * HOUR)
+
+
+def test_all_rows_after_the_complete_data_have_no_as_of():
+    # They count, but an as_of that took them in would be refused.
+    service = steady(completeness_lag="PT2H", range_required=False)
+    content = ask(service)
+    assert content["rows"] == [[len(STEADY)]] and "as_of" not in content
 
 
 def test_an_as_of_before_the_data_finds_nothing_and_says_why():
@@ -1878,7 +1907,7 @@ def test_a_missing_time_that_may_be_in_the_range_is_named():
 
 
 @pytest.mark.parametrize("default", [0, ms("2030-01-01")])
-@pytest.mark.parametrize("as_of", ["", "2026-06-10T00:00:00Z"])
+@pytest.mark.parametrize("as_of", ["", shown(NEWEST + 1)])
 @pytest.mark.parametrize("like", ["ts", "stamp"])
 def test_a_row_without_a_time_is_one_of_all_rows(default, as_of, like):
     service = timeless(default, like=like, range_required=False)

@@ -31,6 +31,7 @@ from .query_shape import (
     returns_one_row,
     selects_aggregation,
 )
+from .semantic import deadlines
 from .sql_text import (
     DEFAULT_DATABASE,
     BoundedQuery,
@@ -107,6 +108,10 @@ class PinotBrokerQueryError(ValueError):
             in str(exception.get("message"))
             for exception in exceptions
         )
+
+
+class BeforeSubmission(requests.Timeout):
+    """The call ran out of time before the client sent a statement."""
 
 
 class MalformedAnswerError(ValueError):
@@ -386,6 +391,15 @@ class PinotClient:
         HTTP timeouts bound network inactivity, not native cancellation or a
         wall-clock limit against a peer that continuously streams response bytes.
         """
+        if budget := deadlines.current():
+            remaining = budget.left_ms() / 1000
+            if remaining <= 0:
+                raise BeforeSubmission("The agent call has no time left for Pinot.")
+            timeout_seconds = (
+                remaining
+                if timeout_seconds is None
+                else min(remaining, timeout_seconds)
+            )
         if timeout_seconds is None:
             return self.config.connection_timeout, self.config.request_timeout
         if (
@@ -593,13 +607,13 @@ class PinotClient:
                 )
         remaining = deadline - time.monotonic() if deadline is not None else None
         if remaining is not None and remaining < 0.002:
-            raise requests.Timeout("Query budget expired before submission.")
+            raise BeforeSubmission("Query budget expired before submission.")
         headers = self._create_auth_headers()
         with self._connect_for_one_query() as cursor:
             # Session/TLS setup consumes the same call budget as SQL work.
             remaining = deadline - time.monotonic() if deadline is not None else None
             if remaining is not None and remaining < 0.002:
-                raise requests.Timeout("Query budget expired before submission.")
+                raise BeforeSubmission("Query budget expired before submission.")
             connect_timeout, read_timeout = self._request_timeouts(remaining)
             # Pinot stops first, so that it can say which part of it did not finish.
             query_timeout = min(
@@ -664,8 +678,8 @@ class PinotClient:
         caller decides what they are worth. This never retries.
         """
         self._validate_table_name_access(table)
-        connect_timeout, read_timeout = self._request_timeouts(None)
-        # Pinot stops first, so that it can say which part of it did not finish.
+        connect_timeout: float = self.config.connection_timeout
+        read_timeout: float = self.config.request_timeout
         seconds = min(
             timeout_ms / 1000,
             self.config.query_timeout,
@@ -673,6 +687,14 @@ class PinotClient:
         )
         headers = self._create_auth_headers()
         with self._connect_for_one_query() as cursor:
+            if budget := deadlines.current():
+                seconds = min(seconds, budget.statement_ms / 1000)
+                # Client setup consumed part of the call too. Cap the HTTP wait
+                # at dispatch even when the broker ignores its own timeout.
+                connect_timeout, read_timeout = self._request_timeouts(seconds)
+                seconds = min(seconds, budget.left_ms() / 1000)
+                if seconds < 0.001:
+                    raise BeforeSubmission("The agent call has no time left for Pinot.")
             response = self._post_sql(
                 cursor,
                 sql,

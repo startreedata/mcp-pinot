@@ -35,7 +35,7 @@ from mcp_pinot import server
 from mcp_pinot.config import PinotConfig, load_server_config
 from mcp_pinot.models import QueryExecutionResult
 from mcp_pinot.pinot_client import MalformedAnswerError, PinotClient
-from mcp_pinot.semantic import engine, guard
+from mcp_pinot.semantic import deadlines, engine, guard
 from mcp_pinot.semantic import service as semantic_service
 from mcp_pinot.semantic.request import QueryRequest
 
@@ -3454,6 +3454,29 @@ def controller(monkeypatch):
 
     monkeypatch.setattr("mcp_pinot.pinot_client.requests.get", get)
     return state
+
+
+def test_agent_http_requests_share_the_remaining_budget(
+    controller, broker, monkeypatch
+):
+    client = a_client()
+    now = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    controller.body = json.dumps(events_table())
+    with deadlines.agent_budget():
+        now[0] += 2
+        client.get_table_definition("events")
+        assert sum(controller.asked[0][1]["timeout"]) <= 2.5
+        now[0] += 1
+        run(client)
+        limits = broker.asked[0].extensions["timeout"]
+        assert limits["connect"] + limits["read"] <= 1.5
+        now[0] += 1.5
+        with pytest.raises(requests.Timeout):
+            client.get_table_definition("events")
+        with pytest.raises(requests.Timeout):
+            run(client)
+        assert len(controller.asked) == len(broker.asked) == 1
 
 
 def test_a_definition_is_read_from_the_controller(controller):

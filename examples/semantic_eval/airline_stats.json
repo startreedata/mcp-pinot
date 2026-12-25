@@ -1,0 +1,139 @@
+{
+  "format": "pinot.semantic.eval/v1",
+  "cases": [
+    {
+      "id": "find_flights",
+      "description": "A search for flights finds the one dataset, which is airline_stats.",
+      "tool": "find_metrics",
+      "arguments": {"query": "number of flights"},
+      "expect": {
+        "status": "complete",
+        "fields": {
+          "verdict": "COMPLETE. 1 dataset.",
+          "datasets.0.id": "airline_stats"
+        }
+      }
+    },
+    {
+      "id": "flights_last_7_days",
+      "description": "Total flights for the last 7 complete days, January 25 to 31, 2014.",
+      "tool": "query_metrics",
+      "arguments": {
+        "dataset": "airline_stats",
+        "metrics": ["total_flights"],
+        "time": {"last": 7, "unit": "day"}
+      },
+      "expect": {
+        "status": "complete",
+        "columns": ["total_flights"],
+        "rows": [[2157]],
+        "fields": {
+          "time.start": "2014-01-25T00:00:00Z",
+          "time.end": "2014-02-01T00:00:00Z",
+          "time.data_through": "2014-02-01T00:00:00Z",
+          "as_of": "2014-02-01T00:00:00Z"
+        }
+      }
+    },
+    {
+      "id": "top_10_origins_last_7_days",
+      "description": "The ten busiest origins are a top 10 and not a total, so the status says truncated.",
+      "tool": "query_metrics",
+      "arguments": {
+        "dataset": "airline_stats",
+        "metrics": ["total_flights"],
+        "dimensions": ["origin"],
+        "time": {"last": 7, "unit": "day"},
+        "order_by": [{"metric": "total_flights", "direction": "desc"}],
+        "limit": 10
+      },
+      "expect": {
+        "status": "truncated",
+        "columns": ["origin", "total_flights"],
+        "rows": [
+          ["ATL", 139],
+          ["DFW", 126],
+          ["ORD", 98],
+          ["DEN", 91],
+          ["IAH", 83],
+          ["LAX", 80],
+          ["EWR", 51],
+          ["SFO", 51],
+          ["SLC", 50],
+          ["MSP", 49]
+        ],
+        "fields": {
+          "row_count": 10,
+          "time.data_through": "2014-02-01T00:00:00Z"
+        }
+      }
+    },
+    {
+      "id": "as_of_after_the_data",
+      "description": "The same week as of February 3 is refused, because the data isn't complete up to then.",
+      "tool": "query_metrics",
+      "arguments": {
+        "dataset": "airline_stats",
+        "metrics": ["total_flights"],
+        "time": {"last": 7, "unit": "day"},
+        "as_of": "2014-02-03T00:00:00Z"
+      },
+      "expect": {"status": "refused", "reasons": ["PARAMETER_INVALID"]}
+    },
+    {
+      "id": "exact_p95_is_unavailable",
+      "description": "An exact 95th percentile of the arrival delay is refused, because only an estimate exists.",
+      "tool": "query_metrics",
+      "arguments": {
+        "dataset": "airline_stats",
+        "metrics": ["p95_arrival_delay"],
+        "time": {"last": 7, "unit": "day"},
+        "exactness": "exact"
+      },
+      "expect": {"status": "refused", "reasons": ["EXACTNESS_UNAVAILABLE"]}
+    },
+    {
+      "id": "unknown_dataset",
+      "description": "A dataset that doesn't exist is refused, and the answer names the ones that do.",
+      "tool": "query_metrics",
+      "arguments": {"dataset": "no_such_dataset", "metrics": ["total_flights"]},
+      "expect": {
+        "status": "refused",
+        "reasons": ["NOT_FOUND_OR_NOT_PERMITTED"],
+        "message_contains": ["airline_stats"]
+      }
+    },
+    {
+      "id": "request_without_metrics",
+      "description": "A request without a metric is refused as invalid, and nothing runs.",
+      "tool": "query_metrics",
+      "arguments": {"dataset": "airline_stats"},
+      "expect": {
+        "status": "refused",
+        "reasons": ["INVALID_REQUEST"],
+        "message_contains": ["metrics"]
+      }
+    },
+    {
+      "id": "busiest_routes_plan",
+      "description": "The verified question about the busiest routes is planned for one carrier and for January. Add a case with its rows after checking them on a live table.",
+      "tool": "run_verified_query",
+      "arguments": {
+        "dataset": "airline_stats",
+        "id": "busiest_routes",
+        "parameters": {"carrier": "DL"},
+        "time": {"start": "2014-01-01", "end": "2014-02-01"},
+        "dry_run": true
+      },
+      "expect": {
+        "status": "planned",
+        "fields": {
+          "provenance.verified_query": "busiest_routes",
+          "provenance.model": "airline_stats@1.0.0",
+          "time.start": "2014-01-01T00:00:00Z",
+          "time.end": "2014-02-01T00:00:00Z"
+        }
+      }
+    }
+  ]
+}

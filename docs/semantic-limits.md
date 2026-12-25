@@ -1,0 +1,60 @@
+# Time and resource limits of the semantic layer
+
+The [agent profile](agent-profile.md), `semantic compile` and `semantic eval` share these
+limits. The default server keeps the 6.0.0 timeouts of 45 seconds per call and the model
+policy's `timeout_ms` per statement.
+
+## Time budget
+
+The server starts one monotonic deadline for a call. The total budget is 4,500 ms.
+Each SQL statement gets the least of 4,000 ms, the model policy and the time left.
+This includes probes, retries after model drift and the main query. Controller requests,
+waiting for cached probes and waiting for table definitions also use the remaining time.
+The HTTP client bounds connection and read inactivity. A slow continuous response may
+still take longer to return. The service discards late rows. The deadline does not
+cancel work already running on Pinot.
+
+## SQL that an owner wrote
+
+In an agent call, the SQL of a verified query is read for the groups it makes and the state of its aggregates:
+
+- `numGroupsLimit` is lowered so that the sketches of that many groups fit in `max_sketch_state_bytes`. Sketches that are sized: `DISTINCTCOUNTHLL` and `DISTINCTCOUNTRAWHLL` (the `log2m` is a literal, 12 if left out, to be safe), `PERCENTILETDIGEST` and `PERCENTILERAWTDIGEST`, also with a number such as `PERCENTILETDIGEST95` (the compression is a literal, 100 if left out). Each call is a state of its own, also if it has a `FILTER`.
+- The groups are counted when the SQL runs. It asks for as many rows as `max_groups` allows, plus one, and shows only the limit that the caller asked for. With more rows than `max_groups`, the call is refused with `GROUP_BUDGET_EXCEEDED` and no rows are shown, although Pinot's own limit, which is twice as high, was not reached. A dry run can't count them, so its plan says so.
+- `DISTINCTCOUNT` of a column, and `COUNT(DISTINCT column)`, keep every value in a hash set, and sketches that are grouped need to know how many groups there are. For both, a dry run and a real run do the same probe of the rows and column values in the window, with the time and default-filter slots of the SQL. The rows are exact, so they limit the groups. The values are a sketch's estimate, raised by 20%, so the memory that follows is an estimate and not a proof. If it doesn't fit in `max_sketch_state_bytes`, the call is refused with `SKETCH_STATE_EXCEEDED`. Conditions of its own and parameters only leave out rows, so a query that they narrow can still be refused here, and then needs the narrowing in the window.
+- Anything else that keeps values or a state of its own is refused with `SKETCH_STATE_EXCEEDED`, naming it. That is `PERCENTILE`, `PERCENTILEEST`, `DISTINCTCOUNTSMARTHLL`, theta, KLL and other sketches, `DISTINCTCOUNTBITMAP`, `ARRAYAGG` and similar, a sketch whose size is not a literal, a distinct count of something that is not a column with one value, and a `GROUP BY` on a column that has several values, where a row is in several groups.
+- Groups on a computed key are limited by the number of rows.
+
+Memory checks use fresh counts for each agent call. A backfill can change those
+counts between a probe and execution. Ordinary templates can still require probes
+for coverage or broker limits.
+
+## Before the main query
+
+`cost.prediction` describes the compiled or verified statement using the table config
+available at binding time. Use `semantic compile ... --json` to inspect it. The forecast
+does not execute the main query. The service may run probes to check bounds first.
+
+| Class | Interpretation |
+| --- | --- |
+| A | A configured star-tree in each table part covers the supported aggregate pairs, group keys and filters. |
+| B | Every part has an index on a filtered column. The forecast allows for a scan. |
+| C | Budget for a bounded scan, including unsupported shapes and missing metadata. |
+| D | An enforced time range, group or memory budget was exceeded. The result identifies the limit. |
+
+`star_tree.predicted` distinguishes all segments, completed segments, segments wholly
+inside a time range, mixed coverage and no predicted coverage. A dictionary-encoded
+time column can disappear from the filter on a whole segment. A segment crossing
+a time boundary may still need a scan. Consuming segments have no star-tree.
+The classifier is conservative for complex expressions. It has no hard physical
+scan-row quota. Use SSE `EXPLAIN PLAN FOR` and compare results with `useStarTree=false`
+on representative data before relying on an index for latency.
+
+## Cost evidence
+
+When the service dispatched SQL, `cost.queries` counts every statement and
+`cost.answer_query_sent` records whether the main query ran. The following fields
+under `cost.evidence` describe the broker responses.
+
+- `observed` sums what Pinot reported for the statements that were sent (`docs_scanned`, `entries_scanned_in_filter`, `entries_scanned_post_filter`, `segments_processed`, `time_ms`) and `wall_ms`, which is the time that this server waited. `total_docs` is the size of the table, so it is the largest value and not a sum.
+- `class` is `small`, `medium` or `large` by the share of `total_docs` that was scanned (up to 1%, up to 25%, more), taking the worst statement. It is `unknown` if any statement lacks one of the two numbers or failed, and always for a dry run, since the main statement wasn't sent.
+- `index` is `not reported` because broker counters alone cannot identify the index that served the statement.

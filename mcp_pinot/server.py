@@ -49,6 +49,7 @@ from mcp_pinot import __version__
 from mcp_pinot.auth import build_auth
 from mcp_pinot.config import (
     get_logger,
+    load_oauth_config,
     load_pinot_config,
     load_server_config,
     setup_logging,
@@ -98,7 +99,7 @@ from mcp_pinot.pinot_client import (
 from mcp_pinot.prompts import generate_prompt
 from mcp_pinot.semantic import request as semantic
 from mcp_pinot.semantic.cli import main as semantic_commands
-from mcp_pinot.semantic.loader import ModelError
+from mcp_pinot.semantic.loader import ModelError, load_models
 from mcp_pinot.semantic.results import OUTPUT_SCHEMA, Result, invalid
 from mcp_pinot.semantic.service import Service as SemanticService
 from mcp_pinot.verdict import judge_page
@@ -2548,12 +2549,23 @@ def run_verified_query(
 mcp.disable(tags=_SEMANTIC_TAGS)
 
 
-def _load_semantic_models(path: str) -> SemanticService:
+def _load_semantic_models(path: str, lock: Path | None = None) -> SemanticService:
     """Read the semantic models, of which at least one has to be usable."""
     try:
         # A client's settings can have a ~ that no shell has seen.
         folder = Path(os.path.expanduser(path))
-        return SemanticService.load(folder, pinot_client, query_request_id)
+        loaded = load_models(folder)
+        if lock is not None:
+            from mcp_pinot.semantic.locks import check_drift
+
+            differences = check_drift(
+                loaded, lock.expanduser(), pinot_client, drafts=False
+            )
+            if differences:
+                raise SystemExit(
+                    "Semantic model drift:\n" + "\n".join(map(str, differences))
+                )
+        return SemanticService.load(loaded, pinot_client, query_request_id)
     except ModelError as exc:
         raise SystemExit(f"None of the semantic models can be used:\n{exc}") from exc
 
@@ -2682,7 +2694,81 @@ def table_config_resource(table_name: str) -> str:
     return json.dumps(_redact_sensitive(raw))
 
 
-def _create_http_app() -> ASGIApp:
+def _agent_middleware() -> list[Middleware]:
+    """Give the agent profile the audit, rate, concurrency and size limits of mcp."""
+    return [
+        _AuditMiddleware(),
+        _ToolRateLimitMiddleware(
+            _RATE_LIMIT_RPS,
+            _RATE_LIMIT_BURST,
+            max_clients=_RATE_LIMIT_MAX_CLIENTS,
+            idle_ttl_seconds=_RATE_LIMIT_IDLE_TTL_SECONDS,
+        ),
+        _ConcurrencyMiddleware(_MAX_CONCURRENCY),
+        _SchemaPreservingResponseLimitMiddleware(_MAX_RESPONSE_BYTES),
+    ]
+
+
+def _start_agent_profile(
+    policy: str, models: str | None, lock: Path | None = None
+) -> FastMCP:
+    """Build the server of the opt-in agent profile instead of mcp."""
+    # Imported here, so that the usual server never depends on the agent modules.
+    from mcp_pinot.agent_profile import (
+        AgentProfile,
+        Budget,
+        PolicyError,
+        build_agent_server,
+        load_policy,
+    )
+
+    if not models:
+        raise SystemExit(
+            "--agent-profile needs --semantic-models (or MCP_SEMANTIC_MODELS), "
+            "because agents ask approved semantic models."
+        )
+    is_local = server_config.transport == "stdio"
+    if not is_local and _auth is None:
+        raise SystemExit(
+            "Refusing to start: the agent profile over HTTP needs verified callers. "
+            "Set AUTH_PROVIDER, and grant pinot:semantic (and pinot:sql if needed)."
+        )
+    service = _load_semantic_models(models, lock)
+    try:
+        chosen = load_policy(policy, service.entries)
+    except PolicyError as exc:
+        raise SystemExit(f"The agent profile can't start: {exc}") from exc
+    budget = Budget(
+        requests_per_second=_RATE_LIMIT_RPS,
+        burst=_RATE_LIMIT_BURST,
+        max_concurrency=_MAX_CONCURRENCY,
+        max_response_bytes=_MAX_RESPONSE_BYTES,
+    )
+    # With OAuth, the deployment has one issuer, and a subject counts only from it.
+    providers = (server_config.auth_provider or "").replace(" ", "").split("+")
+    issuer = load_oauth_config().issuer if "oauth" in providers else None
+    profile = AgentProfile(
+        service,
+        pinot_client,
+        chosen,
+        allow_local=is_local,
+        budget=budget,
+        issuer=issuer,
+    )
+    logger.info(
+        "Serving the agent profile with %d approved dataset(s) over %s",
+        len(service.entries),
+        "stdio" if is_local else "HTTP",
+    )
+    agent = build_agent_server(
+        profile, auth=_auth, middleware=_agent_middleware(), version=__version__
+    )
+    for path, check in (("/livez", livez), ("/readyz", readyz)):
+        agent.custom_route(path, methods=["GET"], include_in_schema=False)(check)
+    return agent
+
+
+def _create_http_app(server: FastMCP | None = None) -> ASGIApp:
     """Build the same stateless, guarded ASGI app for HTTP and HTTPS."""
     if not server_config.allowed_hosts:
         raise SystemExit(
@@ -2696,7 +2782,7 @@ def _create_http_app() -> ASGIApp:
         "streamable-http" if server_config.transport == "streamable-http" else "http"
     )
     try:
-        app = mcp.http_app(
+        app = (server or mcp).http_app(
             path=server_config.path,
             stateless_http=True,
             transport=http_transport,
@@ -2729,16 +2815,47 @@ def main(argv: list[str] | None = None) -> None:
         default=server_config.semantic_models,
         help="Semantic model file, or a folder of them (default: MCP_SEMANTIC_MODELS)",
     )
+    parser.add_argument(
+        "--semantic-lock",
+        type=Path,
+        help="Require approved models and live tables to match this lock at startup",
+    )
+    parser.add_argument(
+        "--agent-profile",
+        nargs="?",
+        const="default",
+        default=server_config.agent_profile,
+        metavar="POLICY",
+        help=(
+            "Serve only whoami and the read-only semantic tools to agents, with an "
+            "optional JSON policy of who may ask which dataset "
+            "(default: MCP_AGENT_PROFILE; see docs/agent-profile.md)"
+        ),
+    )
     args = parser.parse_args(arguments)
+    if args.agent_profile and args.incident_profiles:
+        raise SystemExit(
+            "--agent-profile has no incident tools. Leave out --incident-profiles."
+        )
     _incident_service = (
         _load_incident_profiles(args.incident_profiles)
         if args.incident_profiles
         else None
     )
     setup_logging()
-    _serve_semantic_models(
-        _load_semantic_models(args.semantic_models) if args.semantic_models else None
-    )
+    if args.semantic_lock is not None and not args.semantic_models:
+        raise SystemExit("--semantic-lock requires --semantic-models.")
+    server: FastMCP = mcp
+    if args.agent_profile:
+        server = _start_agent_profile(
+            args.agent_profile, args.semantic_models, args.semantic_lock
+        )
+    else:
+        _serve_semantic_models(
+            _load_semantic_models(args.semantic_models, args.semantic_lock)
+            if args.semantic_models
+            else None
+        )
     key_configured = bool(server_config.ssl_keyfile)
     cert_configured = bool(server_config.ssl_certfile)
     if key_configured != cert_configured:
@@ -2754,11 +2871,11 @@ def main(argv: list[str] | None = None) -> None:
                 "MCP_SSL_KEYFILE and MCP_SSL_CERTFILE are only valid with an "
                 "HTTP transport; STDIO never opens a listener."
             )
-        mcp.run(transport="stdio")
+        server.run(transport="stdio")
         return
 
     _enforce_http_auth_safety(http_enabled=True)
-    app = _create_http_app()
+    app = _create_http_app() if server is mcp else _create_http_app(server)
     if tls_enabled:
         uvicorn.run(
             app,

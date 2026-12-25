@@ -6,6 +6,7 @@ This needs Pinot's batch quickstart, and adds two small tables to it:
 """
 
 from collections import defaultdict
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,12 +40,20 @@ CONTROLLER = os.environ.get("PINOT_CONTROLLER_URL", "http://localhost:9000")
 BROKER = os.environ.get("PINOT_BROKER_URL", "http://localhost:8000")
 # The last seven days in airlineStats, 2014-01-25 to 2014-01-31.
 WEEK = range(16095, 16102)
-TABLES = {True: "semantic_events", False: "semantic_events_plain"}
+# A reused QuickStart can have older fixtures with the same row count.
+_FIXTURE = hashlib.sha256(json.dumps(ROWS, sort_keys=True).encode()).hexdigest()[:12]
+TABLES = {
+    True: f"semantic_events_{_FIXTURE}",
+    False: f"semantic_events_plain_{_FIXTURE}",
+}
 
 
-def sql(statement: str) -> list[list]:
+def sql(statement: str, *, use_tree: bool = True) -> list[list]:
     """Send a statement straight to the broker."""
-    answer = requests.post(f"{BROKER}/query/sql", json={"sql": statement}, timeout=60)
+    payload = {"sql": statement}
+    if not use_tree:
+        payload["queryOptions"] = "useMultistageEngine=false;useStarTree=false"
+    answer = requests.post(f"{BROKER}/query/sql", json=payload, timeout=60)
     answer.raise_for_status()
     content = answer.json()
     assert not content["exceptions"], content
@@ -191,10 +200,111 @@ def test_the_example_model_fits_its_table(pinot, capsys):
     assert "no errors" in capsys.readouterr().out
 
 
+def test_compile_predicts_the_tree_on_whole_days(pinot, capsys):
+    request = {"metrics": ["total_flights"], "time": {"last": 7, "unit": "day"}}
+    assert main(["compile", MODELS, json.dumps(request), "--json"], pinot) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["cost"]["answer_query_sent"] is False
+    tree = plan["cost"]["prediction"]["star_tree"]
+    assert tree["predicted"] == "segments_wholly_inside_range"
+    statement = plan["plan"]["sql"]
+    assert any(
+        "FILTER_STARTREE_INDEX" in row[0]
+        for row in sql("EXPLAIN PLAN FOR " + statement)
+    )
+    assert sql(statement) == sql(statement, use_tree=False) == [[2157]]
+
+
+def test_the_checked_in_cases_match_quickstart(pinot):
+    cases = ROOT / "examples" / "semantic_eval" / "airline_stats.json"
+    assert main(["eval", MODELS, str(cases)], pinot) == 0
+
+
 def test_a_draft_reads_as_a_model(pinot, tmp_path):
     draft = tmp_path / "flights.yaml"
     assert main(["init", "airlineStats", "--output", str(draft)], pinot) == 0
     assert main(["validate", "--offline", str(draft)], pinot) == 0
+
+
+@pytest.mark.asyncio
+async def test_agent_replays_a_locked_answer_and_checks_sql(pinot, tmp_path, flights):
+    lock = tmp_path / "approved.lock"
+    assert main(["sync", MODELS, "--lock", str(lock)], pinot) == 0
+    policy = tmp_path / "agent.json"
+    policy.write_text('{"local":{"datasets":["*"],"sql":true}}', encoding="utf-8")
+    transport = StdioTransport(
+        sys.executable,
+        [
+            "-m",
+            "mcp_pinot.server",
+            "--semantic-models",
+            MODELS,
+            "--semantic-lock",
+            str(lock),
+            "--agent-profile",
+            str(policy),
+        ],
+        env={
+            **os.environ,
+            "MCP_TRANSPORT": "stdio",
+            "PINOT_CONTROLLER_URL": CONTROLLER,
+            "PINOT_BROKER_URL": BROKER,
+        },
+        cwd=str(ROOT),
+    )
+    async with Client(transport, timeout=30, init_timeout=30) as client:
+
+        async def ask(tool, **arguments):
+            result = await client.call_tool(tool, arguments)
+            answer = result.structured_content
+            assert answer["contract"] == "psm.result/v1"
+            assert answer["status"] == answer["verdict"]
+            assert answer["tool"] == tool
+            if answer.get("as_of"):
+                assert answer["as_of"] in result.content[0].text
+            return answer
+
+        assert {item.name for item in await client.list_tools()} == {
+            "whoami",
+            "find_metrics",
+            "describe_dataset",
+            "lookup_values",
+            "query_metrics",
+            "run_verified_query",
+            "read_query",
+        }
+        assert (await ask("whoami"))["status"] == "complete"
+        week = {"last": 7, "unit": "day"}
+        request = {
+            "dataset": "airline_stats",
+            "metrics": ["total_flights"],
+            "time": week,
+        }
+        actual = await ask("query_metrics", **request)
+        expected = [[sum(row["DaysSinceEpoch"] in WEEK for row in flights)]]
+        assert actual["rows"] == expected == [[2157]]
+        replay = await ask("query_metrics", **request, as_of=actual["as_of"])
+        assert replay["rows"] == expected
+        verified = await ask(
+            "run_verified_query",
+            dataset="airline_stats",
+            time=week,
+            id="busiest_routes",
+            parameters={"carrier": "DL"},
+            as_of=actual["as_of"],
+        )
+        assert verified["rows"]
+        denied = await ask("query_metrics", **request, as_of="2014-02-03T00:00:00Z")
+        assert denied["status"] == "refused" and "rows" not in denied
+        assert denied["reasons"][0]["code"] == "INVALID_HANDLE"
+        query = (
+            'SELECT COUNT(*) AS "flights" FROM "airlineStats" '
+            'WHERE "DaysSinceEpoch" >= 16095 AND "DaysSinceEpoch" < 16102'
+        )
+        answer = await ask("read_query", query=query + " LIMIT 1")
+        assert answer["rows"] == expected
+        refused = await ask("read_query", query=query)
+        assert refused["status"] == "refused" and "rows" not in refused
 
 
 @pytest.mark.asyncio
@@ -420,10 +530,10 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
                         AS "one",
                    MAX(TIMESTAMPDIFF(HOUR, "ts", TIMESTAMPADD(DAY, 1, "ts")))
                         AS "hours"
-            FROM "semantic_events_plain"
+            FROM "events_table"
             WHERE {{time_range}} AND "level" = -1
             LIMIT {{limit}}
-        """,
+        """.replace('"events_table"', f'"{tables[False]}"'),
     }
     model = events_model(verified_queries=[query])
     model["dataset"] |= {"table": tables[False], "default_filters": []}

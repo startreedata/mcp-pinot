@@ -355,6 +355,11 @@ def test_the_guide_has_a_request_for_each_tool_that_works(airline):
 @pytest.fixture
 def airline() -> Service:
     """Serve the example with five flights, stored as airlineStats does it."""
+    return airline_at(ms("2014-02-01T00:00:00"))
+
+
+def airline_at(now: int) -> Service:
+    """Serve the five flights of 2014-01-31 at some time."""
     texts = ["Carrier", "Origin", "OriginState", "Dest", "CancellationCode", "TailNum"]
     numbers = ["Cancelled", "ArrDelay", "ArrDel15", "DepDelay"]
     columns = dict.fromkeys(texts, "STRING") | dict.fromkeys(numbers, "INT")
@@ -372,8 +377,33 @@ def airline() -> Service:
         pinot_table("airlineStats", columns, times=days, nulls=False),
         [{"DaysSinceEpoch": 16101, "Cancelled": 0} | row for row in rows],
     )
-    now = ms("2014-02-01T00:00:00")
     return Service(load_models(EXAMPLES), pinot, now=lambda: now)
+
+
+def test_the_example_is_not_complete_as_of_a_time_after_its_data():
+    service = airline_at(ms("2014-02-05T00:00:00"))
+    asked = {
+        "dataset": "airline_stats",
+        "metrics": ["total_flights"],
+        "time": {"last": 7, "unit": "day"},
+    }
+
+    def ask(**more: Any) -> dict[str, Any]:
+        request = QueryRequest.model_validate(asked | more)
+        return service.query_metrics(request).content
+
+    # The last day of the data is 2014-01-31, so it is complete up to February.
+    first = ask()
+    complete = "2014-02-01T00:00:00Z"
+    assert (first["status"], first["rows"]) == ("complete", [[5]])
+    assert first["time"]["data_through"] == first["as_of"] == complete
+    later = ask(as_of="2014-02-03T00:00:00Z")
+    [reason] = later["refusal"]["reasons"]
+    assert (reason["code"], reason["limit"]) == ("PARAMETER_INVALID", complete)
+    assert not {"rows", "time", "as_of"} & later.keys()
+    again = ask(as_of=first["as_of"])
+    assert (again["status"], again["rows"]) == ("complete", [[5]])
+    assert again["time"] == first["time"]
 
 
 @pytest.fixture
@@ -572,6 +602,66 @@ def test_a_value_that_does_not_fit_its_tag_is_a_problem_of_its_file(value, tmp_p
 def test_a_problem_in_a_file_says_where(name, content, tmp_path):
     [problem] = load(tmp_path, content, name).problems[name]
     assert re.search(r"(line|position|character) \d|measures|metrics|owner", problem)
+
+
+def proposed(text: str, **dataset: str) -> str:
+    """Write a model in the syntax of the proposal: psm instead of format, and more."""
+    text = text.replace("format: pinot.semantic/v0", "psm: pinot.semantic/v0")
+    extra = "".join(f"\n  {key}: {value}" for key, value in dataset.items())
+    return text.replace("\ndataset:", f"\ndataset:{extra}", 1).replace(
+        "    zone: UTC", "    zone: UTC\n    week_start: monday\n    profile: daily", 1
+    )
+
+
+def test_a_model_in_the_syntax_of_the_proposal_says_how_to_move_it(tmp_path):
+    # Like airline_stats.psm.yaml, which is for all tenants.
+    text = proposed(AIRLINE, tenant="null", lock="schema")
+    assert yaml.safe_load(text)["dataset"]["tenant"] is None
+    problems = load(tmp_path, text, "airline_stats.psm.yaml").problems
+    first, *rest = problems["airline_stats.psm.yaml"]
+    assert first.startswith("psm: this is the syntax of the proposal")
+    assert "format: pinot.semantic/v0" in first
+    assert "examples/semantic_models/airline_stats.yaml" in first
+    assert "#models-in-the-proposal-syntax" in first
+    assert "\n### Models in the proposal syntax\n" in GUIDE
+    assert "semantic sync" in rest[0] and "--semantic-lock" in rest[0]
+    assert [problem.split(":")[0] for problem in rest] == [
+        "dataset.lock",
+        "dataset.time.week_start",
+        "dataset.time.profile",
+    ]
+    # Without what the proposal adds, the same file is the example again.
+    assert yaml.safe_load(AIRLINE)["format"] == "pinot.semantic/v0"
+    assert load(tmp_path, AIRLINE, "airline_stats.yaml").problems == {}
+
+
+@pytest.mark.parametrize("name", ["product_events.psm.yaml", "product_events.json"])
+def test_a_model_for_one_tenant_is_not_served_without_its_tenant(name, tmp_path):
+    # Like product_events.psm.yaml, which also has format's keys right otherwise.
+    whole = model()
+    whole["psm"] = whole.pop("format")
+    whole["dataset"] |= {"tenant": "acme", "lock": True}
+    content = json.dumps(whole) if name.endswith(".json") else yaml.safe_dump(whole)
+    found = load(tmp_path, content, name)
+    assert found.models == {}
+    [tenant] = [line for line in found.problems[name] if "tenant" in line]
+    assert tenant.startswith("dataset.tenant: a model for one tenant isn't supported")
+    # Also when psm is renamed, the tenant isn't dropped.
+    whole["format"] = whole.pop("psm")
+    found = load(tmp_path, whole)
+    assert found.models == {}
+    said = found.problems["model.json"]
+    assert any(line.startswith("dataset.tenant: is not a key") for line in said)
+
+
+def test_other_files_keep_the_usual_problems(tmp_path):
+    whole = model()
+    del whole["format"]
+    whole["dataset"]["tenant"] = "acme"
+    problems = load(tmp_path, whole).problems["model.json"]
+    assert "format: is required" in problems
+    assert any(line.startswith("dataset.tenant: is not a key") for line in problems)
+    assert not any("proposal" in line for line in problems)
 
 
 @pytest.fixture

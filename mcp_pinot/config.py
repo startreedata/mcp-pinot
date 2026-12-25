@@ -233,6 +233,9 @@ class ServerConfig:
     allowed_origins: tuple[str, ...] = ()
     # A semantic model file, or a folder of them. None leaves the semantic tools out.
     semantic_models: str | None = None
+    # The opt-in agent profile: None is off, "default" is on without a policy file,
+    # and anything else is the path of its server-owned policy file.
+    agent_profile: str | None = None
 
 
 # Default OAuth scopes advertised in the server's discovery metadata
@@ -247,7 +250,14 @@ DEFAULT_OAUTH_SCOPES = [
     "pinot:write",
     "pinot:admin",
 ]
-PINOT_AUTHORIZATION_SCOPES = frozenset({"pinot:read", "pinot:write", "pinot:admin"})
+# Scopes of the opt-in agent profile (see mcp_pinot.agent_profile). They can be
+# granted like the others, but no default grants them, and only that profile checks
+# them: pinot:semantic for the semantic tools, pinot:sql for its SQL tool.
+AGENT_SEMANTIC_SCOPE = "pinot:semantic"
+AGENT_SQL_SCOPE = "pinot:sql"
+PINOT_AUTHORIZATION_SCOPES = frozenset(
+    {"pinot:read", "pinot:write", "pinot:admin", AGENT_SEMANTIC_SCOPE, AGENT_SQL_SCOPE}
+)
 
 
 @dataclass
@@ -636,6 +646,7 @@ def load_server_config() -> ServerConfig:
         allowed_hosts=allowed_hosts,
         allowed_origins=_parse_http_allowlist(os.getenv("MCP_ALLOWED_ORIGINS")),
         semantic_models=os.getenv("MCP_SEMANTIC_MODELS", "").strip() or None,
+        agent_profile=os.getenv("MCP_AGENT_PROFILE", "").strip() or None,
     )
 
 

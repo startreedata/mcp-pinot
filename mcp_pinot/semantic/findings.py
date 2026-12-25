@@ -12,6 +12,7 @@ type Path = tuple[str | int, ...]
 # What the caller can do about each refusal.
 RETRY: Mapping[str, Retry] = {
     "INVALID_REQUEST": "fix_request",
+    "INVALID_HANDLE": "fix_request",
     "METRIC_NOT_MODELED": "fix_request",
     "DIMENSION_NOT_MODELED": "fix_request",
     "QUERY_NOT_MODELED": "fix_request",

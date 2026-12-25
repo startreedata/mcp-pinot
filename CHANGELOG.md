@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Use `--agent-profile` for a read-only internal agent with `whoami`, dataset grants,
+  scoped SQL access, a common answer format and ten-minute time anchors.
+  [Set up a profile](docs/agent-profile.md) and review the [query limits](docs/semantic-limits.md).
+- Model owners can now `sync` a lock, check `drift`, `compile` a request and `eval`
+  reference cases. Use `--semantic-lock` to require a matching snapshot at startup.
+  The [model guide](docs/semantic-lifecycle.md) covers the commands.
+
+### Fixed
+- Semantic layer: an `as_of` after the end of the complete data is refused with
+  `PARAMETER_INVALID`, whose `limit` is that end. It used to give a `complete` result for
+  a later range and move `data_through` to the `as_of`, with only a notice that rows may
+  be missing. This applies to `query_metrics`, `run_verified_query` and results about
+  all rows. A result about all rows that counted rows after the complete data no longer
+  offers an `as_of`, because it would be refused.
+- Semantic layer: a model file in the syntax of the format's proposal (`psm:` instead of
+  `format:`) gets one error that says how to move it, with a line for each of
+  `dataset.lock`, `dataset.time.week_start`, `dataset.time.profile`, and a
+  `dataset.tenant` that isn't null. A model for one tenant stays unsupported, while
+  `tenant: null` only has to be left out. The guide has a new section, "Models in the
+  proposal syntax".
+
 ## [6.0.0] - 2026-12-24
 
 ### Breaking Changes

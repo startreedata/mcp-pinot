@@ -555,6 +555,7 @@ class Question:
             count_rows=not keys,
         )
         options = self._options(size)
+        self.session.plan_cost(statement.sql)
         if self.request.dry_run:
             return Outcome("planned", self._plan(statement, size, options))
         answer = self.session.select(statement, options)

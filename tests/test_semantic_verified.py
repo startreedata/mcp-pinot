@@ -788,6 +788,21 @@ def test_as_of_also_holds_for_all_rows(pinot):
     assert content["rows"] == [[len(seen(0, ms(then)))]]
 
 
+@pytest.mark.parametrize("time", [WEEK, {}])
+@pytest.mark.parametrize(
+    "query",
+    [counting(), checked(request={"metrics": ["event_count"]})],
+    ids=["sql", "request"],
+)
+def test_as_of_after_the_complete_data_is_refused(pinot, query, time):
+    # The newest row is a few minutes before now, and so is the end of complete data.
+    model = dataset(range_required=False)
+    content = ask(pinot, query, model=model, time=time, as_of="2026-11-08T00:00:00Z")
+    [reason] = content["refusal"]["reasons"]
+    assert reason["message"].startswith("as_of: the data is complete only up to")
+    assert "rows" not in content
+
+
 @pytest.mark.parametrize(
     "query",
     [counting(), checked(request={"metrics": ["event_count"]})],
@@ -895,15 +910,22 @@ def test_the_sql_of_the_guide_splits_by_the_days_of_the_zone(pinot, column, time
     assert (len(wanted), answer["rows"]) == (7, wanted)
 
 
-def test_a_distinct_count_that_the_broker_estimates_is_called_an_estimate(pinot):
+@pytest.mark.parametrize(
+    "items",
+    ['DISTINCTCOUNT("user_id") AS "users"', 'COUNT(DISTINCT "user_id") AS "users"'],
+)
+def test_a_distinct_count_that_the_broker_estimates_is_called_an_estimate(pinot, items):
     def tamper(sql, payload):
         if sql.startswith("EXPLAIN"):
             step = "AGGREGATE(aggregations:distinctCountSmartHLL(ts))"
             payload["resultTable"]["rows"].append([step, 3, 2])
 
-    items = 'DISTINCTCOUNT("user_id") AS "users"'
     query = checked(select(items, 'AND "user_id" IS NOT NULL'))
     assert "approximation" not in ask(pinot, query)
+    # The broker is asked about it, whichever way the SQL writes it.
+    assert any(
+        q.sql.startswith("EXPLAIN") and "DISTINCTCOUNT(" in q.sql for q in pinot.queries
+    )
     pinot.tamper = tamper
     assert "users" in str(ask(pinot, query)["approximation"])
 

@@ -11,6 +11,13 @@ these are all the rows.
 
 The tools are off until the server starts with a model file.
 
+This guide covers the default server. For a dedicated read-only server, start with
+the [internal agent profile](agent-profile.md). It has its own
+[answer format and SQL rules](agent-answers.md), [budgets and cost estimates](semantic-limits.md),
+and caller-bound time tokens. The regular tools still take timestamps.
+See [model lifecycle](semantic-lifecycle.md) for compiling, locking and comparing
+models, and [evaluation](semantic-evaluation.md) for replaying reference questions.
+
 - [Try it](#try-it)
 - [Add a model for your table](#add-a-model-for-your-table)
 - [Tools](#tools)
@@ -175,7 +182,11 @@ needed.
   has no value. A notice says how many there are, unless the result shows them all.
 - **`exactness: exact`** refuses metrics that are only approximate.
 - **`as_of`** takes the `as_of` of an earlier result, so that both cover the same time.
-  Rows that arrived late in the meantime do count.
+  Rows that arrived late in the meantime do count. An `as_of` after the end of the
+  complete data is refused, with that end as its `limit`, because its numbers could still
+  change. So `data_through` is never later than the data. A result about all rows that
+  counted rows after the end of the complete data has no `as_of`, since none could give
+  the same numbers.
 - **`dry_run`** shows the SQL and how large the result would be, and runs nothing but
   the checks.
 
@@ -443,6 +454,27 @@ Without `applies_to`, it goes with every result.
 | `max_sketch_state_bytes` | 32 MiB | Memory for percentiles and distinct counts, from 1 KiB to 1 GiB. |
 | `timeout_ms` | `10000` | Time limit for one query in Pinot, from 100 to 60,000. One call has 45 seconds for all of its queries, so more than that has no effect. |
 | `read_query` | `allow` | What to do with SQL on this table, see [below](#sql-next-to-the-models). |
+
+### Models in the proposal syntax
+
+The format that this page describes, with `format: pinot.semantic/v0` on top, is the only
+one that the server reads. Some companion models of the format's proposal, such as
+`airline_stats.psm.yaml` and `product_events.psm.yaml`, start with `psm:` instead and have
+keys that the format doesn't have. The server refuses such a file, says why, and serves the
+others. It never drops a key to make a file fit. To move a model:
+
+| Proposal | In this format |
+|---|---|
+| `psm: pinot.semantic/v0` | `format: pinot.semantic/v0` |
+| `dataset.time.week_start` | Weeks always start on Monday. Leave the key out if it says Monday. Otherwise the model can't be moved. |
+| `dataset.time.profile` | Say the same with `zone`, `completeness_lag`, `batch_grain` and `complete_through` of [`dataset.time`](#datasettime). |
+| `dataset.lock` | Remove the inline key. Generate a [separate lock](semantic-lifecycle.md) with `semantic sync` and supply it at startup with `--semantic-lock`. |
+| `dataset.tenant: null` | The model is for all tenants. Leave the key out. |
+| `dataset.tenant` with a policy | Not supported. Without it, the model would answer for the rows of every tenant, so a model for one tenant can't be moved. |
+
+Everything else is checked like any other model, so the error for a key that is left over
+names it. [`examples/semantic_models/airline_stats.yaml`](../examples/semantic_models/airline_stats.yaml)
+is the airline model in this format, and the tests load and query it.
 
 ## How numbers are computed
 

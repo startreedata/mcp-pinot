@@ -262,6 +262,32 @@ The tools `find_metrics`, `describe_dataset`, `lookup_values`, `query_metrics` a
 [guide](docs/semantic-layer.md) and the
 [example model](examples/semantic_models/airline_stats.yaml) of the Pinot quickstart.
 
+### Run the agent profile
+
+For an internal agent, start with the [agent profile](docs/agent-profile.md).
+It exposes `whoami` and the five semantic tools. A separate policy can grant
+`read_query`. Tenant policies are unsupported and stop startup.
+
+Run these commands from the checkout against Pinot's batch QuickStart.
+
+```bash
+mcp-pinot semantic sync examples/semantic_models --lock airline.lock
+mcp-pinot semantic drift examples/semantic_models --lock airline.lock
+mcp-pinot semantic eval examples/semantic_models examples/semantic_eval/airline_stats.json
+mcp-pinot --semantic-models examples/semantic_models --semantic-lock airline.lock --agent-profile
+```
+
+Call `whoami`, then call `query_metrics` with this request.
+
+```json
+{"dataset":"airline_stats","metrics":["total_flights"],"time":{"last":7,"unit":"day"}}
+```
+
+On the Pinot 1.5.1 fixture, expect `status: complete` and `rows: [[2157]]`.
+Pass back the returned `as_of` within ten minutes to reuse the time bounds.
+Check the [answer contract](docs/agent-answers.md) before quoting a number.
+See [managing models](docs/semantic-lifecycle.md) for lock review and scheduled drift checks.
+
 ## Incident evidence
 
 Incident tools are disabled until the server starts with `--incident-profiles`.
@@ -377,6 +403,7 @@ by a checked-out file.
 | `MCP_RATE_LIMIT_MAX_CLIENTS` | `10000` | Maximum in-memory client buckets; least-recently-used buckets are evicted. |
 | `MCP_RATE_LIMIT_IDLE_TTL_SECONDS` | `600` | Idle time before a rate-limit bucket can be evicted. |
 | `MCP_CONFIRMATION_TTL_SECONDS` | `300` | Confirmation-token lifetime, constrained to 30–3600 seconds. Tokens are process-bound and intentionally fail after restart. |
+| `MCP_AGENT_PROFILE` | unset | Use `default` or a path to an [internal agent policy](docs/agent-profile.md). The CLI flag takes precedence. |
 | `MCP_SEMANTIC_MODELS` | unset | Semantic model file, or a folder of them, read once at startup. The option `--semantic-models` takes precedence. See the [semantic layer guide](docs/semantic-layer.md). |
 
 ### Authentication

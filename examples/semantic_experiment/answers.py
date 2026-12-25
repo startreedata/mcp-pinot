@@ -17,7 +17,6 @@ answer with neither is ungraded, and nothing guesses what it meant.
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-import importlib
 import ipaddress
 import json
 from pathlib import Path
@@ -151,21 +150,6 @@ def load_answers(path: Path, plan: Mapping[str, Any]) -> tuple[dict[str, Answer]
 # Running.
 
 type Runner = Callable[[Mapping[str, Any], str, list[str]], str]
-
-
-def load_runner(spec: str) -> tuple[Runner, bool]:
-    """Import ``package.module:function``, an offline runner that someone approved.
-
-    Also say whether it is simulated: its module sets ``SIMULATED = True``.
-    """
-    module, _, name = spec.partition(":")
-    if not module or not name.isidentifier():
-        raise CasesError(["a runner is written package.module:function"])
-    imported = importlib.import_module(module)
-    found = getattr(imported, name, None)
-    if not callable(found):
-        raise CasesError([f"{spec} isn't a function"])
-    return found, bool(getattr(imported, "SIMULATED", False))
 
 
 def _local(address: Any) -> bool:

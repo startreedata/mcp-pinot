@@ -546,12 +546,7 @@ def test_offline_guard_refuses_remote_connections_but_not_loopback():
     assert answers._local(("::1", 1, 0, 0)) and not answers._local(("example.com", 1))
 
 
-def test_stub_runners_are_simulated():
-    assert stub_runner.SIMULATED is True
-    runner, simulated = answers.load_runner(
-        "examples.semantic_experiment.stub_runner:refuse_all"
-    )
-    assert simulated and runner is stub_runner.refuse_all
+def test_stub_refusal_is_graded():
     text = stub_runner.refuse_all({}, "q", ["find_metrics"])
     assert answers.read_grade(text) == answers.Grade(outcome="refused")
 
@@ -974,6 +969,37 @@ def test_command_line_runs_a_simulated_run_end_to_end(tmp_path: Path):
     assert found["gates"]["coverage_and_authoring"]["status"] == "narrow"
 
 
+def test_cli_rejects_unregistered_runner_before_reading_files(tmp_path: Path):
+    output = tmp_path / "answers.json"
+    args = ["run", "manifest.json", "plan.json", "-o", str(output)]
+    with pytest.raises(SystemExit) as error:
+        main([*args, "--runner", "my_runners.local:answer"])
+    assert error.value.code == 2
+    assert not output.exists()
+
+
+def test_registered_runner_keeps_simulated_evidence_on_resume(tmp_path: Path):
+    manifest = setup(tmp_path, SMALL, held=2)
+    plan_file, output, _ = _files(tmp_path)
+    frozen = plan.build(manifest, allow_partial=True)
+    plan_file.write_text(json.dumps(frozen))
+    args = ["run", str(manifest), str(plan_file), "-o", str(output), "--runner"]
+    runners = {"local": (stub_runner.no_block, True)}
+    assert main([*args, "local"], runners=runners) == 0
+    first = json.loads(output.read_text())
+    assert first["runner"] == "local" and first["simulated"] is True
+    expected = stub_runner.no_block({}, "", [])
+    assert first["answers"][0]["text"] == expected
+
+    def unexpected(*args):
+        pytest.fail("a completed trial was repeated")
+
+    resumed = [*args, "approved", "--resume", str(output)]
+    assert main(resumed, runners={"approved": (unexpected, False)}) == 0
+    kept = json.loads(output.read_text())
+    assert kept["simulated"] is True and kept["answers"] == first["answers"]
+
+
 def test_command_line_exits_1_on_ungraded_text(tmp_path: Path):
     manifest = setup(tmp_path, SMALL, held=2)
     plan_file, answers_file, report_file = _files(tmp_path)
@@ -981,6 +1007,7 @@ def test_command_line_exits_1_on_ungraded_text(tmp_path: Path):
     runner = "examples.semantic_experiment.stub_runner:no_block"
     run = ["run", str(manifest), str(plan_file), "--runner", runner]
     assert main([*run, "-o", str(answers_file)]) == 0
+    assert json.loads(answers_file.read_text())["simulated"] is True
     analyze = ["analyze", str(manifest), str(plan_file), str(answers_file)]
     assert main([*analyze, "-o", str(report_file)]) == 1
     found = json.loads(report_file.read_text())

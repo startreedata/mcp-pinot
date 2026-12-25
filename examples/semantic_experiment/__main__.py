@@ -6,7 +6,7 @@ See docs/semantic-experiment.md.
 """
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 import sys
@@ -20,10 +20,25 @@ from mcp_pinot.semantic.evaluation import (
     load_cases,
 )
 
+from . import stub_runner
 from .analysis import DECISIONS, analyse, load_authoring
-from .answers import load_answers, load_runner, run
+from .answers import Runner, load_answers, run
 from .plan import build, check_plan, load, questions, split_digest
 from .prepare import prepare
+
+type Runners = Mapping[str, tuple[Runner, bool]]
+
+# Preserve the original CLI names as labels. Only Python code supplies callables.
+_RUNNERS: Runners = {
+    "examples.semantic_experiment.stub_runner:refuse_all": (
+        stub_runner.refuse_all,
+        stub_runner.SIMULATED,
+    ),
+    "examples.semantic_experiment.stub_runner:no_block": (
+        stub_runner.no_block,
+        stub_runner.SIMULATED,
+    ),
+}
 
 
 def _write(value: Any, path: Path | None) -> None:
@@ -52,7 +67,7 @@ def _freeze(args: argparse.Namespace) -> int:
     return 0
 
 
-def _command(args: argparse.Namespace) -> int:
+def _command(args: argparse.Namespace, runners: Runners) -> int:
     if args.command == "freeze":
         return _freeze(args)
     if args.command == "prepare":
@@ -77,7 +92,7 @@ def _command(args: argparse.Namespace) -> int:
         return 0
     plan = check_plan(_parse(_read(args.plan, 64_000_000)), args.manifest)
     if args.command == "run":
-        runner, simulated = load_runner(args.runner)
+        runner, simulated = runners[args.runner]
         done, earlier = load_answers(args.resume, plan) if args.resume else ({}, False)
         asked = questions(load(args.manifest), plan["cases"])
         found = run(
@@ -104,7 +119,8 @@ def _command(args: argparse.Namespace) -> int:
     return 1 if report["unproven_or_failed"] else 0
 
 
-def main(argv: Sequence[str]) -> int:
+def main(argv: Sequence[str], *, runners: Runners = _RUNNERS) -> int:
+    """Run the CLI with approved labels mapped to (callable, simulated) pairs."""
     parser = argparse.ArgumentParser(prog="python -m examples.semantic_experiment")
     commands = parser.add_subparsers(dest="command", required=True)
     zero = commands.add_parser("prepare", help="a manifest from a built benchmark")
@@ -125,7 +141,7 @@ def main(argv: Sequence[str]) -> int:
     two = commands.add_parser("run", help="ask an approved offline runner")
     two.add_argument("manifest", type=Path)
     two.add_argument("plan", type=Path)
-    two.add_argument("--runner", required=True, help="package.module:function")
+    two.add_argument("--runner", required=True, choices=runners, help="approved runner")
     two.add_argument("--resume", type=Path, help="answers to keep")
     two.add_argument("-o", "--output", type=Path, required=True)
     three = commands.add_parser("analyze", help="score answers and apply the rule")
@@ -143,7 +159,7 @@ def main(argv: Sequence[str]) -> int:
     if getattr(args, "resamples", 1) < 1:
         parser.error("--resamples needs at least 1")
     try:
-        return _command(args)
+        return _command(args, runners)
     except CasesError as error:
         print("\n".join(error.problems), file=sys.stderr)
     except OSError as error:

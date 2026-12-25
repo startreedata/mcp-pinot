@@ -17,12 +17,9 @@ python -m examples.semantic_experiment prepare build --models models.json \
 # 2. Plan. A plan that can't be binding is refused unless --allow-partial.
 python -m examples.semantic_experiment plan experiment.json --allow-partial -o plan.json
 
-# 3a. Run an approved offline runner (see "Runners" below) ...
+# 3a. Try the built-in simulation. See "Runners and answers" for a real runner.
 python -m examples.semantic_experiment run experiment.json plan.json \
-    --runner my_runners.local:answer -o answers.json
-# ... and later re-run only the sessions that are missing or said retry_later.
-python -m examples.semantic_experiment run experiment.json plan.json \
-    --runner my_runners.local:answer --resume answers.json -o answers.json
+    --runner examples.semantic_experiment.stub_runner:refuse_all -o answers.json
 # 3b. Or write answers.json yourself from recorded sessions, in the format below.
 
 # 4. Analyse, with the authoring log.
@@ -36,7 +33,7 @@ The exit codes are as follows.
 - 1 means `analyze` found a failed or unproven check or sessions that are missing, ungraded or need a retry. The report is still written. A local partial run usually exits 1. See `unproven_or_failed` or stderr for the reasons.
 - 2 means an input can't be used, so nothing runs.
 
-`freeze --cases FILE` and `freeze --split FILE` print digests for a manifest that you write by hand. To check the plumbing without a build, copy `examples/semantic_experiment/manifest.example.json` and set its `cases_sha256` with `freeze --cases examples/semantic_eval/airline_stats.json`. Then plan with `--allow-partial` and run with `--runner examples.semantic_experiment.stub_runner:refuse_all`. That module sets `SIMULATED = True`, so its answers file and every report from it say `simulated: true` and are never binding.
+`freeze --cases FILE` and `freeze --split FILE` print digests for a manifest that you write by hand. To check the plumbing without a build, copy `examples/semantic_experiment/manifest.example.json` and set its `cases_sha256` with `freeze --cases examples/semantic_eval/airline_stats.json`. Then plan with `--allow-partial` and run with `--runner examples.semantic_experiment.stub_runner:refuse_all`. The built-in runners mark their answers and reports as `simulated: true`. They cannot supply release evidence.
 
 ## `prepare`
 
@@ -130,7 +127,28 @@ Keep a prepared benchmark alongside its case file. Each `plan`, `run` and `analy
 
 ## Runners and answers
 
-An arm only ever passes text. A runner is a function `answer(trial, question, tools) -> str`. `trial` has `arm`, `case`, `model`, `repeat` and `scope`. `question` is the manifest's question, or the case's `description` if there isn't one. `tools` names the arm's tools. The function returns the agent's final answer to the user. `--runner package.module:function` imports it, so only name code that someone approved for offline use. A module that sets `SIMULATED = True` marks its answers as simulated. While the runner runs, the harness refuses every socket connection that isn't to loopback or a Unix socket. That is a guard against mistakes, not a sandbox. A runner that raises gets a `failed` answer with the error in its text.
+The CLI accepts two fixed labels, `examples.semantic_experiment.stub_runner:refuse_all` and `examples.semantic_experiment.stub_runner:no_block`. Both are simulations. The CLI never imports code named by `--runner`.
+
+For a real run, save this wrapper as `run_local.py` in the checkout. Import your approved offline function directly. Each label maps to the function and a boolean that marks whether its answers are simulated. Use `False` only for a real agent.
+
+```python
+import sys
+
+from examples.semantic_experiment.__main__ import main
+from my_runners.local import answer
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:], runners={"local": (answer, False)}))
+```
+
+```bash
+python run_local.py run experiment.json plan.json --runner local -o real.json
+python run_local.py run experiment.json plan.json --runner local --resume real.json -o real.json
+```
+
+Use a fresh file for real results. Resuming keeps prior answers and retries missing trials and `retry_later` outcomes. If either the previous file or the selected runner is simulated, the combined file stays simulated.
+
+The function `answer(trial, question, tools) -> str` receives the trial's `arm`, `case`, `model`, `repeat` and `scope`, the question text and the names of available tools. The text defaults to the case description when the manifest omits the question. The function returns the agent's final answer. The harness limits socket connections to loopback and Unix sockets while the function runs. This guard cannot isolate untrusted code. If the runner raises, the harness records a failed answer with the error in its text.
 
 The final answer ends with a fenced `answer` block. If a text has several, the last one counts.
 
@@ -148,7 +166,7 @@ There were 2,157 flights from January 25 to 31, 2014.
   "format": "pinot.semantic.experiment.answers/v1",
   "plan_sha256": "<from plan.json>",
   "simulated": false,
-  "runner": "my_runners.local:answer",
+  "runner": "local",
   "answers": [
     {"trial": "C|<model id>|1|pulse.orders_by_day", "text": "...final answer..."},
     {"trial": "C|<model id>|1|identity.other_tenant", "text": "...",

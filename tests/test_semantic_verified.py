@@ -2771,6 +2771,10 @@ def test_having_can_not_compare_the_most_of_only_missing_values(small, most):
 @pytest.mark.parametrize(
     ("item", "rule", "is_right"),
     [
+        # A missing INT beats a real LONG such as -3000000000, not vice versa.
+        ('AVG(GREATEST("level", "user_id"))', f'"user_id" <> {-(2**63)}', False),
+        ('AVG(GREATEST("level", "user_id"))', f'"level" <> {-(2**31)}', True),
+        ('AVG(GREATEST("level", "user_id", 0))', '"user_id" > 0', True),
         ('AVG(ABS("level"))', 'ABS("level") <= 2', True),
         ('AVG("level")', 'ABS("level") BETWEEN 1 AND 2', True),
         ('AVG(ABS("score"))', 'NOT ABS("score") >= 2', True),

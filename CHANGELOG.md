@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Semantic validation now warns when a missing `INT` can outrank a real `LONG`
+  in `GREATEST`, even if the query excludes missing values of the `LONG` column.
+
 ## [6.2.0] - 2026-12-25
 
 ### Added

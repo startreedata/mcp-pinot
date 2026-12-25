@@ -279,8 +279,9 @@ class _Aggregate:
             # Pinot has no IF, and COALESCE is judged as a whole.
             return []
         if either := self._either(node):
-            # Next to a missing x, GREATEST(x, y) is y. That is wrong only if y is also
-            # missing, or if x counts as 0, which is larger than -5.
+            # A single highest marker can win even when another column has a value.
+            if len(either) == 1:
+                return [_Part(either[0], gone, False)]
             return [_Part(it, gone, False) for it in either if not self._is_least(it)]
         if branches := list(_branches(node, self.view, gone)):
             # What a WHEN gets wrong is named there. The values are right after that.
@@ -311,12 +312,25 @@ class _Aggregate:
         return len({column.default for column in columns}) == 1
 
     def _either(self, node: exp.Expr) -> list[exp.Expr]:
-        """List the columns in GREATEST(x, y), which has a value if one of them has."""
+        """Find which arguments can supply a missing value to GREATEST."""
         if not is_call(node, "GREATEST"):
             return []
         nodes = [item for item in node.expressions if literal_value(item) is None]
-        is_plain = 1 < len(nodes) == len(self._columns(nodes))
-        return nodes if is_plain and any(map(self._is_least, nodes)) else []
+        columns = self._columns(nodes)
+        if len(nodes) < 2 or len(nodes) != len(columns):
+            return []
+        if not all(map(is_least, columns)):
+            return nodes if any(map(is_least, columns)) else []
+        # An INT marker beats some real LONG values. Only columns with the
+        # highest marker can keep that marker out of the result, unless a
+        # numeric literal already sets a floor at least that high.
+        markers = [column.default for column in columns]
+        highest = max(m for m in markers if isinstance(m, int | float))
+        for item in node.expressions:
+            value = literal_value(item)
+            if isinstance(value, float) and value >= highest:
+                return nodes
+        return [it for it, m in zip(nodes, markers, strict=True) if m == highest]
 
     def _is_least(self, node: exp.Expr) -> bool:
         return all(map(is_least, self._columns([node])))
@@ -324,9 +338,10 @@ class _Aggregate:
     def _default(self, part: _Part) -> Iterator[str]:
         """Find a column whose default is taken, also one inside of COALESCE."""
         node, replacement = replaced(part.node)
-        nodes = ([] if replacement else self._either(node.unnest())) or [node]
-        if len(nodes) > 1 and not all(map(self._is_least, nodes)):
+        nodes = [] if replacement else self._either(node.unnest())
+        if nodes and (len(nodes) == 1 or not all(map(self._is_least, nodes))):
             return
+        nodes = nodes or [node]
         names = set(map(self.view.column, nodes))
         if (
             not names <= self.view.defaults.keys()

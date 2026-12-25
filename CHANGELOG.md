@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Semantic evaluation now scores equivalent integer and floating-point results
+  consistently at the tolerance boundary and preserves large integer precision.
+
 ## [6.1.0] - 2026-12-24
 
 ### Added

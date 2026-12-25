@@ -44,6 +44,7 @@ MISMATCH, UNUSABLE = 1, 2
 
 _MOST_BYTES = 2_000_000
 _MOST_CASES = 500
+_MAX_SAFE_INTEGER = (1 << sys.float_info.mant_dig) - 1
 # Bounds of what a report says.
 _PROBLEMS, _FAILURES, _LINES, _CLIP = 8, 25, 20, 160
 _NO_NUMBERS = {"refused", "needs_clarification", "incomplete"}
@@ -264,9 +265,10 @@ def _same(want: Any, got: Any, tolerance: float, *, peers: bool = False) -> bool
         return False
     if not tolerance:
         return want == got
-    # Float subtraction would round a large integer before comparing it.
-    if isinstance(got, int):
-        return abs(Fraction(want) - got) <= tolerance
+    # Float subtraction can lose whole units even when both operands are
+    # exactly representable. Compare large values exactly for both types.
+    if max(abs(want), abs(got), tolerance) > _MAX_SAFE_INTEGER:
+        return abs(Fraction(want) - Fraction(got)) <= tolerance
     return abs(want - got) <= tolerance
 
 

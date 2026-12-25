@@ -60,7 +60,13 @@ class Template:
     sources: frozenset[str]
     lists: frozenset[str]
 
-    def render(self, slots: Mapping[str, str], extra: Sequence[str] = ()) -> str:
+    def render(
+        self,
+        slots: Mapping[str, str],
+        extra: Sequence[str] = (),
+        *,
+        before_having: bool = False,
+    ) -> str:
         """Put the literals in, in one pass, so that no literal is read as a slot."""
 
         def written(match: re.Match[str]) -> str:
@@ -69,6 +75,15 @@ class Template:
             return f" {text}" if text.startswith("-") else text
 
         text = self.text
+        if before_having:
+            # Keep positional GROUP BY and the original Pinot expressions. The
+            # probe needs only the number of groups, so it can drop ORDER BY too.
+            end = next(
+                end
+                for word, end, depth in _words(text)
+                if word == "HAVING" and not depth
+            )
+            text = f"{text[: end - len('HAVING')]}LIMIT {_LIMIT_NUMBER}"
         if extra:
             # Preserve the owner's SQL, including dialect-specific functions, and
             # append columns so that positional GROUP BY and ORDER BY still work.

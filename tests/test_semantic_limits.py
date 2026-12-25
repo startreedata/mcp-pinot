@@ -362,6 +362,19 @@ def test_groups_are_counted_when_pinot_has_not_reached_its_own_limit():
     assert len(run(service, agent=False)["rows"]) == 12
 
 
+def test_having_cannot_hide_groups_from_the_verified_query_budget():
+    cities = ", ".join(f"'city_{number:02d}'" for number in range(12))
+    grouped = 'GROUP BY "city" HAVING "city" = \'city_00\' ORDER BY "city"'
+    asked = ('"city" AS "city", ' + COUNT, f'AND "city" IN ({cities})', grouped)
+    pinot, service = start(*asked, policy={"max_groups": 10})
+    content = run(service)
+    assert reasons(content) == ["GROUP_BUDGET_EXCEEDED"] and "rows" not in content
+    assert content["cost"]["answer_query_sent"] is False
+    assert not sent(pinot, "HAVING")
+    _, service = start(*asked, policy={"max_groups": 12})
+    assert [row[0] for row in run(service)["rows"]] == ["city_00"]
+
+
 def probes(pinot):
     return sum('AS "values_1"' in query.sql for query in pinot.queries)
 

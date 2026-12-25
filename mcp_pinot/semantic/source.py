@@ -208,6 +208,12 @@ class Session:
                     raise
                 reason = Reason("TIMEOUT", "Pinot did not answer before the timeout.")
                 answer = Answer(sql, request_id, (), (), (), reason, {})
+            except (httpx.HTTPStatusError, httpx2.HTTPStatusError):
+                if not budget:
+                    raise
+                # An HTTP response confirms dispatch, even when the probe failed.
+                reason = Reason("BROKER_UNAVAILABLE", "Pinot is unavailable.")
+                answer = Answer(sql, request_id, (), (), (), reason, {})
             self.answer_query_sent |= main
             if budget:
                 took = int((clock.monotonic() - started) * 1000)

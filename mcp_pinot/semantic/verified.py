@@ -332,16 +332,14 @@ class _Written:
         }
         if request.dry_run:
             return Outcome("planned", content | {"plan": {"sql": sql} | plan})
-        found = session.run(sql, options, main=True)
-        self._check(found, fetch)
-        if groups is not None and len(found.rows) > groups:
-            findings.refuse(
-                "GROUP_BUDGET_EXCEEDED",
-                f"The SQL of {self.query.id} has too many groups. Use other parameters "
-                "or a shorter time range.",
-                limit=groups,
-                requested=f"at least {len(found.rows)}",
+        if groups is not None and self.template.select.args.get("having"):
+            probe = self.template.render(
+                {**slots, LIMIT: str(groups + 1)}, extra, before_having=True
             )
+            if self._over_budget(session.run(probe, options), groups + 1, groups):
+                return Outcome()
+        found = session.run(sql, options, main=True)
+        if self._over_budget(found, fetch, groups):
             return Outcome()
         if window and coverage:
             describe(window, coverage, findings)
@@ -357,6 +355,19 @@ class _Written:
         return Outcome("truncated" if more else "complete", content, most=most)
 
     # What the SQL may take, in a call with a budget.
+
+    def _over_budget(self, found: Answer, fetch: int, groups: int | None) -> bool:
+        self._check(found, fetch)
+        if groups is None or len(found.rows) <= groups:
+            return False
+        self.findings.refuse(
+            "GROUP_BUDGET_EXCEEDED",
+            f"The SQL of {self.query.id} has too many groups. Use other parameters "
+            "or a shorter time range.",
+            limit=groups,
+            requested=f"at least {len(found.rows)}",
+        )
+        return True
 
     def _budget(self) -> tuple[list[str], dict[str, str], int | None]:
         """Hold the SQL against the groups and memory that the policy allows.

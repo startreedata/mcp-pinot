@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 import json
 from typing import Any
 
+import httpx
+import httpx2
 import pytest
 import requests
 from semantic_pinot import (
@@ -202,6 +204,26 @@ def test_governed_sql_detects_a_silently_reduced_broker_limit():
     assert answer["reasons"][0]["code"] == "RESOURCE_LIMIT_REACHED"
     assert answer["reasons"][0]["limit"] == 1
     assert not sent and answer["executed"]  # Only the EXPLAIN ran.
+
+
+@pytest.mark.parametrize("transport", [httpx, httpx2])
+def test_governed_sql_counts_an_explain_that_received_http_503(transport):
+    pinot = events_pinot()
+
+    def unavailable(sql, payload):
+        assert sql.startswith("EXPLAIN")
+        request = transport.Request("POST", "https://broker.test/query/sql")
+        transport.Response(503, request=request).raise_for_status()
+
+    pinot.tamper = unavailable
+    answer, client = ask(GROUPS, pinot=pinot)
+    assert not client.calls and has_no_rows(answer)
+    assert answer["status"] == "incomplete"
+    assert answer["reasons"][0]["code"] == "BROKER_UNAVAILABLE"
+    assert answer["reasons"][0]["retry"] == "retry_later"
+    assert answer["executed"] is True
+    assert answer["cost"]["queries"] == len(pinot.queries) == 1
+    assert answer["cost"]["answer_query_sent"] is False
 
 
 @pytest.mark.parametrize(

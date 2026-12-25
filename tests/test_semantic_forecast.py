@@ -76,6 +76,8 @@ def test_time_range_needs_a_dictionary_and_can_only_drop_a_range_predicate():
     assert predict(sql + " AND ts = 15", table)["class"] == "C"
     raw = _table(**config, index={"noDictionaryColumns": ["ts"]})
     assert predict(sql, raw)["star_tree"]["predicted"] == "none"
+    raw = _table(**config, index={"noDictionaryConfig": {"ts": "LZ4"}})
+    assert predict(sql, raw)["star_tree"]["predicted"] == "none"
 
 
 def test_realtime_part_only_has_completed_segments() -> None:
@@ -143,6 +145,19 @@ def test_filter_index_makes_class_b() -> None:
     result = predict("SELECT SUM(age) FROM t WHERE country = 'US'", table)
     assert result["class"] == "B"
     assert result["star_tree"]["why_not"]
+
+
+def test_per_column_settings_take_precedence_over_index_lists() -> None:
+    table = _table(
+        index={
+            "bloomFilterColumns": ["city", "country"],
+            "bloomFilterConfigs": {"country": {"disabled": True}, "age": {}},
+        }
+    )
+    sql = "SELECT SUM(age) FROM t WHERE "
+    assert predict(sql + "country = 'US'", table)["class"] == "C"
+    assert predict(sql + "city = 'Atlanta'", table)["class"] == "B"
+    assert predict(sql + "age = 42", table)["class"] == "B"
 
 
 def test_missing_or_malformed_config_is_class_c() -> None:

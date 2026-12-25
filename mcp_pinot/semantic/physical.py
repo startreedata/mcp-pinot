@@ -171,15 +171,15 @@ def read_table(name: str, payload: Mapping[str, Any] | None) -> Table | None:
     )
 
 
-# The lists of columns in tableIndexConfig, and the index that each stands for.
-_LISTED = {
-    "invertedIndexColumns": "inverted",
-    "rangeIndexColumns": "range",
-    "bloomFilterColumns": "bloom_filter",
-    "jsonIndexColumns": "json",
-    "noDictionaryColumns": "no_dictionary",
-    "sortedColumn": "sorted",
-}
+# Each index's column list and optional per-column settings in tableIndexConfig.
+_INDEX_COLUMNS = (
+    ("inverted", "invertedIndexColumns", None),
+    ("range", "rangeIndexColumns", None),
+    ("bloom_filter", "bloomFilterColumns", "bloomFilterConfigs"),
+    ("json", "jsonIndexColumns", "jsonIndexConfigs"),
+    ("no_dictionary", "noDictionaryColumns", "noDictionaryConfig"),
+    ("sorted", "sortedColumn", None),
+)
 
 
 def column_indexes(config: Mapping[str, Any]) -> dict[str, set[str]]:
@@ -191,9 +191,19 @@ def column_indexes(config: Mapping[str, Any]) -> dict[str, set[str]]:
             found.setdefault(column, set()).add(index.lower())
 
     indexing = config.get("tableIndexConfig") or {}
-    for key, index in _LISTED.items():
+    for index, key, config_key in _INDEX_COLUMNS:
+        # Pinot uses the list as a fallback for columns without their own settings.
+        configured = indexing.get(config_key) if config_key else None
+        by_column = configured if isinstance(configured, dict) else {}
         for column in _listed(indexing.get(key)):
-            add(column, index)
+            if isinstance(column, str) and column not in by_column:
+                add(column, index)
+        for column, settings in by_column.items():
+            # noDictionaryConfig maps raw columns to compression codecs.
+            if index == "no_dictionary" or (
+                isinstance(settings, dict) and settings.get("disabled") is not True
+            ):
+                add(column, index)
     for spec in _listed(config.get("fieldConfigList")):
         if not isinstance(spec, dict):
             continue

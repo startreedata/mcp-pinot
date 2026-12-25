@@ -285,6 +285,27 @@ def test_sync_replaces_only_a_lock(
 # Drift.
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "index"),
+    [
+        ("bloomFilterConfigs", {"fpp": 0.01}, "bloom_filter"),
+        ("jsonIndexConfigs", {"maxLevels": 2}, "json"),
+        ("noDictionaryConfig", "LZ4", "no_dictionary"),
+    ],
+)
+def test_drift_finds_removed_indexes_configured_by_column(
+    command, pinot, models, lock, key, value, index
+):
+    config = pinot.definitions["events"]["offline"]["tableIndexConfig"]
+    config[key] = {"country": value}
+    code, _, _ = command(pinot, "sync", models, "--lock", lock)
+    assert code == 0
+    del config[key]
+    code, out, _ = command(pinot, "drift", models, "--lock", lock)
+    assert code == 1
+    assert f'columns.country.indexes.offline: was ["{index}"], is now []' in out
+
+
 def test_count_only_model_detects_a_dropped_count_tree(command, pinot, models, lock):
     model = events_model(
         dataset={"table": "events"},

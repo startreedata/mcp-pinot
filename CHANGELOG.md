@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.1.0] - 2026-12-24
+
 ### Added
 - Use `--agent-profile` for a read-only internal agent with `whoami`, dataset grants,
   scoped SQL access, a common answer format and ten-minute time anchors.

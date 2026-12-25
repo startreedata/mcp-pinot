@@ -8,13 +8,13 @@
     "source": "github"
   },
   "websiteUrl": "https://startreedata.github.io/mcp-pinot/",
-  "version": "6.0.0",
+  "version": "6.1.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "mcp-pinot-server",
-      "version": "6.0.0",
+      "version": "6.1.0",
       "transport": {
         "type": "stdio"
       },
@@ -74,7 +74,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/startreedata/mcp-pinot:6.0.0",
+      "identifier": "ghcr.io/startreedata/mcp-pinot:6.1.0",
       "transport": {
         "type": "stdio"
       }

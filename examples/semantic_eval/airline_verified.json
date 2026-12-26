@@ -1,0 +1,48 @@
+{
+  "format": "pinot.semantic.eval/v1",
+  "cases": [
+    {
+      "id": "verified_routes_dl",
+      "description": "The ten busiest Delta routes in the QuickStart's January 2014 Avro rows, with ties ordered by origin and destination.",
+      "tool": "run_verified_query",
+      "arguments": {
+        "dataset": "airline_stats",
+        "id": "busiest_routes",
+        "parameters": {"carrier": "DL"},
+        "time": {"start": "2014-01-01", "end": "2014-02-01"}
+      },
+      "expect": {
+        "status": "truncated",
+        "columns": ["origin", "dest", "total_flights"],
+        "rows": [
+          ["LAX", "ATL", 14],
+          ["RDU", "ATL", 14],
+          ["ATL", "LGA", 13],
+          ["ATL", "DCA", 11],
+          ["MSP", "ATL", 11],
+          ["ATL", "MCO", 10],
+          ["ATL", "PHL", 10],
+          ["BOS", "ATL", 9],
+          ["FLL", "ATL", 9],
+          ["ATL", "BOS", 8]
+        ]
+      }
+    },
+    {
+      "id": "verified_distance_sfo",
+      "description": "Scheduled flights to SFO covering at least 500 miles, by distance group in the QuickStart's January 2014 Avro rows.",
+      "tool": "run_verified_query",
+      "arguments": {
+        "dataset": "airline_stats",
+        "id": "flights_by_distance",
+        "parameters": {"dest": "SFO", "min_miles": 500},
+        "time": {"start": "2014-01-01", "end": "2014-02-01"}
+      },
+      "expect": {
+        "status": "complete",
+        "columns": ["distance_group", "flights"],
+        "rows": [[3, 34], [4, 18], [6, 14], [7, 16], [8, 9], [9, 8], [10, 18], [11, 36]]
+      }
+    }
+  ]
+}

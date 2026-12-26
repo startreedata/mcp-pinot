@@ -59,7 +59,9 @@ from mcp_pinot.pinot_client import PinotClient
 from mcp_pinot.semantic import request as semantic
 from mcp_pinot.semantic.deadlines import STATEMENT_MS, TOTAL_MS, agent_budget
 from mcp_pinot.semantic.findings import Findings, Reason
+from mcp_pinot.semantic.governance import within
 from mcp_pinot.semantic.loader import Loaded
+from mcp_pinot.semantic.model import SENSITIVITIES, Sensitivity
 from mcp_pinot.semantic.results import Result, build, invalid
 from mcp_pinot.semantic.service import UNREACHABLE, Service
 from mcp_pinot.semantic.source import TRANSPORT_TIMEOUTS
@@ -132,11 +134,14 @@ class Grant:
     """What the server's policy grants one principal.
 
     ``datasets`` of None stands for every approved dataset. ``sql`` allows the SQL
-    tool, which also needs the pinot:sql scope over HTTP.
+    tool, which also needs the pinot:sql scope over HTTP. Columns with a tag above
+    ``max_sensitivity`` look as if they weren't there. docs/column-governance.md says
+    what the owner's definitions can still compute from them.
     """
 
     datasets: frozenset[str] | None = None
     sql: bool = False
+    max_sensitivity: Sensitivity = "internal"
 
     def covers(self, dataset: str) -> bool:
         """Tell whether a dataset is granted."""
@@ -282,17 +287,22 @@ def _grant(value: Any, place: str, approved: Collection[str]) -> Grant | None:
     """Read one grant. Null, or a missing grant, grants nothing."""
     if value is None:
         return None
-    _only(value, {"datasets", "sql"}, place)
+    _only(value, {"datasets", "sql", "max_sensitivity"}, place)
     sql = value.get("sql", False)
     if not isinstance(sql, bool):
         raise PolicyError(f"{place}.sql: write true or false.")
+    ceiling = value.get("max_sensitivity", Grant().max_sensitivity)
+    if ceiling not in SENSITIVITIES:
+        raise PolicyError(
+            f"{place}.max_sensitivity: write one of {', '.join(SENSITIVITIES)}."
+        )
     names = value.get("datasets", [])
     if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
         raise PolicyError(f"{place}.datasets: write a list of dataset ids, or ['*'].")
     if _ALL in names:
         if len(names) > 1:
             raise PolicyError(f"{place}.datasets: '*' stands alone.")
-        return Grant(None, sql)
+        return Grant(None, sql, ceiling)
     if unknown := sorted(set(names) - set(approved)):
         raise PolicyError(
             f"{place}.datasets: {', '.join(unknown)} is no approved dataset here."
@@ -303,7 +313,7 @@ def _grant(value: Any, place: str, approved: Collection[str]) -> Grant | None:
             f"{place}.sql: SQL can't be limited to datasets, so only a grant of "
             "datasets ['*'] can have it."
         )
-    return Grant(frozenset(names), sql)
+    return Grant(frozenset(names), sql, ceiling)
 
 
 # The caller of the tool that runs now, which the gate has checked.
@@ -373,7 +383,10 @@ class AgentProfile:
             if not self._is_current_tenant_token(token):
                 return None
             name = match.tenant
-            grant = Grant(self.tenancy.datasets(name)) if name else None
+            grant = None
+            if name:
+                # A tenant isn't internal, so it only sees what is public.
+                grant = Grant(self.tenancy.datasets(name), max_sensitivity="public")
             return Caller(principal, "token", granted, grant, name, True)
         grant = self.policy.principals.get(principal, self.policy.default)
         return Caller(principal, "token", granted, grant)
@@ -440,10 +453,12 @@ class AgentProfile:
                     raise ToolError("This call has no tenant configuration.")
                 pinot = self.tenancy.client(tenant)
                 own = self.tenancy.datasets(tenant)
+            ceiling = grant.max_sensitivity
             models = {
-                name: entry.model
+                name: model
                 for name, entry in self.service.entries.items()
                 if grant.covers(name) and (own is None or name in own)
+                if (model := within(entry.model, entry.templates, ceiling)) is not None
             }
             scoped = Service(
                 Loaded(models, {}),

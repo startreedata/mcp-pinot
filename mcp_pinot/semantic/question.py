@@ -7,7 +7,7 @@ from functools import partial
 import operator
 from typing import Any
 
-from . import resolver
+from . import deadlines, resolver
 from .answers import (
     EXACT_UP_TO,
     is_total,
@@ -85,6 +85,7 @@ _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "lte": operator.le,
 }
 _NAMED = 5
+_SEVERAL_VALUES = "MV_SEMANTICS_REQUIRED"
 
 type Cells = list[Any]
 type Sizes = Callable[[Window | None], Size]
@@ -161,6 +162,8 @@ class Question:
     def answer(self) -> Outcome:
         """Run the question, or find out why it can't run."""
         self._name()
+        if any(item.code == _SEVERAL_VALUES for item in self.findings.reasons):
+            return Outcome()
         self.rules = self.session.broker_rules()
         self.metrics = [self._exactness(item) for item in self.metrics]
         self.coverage, self.window = settle_time(
@@ -226,6 +229,13 @@ class Question:
                     "PARAMETER_INVALID",
                     f"dimensions[{index}]: {dimension.spec.id} holds times, so it is "
                     "only for filters.",
+                )
+            elif not dimension.column.single_value and deadlines.is_agent():
+                findings.refuse(
+                    _SEVERAL_VALUES,
+                    f"dimensions[{index}]: a row can have several values of "
+                    f"{dimension.spec.id}, so its groups would count rows more than "
+                    "once. It is only for filters.",
                 )
             elif dimension not in self.dimensions:
                 self.dimensions.append(dimension)

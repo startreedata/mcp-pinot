@@ -29,8 +29,9 @@ table of one approved dataset by its name, without an alias, and ends with `LIMI
 from 1 to 1,000 and at most the model's `max_rows`. `WITH`, subqueries, joins, `HAVING`,
 `OFFSET` and `*` are refused, as are functions outside a short list. Each computed column
 needs `AS`, several rows need `ORDER BY`, and the model's rules for the time range and
-its default filters apply. The SQL runs on the single-stage engine within the budget of
-the call.
+its default filters apply. [Column permissions](column-governance.md) apply to
+governed SQL and the semantic tools. The single-stage query must also fit the
+[group and aggregate memory budgets](semantic-limits.md).
 
 ### `as_of`
 

@@ -5,7 +5,7 @@ dropped column doesn't take every metric with it.
 """
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import tzinfo
 from itertools import pairwise, product
 from math import floor, inf, prod
@@ -22,6 +22,7 @@ from .model import (
     ModelFilter,
     Parameter,
     TimeColumn,
+    ValueExposure,
     VerifiedQuery,
 )
 from .physical import (
@@ -64,6 +65,13 @@ class BoundDimension:
     aliases: Mapping[str, tuple[Value, ...]]
     zone: tzinfo = UTC
     default_is_label: bool = False
+    # What the tag of the column says, or nothing for a column without one.
+    exposure: ValueExposure | None = None
+
+    @property
+    def is_closed(self) -> bool:
+        """Tell whether rows can be matched by it, but none of its values comes out."""
+        return self.exposure == "none"
 
     def named(self, text: str) -> Meaning | None:
         """Look up an alias, or a name for the rows without a value."""
@@ -198,12 +206,22 @@ def bind(model: Model, table: Table | None, templates: Mapping[str, Template]) -
     if table is None:
         gone = f"Pinot has no table {model.dataset.table}"
         table = Table(model.dataset.table, {}, is_upsert=False, is_realtime=False)
+    elif untold := model.tags.keys() - {name.lower() for name in table.columns}:
+        # A renamed column would be open under its new name. Only the owner reads the
+        # problem of a column, so that callers don't learn its name.
+        gone = "a column that has a tag isn't in the table, so nothing here is safe"
+        for name in sorted(untold):
+            problems[f"columns[{name}]"] = f"the table {table.name} has no such column"
     spoken = model.dataset.time
     zone = load_zone(spoken.zone) if spoken else UTC
     dimensions: dict[str, BoundDimension] = {}
     for spec in model.dimensions:
         try:
-            dimensions[spec.id] = _dimension(spec, table, zone)
+            tag = model.tag(spec.column)
+            dimensions[spec.id] = replace(
+                _dimension(spec, table, zone),
+                exposure=tag.value_exposure if tag else None,
+            )
         except ValueError as error:
             problems[f"dimensions[{spec.id}]"] = str(error)
     measures: dict[str, BoundMeasure] = {}

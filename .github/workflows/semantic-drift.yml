@@ -14,10 +14,16 @@ name: Semantic model drift
 #   and, if the cluster needs them, PINOT_TOKEN or PINOT_CONTROLLER_TOKEN.
 # Nothing configured skips. Paths set in part fail (exit 2). An environment without
 # SEMANTIC_OPS_TARGET fails as inconclusive (exit 3).
+#
+# Optional variable SEMANTIC_VERIFIED_CASES: an eval cases file in this repository.
+# The target job then replays it after a clean comparison, in the 02:17 UTC run and in
+# manual runs. Only a status is printed, and nothing of it is uploaded.
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    # Hourly. 02:17 has its own entry so that the nightly replay can tell it apart.
+    - cron: "17 0-1,3-23 * * *"
+    - cron: "17 2 * * *"
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -170,6 +176,19 @@ jobs:
           *) echo "::error::semantic drift check exited with $code" ;;
         esac
         exit "$code"
+
+    # Runs only if the comparison above passed.
+    - name: Replay the verified queries
+      if: >-
+        vars.SEMANTIC_VERIFIED_CASES != '' &&
+        (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 2 * * *')
+      shell: bash
+      env:
+        SEMANTIC_VERIFIED_CASES: ${{ vars.SEMANTIC_VERIFIED_CASES }}
+      run: |
+        set -o pipefail
+        uv run --frozen --no-dev python scripts/semantic_ops.py replay \
+          --within "$GITHUB_WORKSPACE" | tee -a "$GITHUB_STEP_SUMMARY"
 
     - name: Keep the report
       if: always()

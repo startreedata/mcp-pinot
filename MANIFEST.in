@@ -1,10 +1,11 @@
 # The source archive includes the test suite and its checkout-only dependencies.
 recursive-include tests *.py
-include scripts/prepare_registry_metadata.py scripts/semantic_ops.py
+include scripts/prepare_registry_metadata.py scripts/semantic_ops.py scripts/pinot_conformance_cluster.sh
 include examples/incident_replay/*.py
 recursive-include examples/semantic_benchmark *.py *.json *.yaml *.md
 include examples/semantic_experiment/*.py examples/semantic_experiment/manifest.example.json
-include examples/semantic_eval/airline_stats.json examples/semantic_models/airline_stats.*
-include docs/semantic*.md docs/tenant*.md docs/agent-profile.md
+include examples/semantic_eval/airline_stats.json examples/semantic_eval/airline_verified.json
+include examples/semantic_models/airline_stats.*
+include docs/semantic*.md docs/tenant*.md docs/agent-profile.md docs/agent-answers.md docs/column-governance.md
 include Dockerfile run.sh uv.lock manifest.json server.json helm/mcp-pinot/Chart.yaml
 include .github/workflows/*.yml

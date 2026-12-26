@@ -43,6 +43,8 @@ from .sql_text import (
 logger = get_logger()
 
 MAX_QUERY_ROWS = 10_501
+# How many segments a bulk metadata answer may leave out before nothing is recorded.
+MAX_SINGLE_SEGMENTS = 64
 _QUERY_STAT_FIELDS = (
     "timeUsedMs",
     "numDocsScanned",
@@ -85,6 +87,26 @@ def broker_error_codes(exceptions: object) -> tuple[int, ...]:
     return tuple(codes)
 
 
+# Pinot reports its response size cap with the code of an unavailable broker.
+_RESPONSE_CAP = re.compile(
+    r"Serialized query response size \d+ exceeds threshold \d+ "
+    r"for requestId -?\d+ from broker \S+"
+)
+
+
+def response_size_capped(exceptions: object) -> bool:
+    """Tell whether all native errors say that the response was over its size cap."""
+    if not isinstance(exceptions, list) or not exceptions:
+        return False
+    return all(
+        isinstance(item, dict)
+        and item.get("errorCode") == 503
+        and isinstance(message := item.get("message"), str)
+        and _RESPONSE_CAP.fullmatch(message) is not None
+        for item in exceptions
+    )
+
+
 # How long the semantic layer waits for the facts about one table.
 _DEFINITION_SECONDS = 10
 # What the controller says about a table that isn't there, before Pinot 1.4 and since.
@@ -102,6 +124,7 @@ class PinotBrokerQueryError(ValueError):
             "function arguments, and query syntax."
         )
         self.broker_error_codes = broker_error_codes(exceptions)
+        self.response_size_capped = response_size_capped(exceptions)
         # What the single-stage engine says when the other one can run the query.
         self.needs_multi_stage_engine = needs_multi_stage_engine or any(
             "only supported by the multi-stage query engine"
@@ -884,8 +907,15 @@ class PinotClient:
             multi_stage or trimming or agent
         ):
             trimming = "reported"
+        # One type for each column, or none: a type is never guessed.
+        types = list(native.column_types or ())
+        if len(types) != len(native.columns) or not all(
+            isinstance(kind, str) and kind for kind in types
+        ):
+            types = []
         return QueryExecutionResult(
             columns=native.columns,
+            column_types=types,
             rows=[dict(zip(native.columns, row, strict=True)) for row in native.rows],
             metadata=QueryExecutionMetadata(
                 completeness="partial" if missed else metadata.completeness,
@@ -1182,6 +1212,66 @@ class PinotClient:
         logger.debug(f"Fetching segments for {tableName} from: {url}")
         response = self.http_request(url)
         return response.json()
+
+    def get_segment_columns(
+        self, tableName: str, part: str, columns: list[str]
+    ) -> tuple[Any, Any]:
+        """Return the segment list of one part, and what its segments say of columns.
+
+        ``part`` is OFFLINE or REALTIME. A controller can answer for the segments of
+        only one server, so up to ``MAX_SINGLE_SEGMENTS`` listed segments that it
+        leaves out are read one by one. Raises ValueError, without naming a segment,
+        if more are left out or one of them can't be read.
+        """
+        self._validate_table_name_access(tableName)
+        path = encode_pinot_path_component(f"{tableName}_{part}", "physical table name")
+        base = self.config.controller_url
+        listed = self.http_request(f"{base}/{PinotEndpoints.SEGMENTS.format(path)}")
+        listed.raise_for_status()
+        query = urlencode([("columns", column) for column in columns])
+        metadata = self.http_request(
+            f"{base}/{PinotEndpoints.SEGMENT_METADATA.format(path)}?{query}"
+        )
+        metadata.raise_for_status()
+        segments, found = listed.json(), metadata.json()
+        unusable = f"the segment list or metadata of {tableName}_{part} is not valid"
+        try:
+            names = dict.fromkeys(
+                name for item in segments for name in item.get(part, ())
+            )
+            missing = [name for name in names if name not in found]
+        except (AttributeError, TypeError):
+            raise ValueError(unusable) from None
+        if not isinstance(found, dict):
+            raise ValueError(unusable)
+        if len(missing) > MAX_SINGLE_SEGMENTS:
+            raise ValueError(
+                f"the controller leaves out {len(missing)} segments of "
+                f"{tableName}_{part}, more than the {MAX_SINGLE_SEGMENTS} that are "
+                "read one by one"
+            )
+        for name in missing:
+            found[name] = self._one_segment(path, name, query, unusable)
+        return segments, found
+
+    def _one_segment(self, path: str, name: str, query: str, unusable: str) -> Any:
+        """Read the metadata of one segment, and keep its name out of logs and errors.
+
+        This doesn't go through ``http_request``, which logs the address of a failure.
+        """
+        try:
+            segment = encode_pinot_path_component(name, "segment name")
+            response = requests.get(
+                f"{self.config.controller_url}/segments/{path}/{segment}/metadata"
+                f"?{query}",
+                headers=self._create_auth_headers(controller=True),
+                timeout=self._request_timeouts(None),
+                verify=True,
+            )
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, TypeError, ValueError):
+            raise ValueError(unusable) from None
 
     def get_index_column_detail(
         self,

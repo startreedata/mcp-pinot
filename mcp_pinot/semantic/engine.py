@@ -11,7 +11,11 @@ from typing import Any, Protocol
 
 from pinotdb import NativeQueryResult
 
-from ..pinot_client import MalformedAnswerError, broker_error_codes
+from ..pinot_client import (
+    MalformedAnswerError,
+    broker_error_codes,
+    response_size_capped,
+)
 from .findings import Reason
 
 logger = logging.getLogger("mcp-pinot.semantic")
@@ -207,6 +211,8 @@ def judge(native: NativeQueryResult) -> Reason | None:
             )
         code = next((_CODES[code] for code in codes if code in _CODES), None)
         code = code or "BROKER_EXCEPTION"
+        if response_size_capped(native.exceptions):
+            code = "RESOURCE_LIMIT_REACHED"
         numbers = ", ".join(str(number) for number in codes)
         error = f" (error {numbers})" if numbers else ""
         return Reason(code, _MESSAGES[code].removesuffix(".") + f"{error}.")

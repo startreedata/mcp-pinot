@@ -2557,12 +2557,28 @@ def run_verified_query(
 mcp.disable(tags=_SEMANTIC_TAGS)
 
 
-def _load_semantic_models(path: str, lock: Path | None = None) -> SemanticService:
-    """Read the semantic models, of which at least one has to be usable."""
+def _load_semantic_models(
+    path: str, lock: Path | None = None, selective: bool = False
+) -> SemanticService:
+    """Read the semantic models, of which at least one has to be usable.
+
+    With a lock, any drift stops the start. ``selective`` instead holds back only the
+    models whose tables drifted.
+    """
     try:
         # A client's settings can have a ~ that no shell has seen.
         folder = Path(os.path.expanduser(path))
         loaded = load_models(folder)
+        if lock is not None and selective:
+            from mcp_pinot.semantic.locks import LockError
+            from mcp_pinot.semantic.quarantine import load_selectively
+
+            try:
+                return load_selectively(
+                    loaded, lock.expanduser(), pinot_client, query_request_id
+                )
+            except LockError as exc:
+                raise SystemExit(f"Semantic model drift:\n{exc}") from exc
         if lock is not None:
             from mcp_pinot.semantic.locks import check_drift
 
@@ -2757,6 +2773,7 @@ def _start_agent_profile(
     models: str | None,
     lock: Path | None = None,
     tenants: str | None = None,
+    selective: bool = False,
 ) -> FastMCP:
     """Build the server of the opt-in agent profile instead of mcp."""
     # Imported here, so that the usual server never depends on the agent modules.
@@ -2779,9 +2796,13 @@ def _start_agent_profile(
             "Refusing to start: the agent profile over HTTP needs verified callers. "
             "Set AUTH_PROVIDER, and grant pinot:semantic (and pinot:sql if needed)."
         )
-    service = _load_semantic_models(models, lock)
+    service = _load_semantic_models(
+        models, lock, **({"selective": True} if selective else {})
+    )
+    # A policy may name a dataset that is held back. It grants nothing while it is.
+    held = getattr(service, "quarantined", {})
     try:
-        chosen = load_policy(policy, service.entries)
+        chosen = load_policy(policy, [*service.entries, *held])
     except PolicyError as exc:
         raise SystemExit(f"The agent profile can't start: {exc}") from exc
     budget = Budget(
@@ -2870,6 +2891,14 @@ def main(argv: list[str] | None = None) -> None:
         help="Require approved models and live tables to match this lock at startup",
     )
     parser.add_argument(
+        "--semantic-lock-selective",
+        action="store_true",
+        help=(
+            "With --semantic-lock, serve the models whose tables still match and hold "
+            "back the others, instead of stopping"
+        ),
+    )
+    parser.add_argument(
         "--agent-profile",
         nargs="?",
         const="default",
@@ -2906,6 +2935,9 @@ def main(argv: list[str] | None = None) -> None:
     setup_logging()
     if args.semantic_lock is not None and not args.semantic_models:
         raise SystemExit("--semantic-lock requires --semantic-models.")
+    if args.semantic_lock_selective and args.semantic_lock is None:
+        raise SystemExit("--semantic-lock-selective requires --semantic-lock.")
+    selective = {"selective": True} if args.semantic_lock_selective else {}
     server: FastMCP = mcp
     if args.agent_profile:
         server = _start_agent_profile(
@@ -2913,10 +2945,11 @@ def main(argv: list[str] | None = None) -> None:
             args.semantic_models,
             args.semantic_lock,
             args.agent_tenants,
+            **selective,
         )
     else:
         _serve_semantic_models(
-            _load_semantic_models(args.semantic_models, args.semantic_lock)
+            _load_semantic_models(args.semantic_models, args.semantic_lock, **selective)
             if args.semantic_models
             else None
         )

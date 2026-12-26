@@ -172,7 +172,14 @@ def dimension(
     if reason := bound.problems.get(f"dimensions[{ids[0]}]"):
         findings.refuse("STALE_MODEL", f"{ids[0]} can't be used: {reason}.")
         return None
-    return bound.dimensions[ids[0]]
+    chosen = bound.dimensions[ids[0]]
+    if chosen.is_closed and path[0] == "dimensions":
+        findings.refuse(
+            "VALUE_EXPOSURE_DISABLED",
+            f"{ids[0]} is only for filters, because its values aren't shown here.",
+        )
+        return None
+    return chosen
 
 
 def condition(
@@ -331,6 +338,14 @@ def _range(
     chosen: BoundDimension, item: Filter, path: Path, findings: Findings
 ) -> Condition | None:
     column, place = chosen.column, place_of(path)
+    if chosen.is_closed:
+        # With ever smaller ranges, a caller could find a value out.
+        findings.refuse(
+            "VALUE_EXPOSURE_DISABLED",
+            f"{place}: the values of {chosen.spec.id} aren't shown here, so it takes "
+            "no range. Use in or not_in with whole values.",
+        )
+        return None
     if column.type not in {*NUMBERS, "TIMESTAMP"}:
         findings.refuse(
             "PARAMETER_INVALID",

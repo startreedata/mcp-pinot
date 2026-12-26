@@ -47,18 +47,24 @@ class Size:
 
 
 def hll_bytes(log2m: int) -> int:
-    """Return the bytes of a HyperLogLog with 2 ** log2m registers."""
-    # Five bits for each register, six of them in a word, plus the headers.
-    return math.ceil(2**log2m / 6) * 4 + 68
+    """Estimate the bytes of one retained HyperLogLog with 2 ** log2m registers.
+
+    This is not a hard physical limit, and not the peak of the heap.
+    """
+    # Five bits for each register, six of them in a word, plus headers and rounding.
+    return math.ceil(2**log2m / 6) * 4 + 96
 
 
 def tdigest_bytes(compression: float) -> int:
-    """Return the bytes of a t-digest at its largest."""
-    return round(243.6 * compression)
+    """Estimate the bytes of one retained t-digest, which merging makes larger.
+
+    This is not a hard physical limit, and not the peak of the heap.
+    """
+    return math.ceil(512 * max(100.0, compression))
 
 
 def state_bytes(measure: BoundMeasure) -> int:
-    """Return the bytes that a sketch takes for one group, at its largest."""
+    """Estimate the bytes of the sketch that one group retains."""
     spec = measure.spec
     if spec.aggregation == "distinct_count_hll":
         return hll_bytes(spec.log2m or DEFAULT_LOG2M)
@@ -150,7 +156,8 @@ _MARGIN = 1.2
 def shape_of(select: exp.Select, table: Mapping[str, Column]) -> Shape:
     """Read the groups and the states from SQL, with the columns by lower case name."""
     items = select.expressions
-    names = {item.alias.lower(): item.this for item in items if item.alias}
+    # Pinot matches an alias with its case, unlike the name of a column.
+    names = {item.alias: item.this for item in items if item.alias}
     group = select.args.get("group")
     written = group.expressions if group else []
     if not group and select.args.get("distinct"):
@@ -201,11 +208,15 @@ def call_arguments(call: exp.Anonymous) -> Sequence[exp.Expr]:
 
 
 def call_name(call: exp.Expr) -> str:
-    """Name a call as Pinot does, which reads COUNT(DISTINCT x) as DISTINCTCOUNT(x)."""
+    """Name a call as Pinot does, which reads COUNT(DISTINCT x) as DISTINCTCOUNT(x).
+
+    SUM(DISTINCT x) and AVG(DISTINCT x) are DISTINCTSUM and DISTINCTAVG, which keep
+    every value, too.
+    """
     name = function_name(call)
-    is_distinct = name == "COUNT" and call.expressions
+    is_distinct = name in {"COUNT", "SUM", "AVG"} and call.expressions
     if is_distinct and isinstance(call.expressions[0], exp.Distinct):
-        return "DISTINCTCOUNT"
+        return "DISTINCTCOUNT" if name == "COUNT" else f"DISTINCT{name}"
     return name
 
 
@@ -219,21 +230,19 @@ def partitioned_counts(select: exp.Select, table: Mapping[str, Column]) -> list[
     ``table`` has the columns by lower case name. A column inside of an expression or
     behind an alias counts, too, whether or not Pinot would see through that.
     """
-    aliases = {
-        item.alias.lower(): item.this for item in select.expressions if item.alias
-    }
+    aliases = {item.alias: item.this for item in select.expressions if item.alias}
     found: dict[str, None] = {}
     for call in select.find_all(exp.Anonymous):
         if call_name(call) not in _EXACT_COUNTS:
             continue
-        names = {node.name.lower() for node in columns_in(call)}
+        names = {node.name for node in columns_in(call)}
         # Pinot's AliasApplier only substitutes SELECT aliases in these clauses.
         # In a sibling SELECT expression the same name still means the column.
         if call.find_ancestor(exp.Group, exp.Having, exp.Order) is not None:
             for name in names & aliases.keys():
-                names |= {node.name.lower() for node in columns_in(aliases[name])}
+                names |= {node.name for node in columns_in(aliases[name])}
         for name in sorted(names):
-            if (column := table.get(name)) and column.segment_partitioned:
+            if (column := table.get(name.lower())) and column.segment_partitioned:
                 found[column.name] = None
     return list(found)
 
@@ -280,27 +289,29 @@ def _key(
         if 1 <= place <= len(items):
             return _stored(items[place - 1].unalias(), table)
         return None
-    if isinstance(node, exp.Column) and node.name.lower() in names:
+    if isinstance(node, exp.Column) and node.name in names:
         # An alias can have the name of a column and be something else.
-        return _stored(names[node.name.lower()], table)
+        return _stored(names[node.name], table)
     return _stored(node, table)
 
 
-def written_size(shape: Shape, counts: Counts) -> Size:
+def written_size(shape: Shape, counts: Counts, groups: int | None = None) -> Size:
     """Estimate the groups and memory of approved SQL from a probe of its rows.
 
     A parameter or a condition of its own can only leave out rows, so what holds for
     all of them is a limit. The number of rows is exact, so it is a proven limit on
     the groups. The values of a column are a sketch's estimate, raised by a margin, so
-    what is derived from them is an estimate and not a proof.
+    what is derived from them is an estimate and not a proof. ``groups`` is a count of
+    the groups that a probe made, which replaces what would be derived from the values.
     """
     rows = max(1, counts.rows or 0)
 
     def values(column: Column) -> int:
         return min(rows, math.ceil(max(1, counts.values[column.name]) * _MARGIN))
 
-    product = math.prod(rows if key is None else values(key) for key in shape.keys)
-    groups = min(rows, product)
+    if groups is None:
+        product = math.prod(rows if key is None else values(key) for key in shape.keys)
+        groups = min(rows, product)
     distinct = sum(
         min(rows, groups * values(column)) * hash_bytes(column)
         for column in shape.counted

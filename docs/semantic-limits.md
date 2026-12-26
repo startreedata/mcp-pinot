@@ -18,7 +18,7 @@ cancel work already running on Pinot.
 
 In an agent call, the SQL of a verified query is read for the groups it makes and the state of its aggregates:
 
-- `numGroupsLimit` is lowered so that the sketches of that many groups fit in `max_sketch_state_bytes`. Sketches that are sized: `DISTINCTCOUNTHLL` and `DISTINCTCOUNTRAWHLL` (the `log2m` is a literal, 12 if left out, to be safe), `PERCENTILETDIGEST` and `PERCENTILERAWTDIGEST`, also with a number such as `PERCENTILETDIGEST95` (the compression is a literal, 100 if left out). Each call is a state of its own, also if it has a `FILTER`.
+- `numGroupsLimit` is lowered so that the sketches of that many groups fit in `max_sketch_state_bytes`. Sketches that are sized: `DISTINCTCOUNTHLL` and `DISTINCTCOUNTRAWHLL` (the `log2m` is a literal, 12 if left out, to be safe), `PERCENTILETDIGEST` and `PERCENTILERAWTDIGEST`, also with a number such as `PERCENTILETDIGEST95` (the compression is a literal, 100 if left out). Each call is a state of its own, also if it has a `FILTER`. The sizes are explained under [Sketch size estimates](#sketch-size-estimates).
 - The groups are counted when the SQL runs. It asks for as many rows as `max_groups` allows, plus one, and shows only the limit that the caller asked for. With more rows than `max_groups`, the call is refused with `GROUP_BUDGET_EXCEEDED` and no rows are shown, although Pinot's own limit, which is twice as high, was not reached. For a grouped query with `HAVING`, a bounded probe counts the groups before the filter runs. It shares the call deadline. A dry run skips this probe.
 - `DISTINCTCOUNT` of a column, and `COUNT(DISTINCT column)`, keep every value in a hash set, and sketches that are grouped need to know how many groups there are. For both, a dry run and a real run do the same probe of the rows and column values in the window, with the time and default-filter slots of the SQL. The rows are exact, so they limit the groups. The values are a sketch's estimate, raised by 20%, so the memory that follows is an estimate and not a proof. If it doesn't fit in `max_sketch_state_bytes`, the call is refused with `SKETCH_STATE_EXCEEDED`. Conditions of its own and parameters only leave out rows, so a query that they narrow can still be refused here, and then needs the narrowing in the window.
 - Anything else that keeps values or a state of its own is refused with `SKETCH_STATE_EXCEEDED`, naming it. That is `PERCENTILE`, `PERCENTILEEST`, `DISTINCTCOUNTSMARTHLL`, theta, KLL and other sketches, `DISTINCTCOUNTBITMAP`, `IDSET`, `ARRAYAGG` and similar, a sketch whose size is not a literal, a distinct count of something that is not a column with one value, and a `GROUP BY` on a column that has several values, where a row is in several groups.
@@ -27,6 +27,26 @@ In an agent call, the SQL of a verified query is read for the groups it makes an
 Memory checks use fresh counts for each agent call. A backfill can change those
 counts between a probe and execution. Ordinary templates can still require probes
 for coverage or broker limits.
+
+## Sketch size estimates
+
+Compiled metrics and verified queries check `max_sketch_state_bytes` with these
+estimates for one retained sketch in each group. Governed SQL takes no sketches.
+
+| Sketch | Bytes for each group | At the default |
+| --- | --- | --- |
+| HLL | `ceil(2^log2m / 6) * 4 + 96` | 2,828 at `log2m` 12 |
+| t-digest | `512 * max(100, compression)`, rounded up | 51,200 at compression 100 |
+
+They are not hard physical limits, and not the peak heap of a query. Pinot holds
+more than one copy while servers and the broker merge results, and other objects
+take memory too. The figures are chosen above the retained sizes measured on Pinot
+1.6.0 and 1.6.1 with JDK 25 on arm64: 2,808 bytes for an HLL at `log2m` 12, and for
+a t-digest at compression 100, 9,040 bytes with one input, 26,568 after merging
+serialized inputs and 45,664 after a direct merge of 32 inputs. Additional samples
+on Pinot 1.6.1 at compressions 3, 50, 200 and 1,000 also fit the estimate. Larger
+merges and different JVMs may need more memory. At the default 32 MiB, a single
+sketch per group at the settings above fits 11,865 HLL groups or 655 t-digest groups.
 
 ## Exact distinct counts on partitioned columns
 
@@ -72,6 +92,13 @@ To allow only predicted class A and B answers, add the following to the model.
 policy:
   allowed_cost_classes: [A, B]
 ```
+
+An exact distinct count (`COUNT(DISTINCT x)`, `DISTINCTCOUNT` or
+`DISTINCTCOUNTBITMAP` and their variants) is always class C. A star-tree can't answer
+it, and a filter index doesn't bound the values it keeps. This holds for compiled
+metrics, verified queries and governed SQL, so `[A, B]` refuses all of them.
+
+[Governed SQL](agent-answers.md#limits) also applies the group and memory budgets.
 
 A disallowed forecast returns `COST_CLASS_NOT_ALLOWED`. This check includes dry
 runs, verified queries and governed agent SQL. The compiler accounts for the

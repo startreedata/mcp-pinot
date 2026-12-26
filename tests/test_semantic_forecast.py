@@ -156,6 +156,25 @@ def test_filter_index_makes_class_b() -> None:
     assert result["star_tree"]["why_not"]
 
 
+@pytest.mark.parametrize(
+    "count",
+    [
+        "COUNT(DISTINCT age)",
+        "DISTINCTCOUNT(age)",
+        "distinct_count(age)",
+        "C_OUNT(DISTINCT age)",
+        '"COUNT"(DISTINCT age)',
+        "DISTINCTCOUNTBITMAP(age)",
+        "DISTINCTCOUNT(age) FILTER (WHERE city = 'a')",
+    ],
+)
+def test_exact_distinct_count_is_class_c_despite_an_index(count: str) -> None:
+    table = _table(index={"invertedIndexColumns": ["country"]})
+    result = predict(f"SELECT {count} FROM t WHERE country = 'US'", table)  # noqa: S608
+    assert result["class"] == "C"
+    assert result["star_tree"]["predicted"] == "none"
+
+
 def test_per_column_settings_take_precedence_over_index_lists() -> None:
     table = _table(
         index={

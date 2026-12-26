@@ -6,6 +6,9 @@ deliberately cautious: anything it can't judge is class C, or B at best.
 A: every part of the table has a star-tree that can answer the query.
 B: every part has an index on a column that the query filters by.
 C: assume a bounded scan.
+
+An exact distinct count is always class C: no star-tree can answer it, and a filter
+index does not bound the values that it has to keep.
 """
 
 from collections.abc import Iterator, Mapping
@@ -15,8 +18,18 @@ import sqlglot
 from sqlglot import exp
 
 from ..sql_text import read_statement
+from .budget import call_name
 from .physical import Table
 
+# The functions that count distinct values exactly. COUNT(DISTINCT x) is one, too.
+_EXACT_COUNTS = {
+    "DISTINCTCOUNT",
+    "DISTINCTCOUNTMV",
+    "DISTINCTCOUNTBITMAP",
+    "DISTINCTCOUNTBITMAPMV",
+    "DISTINCTCOUNTOFFHEAP",
+    "SEGMENTPARTITIONEDDISTINCTCOUNT",
+}
 _RANGES = (exp.GT, exp.GTE, exp.LT, exp.LTE)
 _AGGREGATES: dict[type[exp.Expr], str] = {
     exp.Sum: "SUM",
@@ -42,6 +55,8 @@ def predict(sql: str, table: Table) -> dict[str, Any]:
         return _answer("C", "none", [str(error)])
     except (ValueError, RecursionError, sqlglot.errors.SqlglotError):
         return _answer("C", "none", ["the SQL can't be read"])
+    if _counts_exactly(select):
+        return _answer("C", "none", ["an exact distinct count is always class C"])
     if not parts:
         return _answer("C", "none", ["the table config has no part to read"])
 
@@ -120,6 +135,16 @@ def _select(sql: str, table: Table) -> exp.Select:
         if resolved != column.name:
             column.set("this", exp.to_identifier(resolved))
     return statement
+
+
+def _counts_exactly(select: exp.Select) -> bool:
+    return any(
+        isinstance(node.this, exp.Distinct)
+        if isinstance(node, exp.Count)
+        # A name such as "COUNT" or C_OUNT stays a plain call with DISTINCT in it.
+        else call_name(node) in _EXACT_COUNTS
+        for node in select.find_all(exp.Count, exp.Anonymous)
+    )
 
 
 def _base(name: str) -> str:

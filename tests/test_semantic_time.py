@@ -1638,7 +1638,7 @@ def test_the_first_and_last_time_are_read_once_a_minute(monkeypatch):
 
 
 def test_an_upsert_table_looks_at_its_newest_days_first():
-    # Rows that were replaced can only make its start earlier, and so never hide a gap.
+    # Rows that were replaced count for neither end of the data.
     for age, statements in ((0, 2), (3 * DAY, 3), (30 * DAY, 4)):
         times = [NOW - age - n * HOUR for n in range(5)]
         replaced = [times[-1] - DAY, NOW - 1]
@@ -1647,7 +1647,7 @@ def test_an_upsert_table_looks_at_its_newest_days_first():
         service = serve(pinot, model(complete_through="latest_event"), now=NOW)
         end = shown(min(NOW, max(times) + 1))
         found, _ = described(service)
-        assert (found["data_from"], found["data_through"]) == (shown(replaced[0]), end)
+        assert (found["data_from"], found["data_through"]) == (shown(min(times)), end)
         assert looks(pinot) == statements
         counted = sum(at < NOW for at in times)
         assert ask(service, between("2026-05-01"))["rows"] == [[counted]]

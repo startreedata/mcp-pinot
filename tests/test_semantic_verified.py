@@ -3573,6 +3573,16 @@ def drafted(folder, definition):
     return loaded.models[file.name]
 
 
+def summed(definition):
+    """Give every metric column a star-tree that sums it, so that a draft does."""
+    pairs = [f"SUM__{it['name']}" for it in definition["schema"]["metricFieldSpecs"]]
+    tree = {"dimensionsSplitOrder": [], "functionColumnPairs": pairs}
+    for part in ("offline", "realtime"):
+        if part in definition:
+            definition[part]["tableIndexConfig"]["starTreeIndexConfigs"] = [tree]
+    return definition
+
+
 def opened(model, pinot):
     """Serve a draft."""
     loaded = Loaded({"draft.yaml": model}, {})
@@ -3588,7 +3598,7 @@ def test_a_draft_uses_each_column_as_its_type_allows(tmp_path):
         {f"m_{kind}": kind for kind in [*kinds[:5], "BYTES"]} | {"parts": several},
         {"ts": MILLIS, "updated": {"dataType": "TIMESTAMP"}, "day": TEXT},
     )
-    model = drafted(tmp_path, definition)
+    model = drafted(tmp_path, summed(definition))
     assert model.status == "draft"
     columns = [item.column for item in model.dimensions]
     assert columns == [*(f"d_{kind}" for kind in kinds), "tags", "day"]
@@ -3656,7 +3666,7 @@ def test_a_draft_knows_the_older_way_to_describe_a_time_column():
 @pytest.mark.parametrize("nulls", [False, True])
 def test_a_draft_says_that_a_sum_can_be_null(nulls):
     definition = table("sales", {}, {"refund": "INT"}, nulls=nulls)
-    assert ("on_empty: zero" in draft("sales", definition)) == nulls
+    assert ("on_empty: zero" in draft("sales", summed(definition))) == nulls
 
 
 def test_a_table_without_columns_can_still_be_counted(tmp_path):
@@ -3684,7 +3694,7 @@ def test_a_draft_makes_ids_from_names(tmp_path, columns, ids):
 def test_a_draft_has_an_id_of_its_own_for_each_metric(tmp_path):
     columns = ["rows", "Rows", "total_x", "x", "null"]
     kinds = {"total_rows": "STRING"}, dict.fromkeys(columns, "INT")
-    model = drafted(tmp_path, table("names", *kinds))
+    model = drafted(tmp_path, summed(table("names", *kinds)))
     names = [item.id for item in [*model.dimensions, *model.metrics]]
     assert len(set(names)) == len(names) == 7
     assert [item.column for item in model.measures[1:]] == columns
@@ -3701,7 +3711,7 @@ def test_a_draft_has_an_id_of_its_own_for_each_metric(tmp_path):
 )
 def test_a_draft_loads_whatever_the_columns_are_called(tmp_path, dimensions, metrics):
     columns = dict.fromkeys(dimensions, "INT"), dict.fromkeys(metrics, "INT")
-    drafted(tmp_path, table("names", *columns))
+    drafted(tmp_path, summed(table("names", *columns)))
 
 
 def test_a_draft_loads_for_one_half_of_a_table(tmp_path):
@@ -3720,7 +3730,7 @@ def test_a_draft_does_not_add_up_defaults(tmp_path, nulls, rule, total):
     definition = table("stock", {"shop": "STRING"}, kinds, nulls=nulls)
     pinot = FakePinot()
     pinot.add(definition, [dict.fromkeys(kinds, count) for count in (5, None, 2, -1)])
-    model = drafted(tmp_path, definition)
+    model = drafted(tmp_path, summed(definition))
     assert [measure.missing for measure in model.measures] == [None, rule, None, None]
     metrics = ["total_left", "total_sold", "total_late", "row_count"]
     request = QueryRequest(dataset="stock", metrics=metrics)
@@ -3729,7 +3739,7 @@ def test_a_draft_does_not_add_up_defaults(tmp_path, nulls, rule, total):
 
 
 def test_validate_lists_what_the_owner_still_has_to_write(tmp_path, small):
-    model = drafted(tmp_path, small.definitions["events"])
+    model = drafted(tmp_path, summed(deepcopy(small.definitions["events"])))
     found = [*check(opened(model, small), model)]
     assert not any(item.is_error for item in found)
     assert {item.place for item in found if "TODO" in item.text} == {
@@ -3866,7 +3876,8 @@ def test_the_models_of_the_guide_and_of_the_examples_are_valid(command, tmp_path
         assert (code, out.splitlines()[-1]) == (0, "no errors, no warnings"), out
 
 
-def test_init_writes_a_draft_that_answers_questions(command, tmp_path):
+def test_init_writes_a_draft_that_answers_questions(command, small, tmp_path):
+    small.definitions["events"] = summed(deepcopy(small.definitions["events"]))
     file = tmp_path / "events.yaml"
     code, out, err = command("init", "events", "--output", file)
     assert (code, err) == (0, "")

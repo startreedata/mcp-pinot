@@ -11,8 +11,16 @@ init ──> edit ──> validate ──> compile / query ──> approve ─�
 
 ## Draft and check
 
+`init` proposes a sum only where something shows that a column adds up: a star-tree
+with a `SUM` pair, a `SUM` rollup at ingestion (`aggregationConfigs`, or
+`aggregateMetrics` on a stream), or a query that you reviewed. Other metric columns are
+named in a comment, so that you decide. `--queries` takes a local SQL file of reviewed
+`SELECT`s, separated by `;`. It reads plain queries of that one table (no joins or
+subqueries) and writes only column names and counts to the draft, never SQL or values.
+
 ```bash
-mcp-pinot semantic init airlineStats -o models/airline_stats.yaml
+mcp-pinot semantic init airlineStats -o models/airline_stats.yaml \
+  --queries reviewed.sql
 mcp-pinot semantic validate models/                # all checks, on Pinot
 mcp-pinot semantic validate --offline models/      # only the files
 ```
@@ -47,6 +55,54 @@ mcp-pinot semantic eval models/ cases.json --json
 `eval` asks the models the questions in a file of cases and grades the answers. Its
 case format and exit codes are in the [evaluation guide](semantic-evaluation.md).
 
+### Replay verified queries on a schedule
+
+A verified query was right when its owner checked it. To see that it still is, write a
+case for it with `tool: run_verified_query`, the `dataset`, the `id`, fixed `start` and
+`end` dates in `time`, and the `columns` and `rows` that the owner checked. Then run:
+
+```bash
+mcp-pinot semantic eval models/ cases.json --require-verified --json
+```
+
+Try it on the stock `airlineStats` batch QuickStart. The two expected results come
+from counting the 9,746 January 2014 Avro records by route and by distance group.
+The first case also checks that ties at the tenth route have a stable order.
+
+```bash
+mcp-pinot semantic eval examples/semantic_models/airline_stats.yaml \
+  examples/semantic_eval/airline_verified.json --require-verified --json
+```
+
+`--require-verified` also exits with 1, and names the query on stderr, if a verified
+query of an approved model has no case with rows. To schedule it safely:
+
+- Run it nightly, from the reviewed branch, with a read-only Pinot token that can read
+  only the tables of these models.
+- Use fixed dates inside the retention of the table. A relative range such as the last
+  7 days changes its answer every day, and dates that have aged out fail.
+- Treat the case file and the output like data of the table: rows and failure lines
+  show values. Keep tenant data out of shared logs.
+- When a case fails, check the data and the model before you change the expected rows,
+  and let the owner approve the change.
+
+The [drift workflow](semantic-operations.md#drift-in-ci) can do this for you. With its
+target configured (models, lock, protected environment and `SEMANTIC_OPS_TARGET`), also
+set the variable `SEMANTIC_VERIFIED_CASES`, in the repository or in that environment, to
+the case file's path in the repository. The target job then replays it after a clean
+drift comparison, in the 02:17 UTC run and in manual runs of the workflow. Leave the
+variable unset to turn this off.
+
+- The environment's token must be allowed to query the tables, not only to read their
+  definitions.
+- Restrict the environment to trusted branches, because a manual run uses the code,
+  models and cases of the branch it starts from.
+- The log and run summary show only `replay:` with `passed`, `failed`, `invalid_cases`,
+  `not_validated` or `error`, and nothing is uploaded. To find the failing case, run
+  the `eval` command above yourself, where you may see the rows. `failed` also covers a
+  query that couldn't reach Pinot.
+- GitHub can delay or drop scheduled runs, so a night can be missed.
+
 ## Lock the tables
 
 The server reads column types from Pinot. A table can change after a model is approved. A lock file records what the tables were like when the models were approved,
@@ -72,6 +128,26 @@ The lock is JSON, sorted, with no times in it, so the same tables always give th
 same file and a review shows only what changed. It is separate from the model files,
 which stay exactly as their owner wrote them.
 
+### Segment statistics
+
+`sync --segment-stats` also records, for each model's dimension columns and each
+`offline` or `realtime` part, the number of segments, the largest cardinality of one
+segment and the sum over segments (`segment_stats`). This is an advisory snapshot for the
+owner. It is never compared for drift and no query, budget or tenant check reads it, so
+the limits are still checked live. It counts the rows of all tenants, so it is not a
+bound for any one of them. No segment names, times or values are kept.
+
+A controller can answer for the segments of only one server. `sync` then reads each
+segment that was left out, one request at a time, for at most 64 segments per part,
+model and run; with more it fails. So the option suits small tables. It uses the same
+controller settings and credentials as the rest of `sync`.
+
+The command fails, and writes nothing, if a part has no segment, more than 10,000, a
+segment that is listed twice or answered without being listed, or a listed segment that
+can't be read or lacks the cardinality of a column, as a consuming segment or a column
+without a dictionary can. Leave the option out then. A later `sync` without it removes
+the statistics.
+
 ### What is locked
 
 ```text
@@ -89,6 +165,9 @@ models[]                             sorted by id, then status
     stores_nulls                     whether it keeps null vectors
     time_unit                        unit of a time column, or null
     indexes.<part>                   sorted index names in that part
+  table.routing.<part>               only if a part sets one of these:
+    segment_pruners                  sorted segmentPrunerTypes
+    instance_selector                instanceSelectorType, or null
   table.star_trees.<part>[]          star-trees of that part with a used column:
     dimensions                       in split order
     aggregations[]                   sorted:
@@ -107,6 +186,10 @@ compression or its leaf size, isn't locked. Neither is `enableDefaultStarTree`.
 
 Nothing else is copied. There are no credentials, stream settings, tenants, quotas,
 retention, replication or other columns in it, so these can change without any drift.
+
+A lock written before routing was recorded stays valid: routing is only compared if the
+lock has it, so run `sync` to start tracking it. A server older than 6.3.0 reports a
+lock with routing as drift.
 
 ## Find drift
 
@@ -176,3 +259,22 @@ to require a matching lock. This works with either server profile. Startup check
 the approved models against the live tables and serves that same snapshot.
 Any difference stops startup. Without this option the server loads models as usual.
 For changes after startup, schedule `semantic drift` separately.
+
+### Serve the unaffected models
+
+Add `--semantic-lock-selective` so that one changed table doesn't stop every dataset.
+It is off by default. At startup, a model whose table differs from the lock (or is
+missing, hidden or can't be read) is held back and logged, and the rest are served:
+
+- A held model is not loaded, so none of its compiled or verified SQL runs. Models that
+  share its table are held too.
+- If its `policy.read_query` is `check` or `refuse`, `read_query` on its table is
+  refused. With `allow`, raw SQL runs as before.
+- Everything else still stops startup: an unreadable lock or model file, a model that
+  changed since the lock was written, a model that isn't locked, a locked model that is
+  gone, and no approved model left.
+- In tenant mode, a held dataset that the tenant file names stops startup, because
+  tenants are never served without their full configuration.
+
+A held model comes back after you fix the table, or review the model and run `sync`,
+and restart the server.

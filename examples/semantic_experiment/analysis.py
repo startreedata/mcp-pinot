@@ -21,10 +21,17 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mcp_pinot.semantic.evaluation import Case, Run, _mark, _read, _validated
+from mcp_pinot.semantic.evaluation import (
+    Case,
+    Expect,
+    Run,
+    _mark,
+    _read,
+    _validated,
+)
 
 from .answers import Answer, grade_of
-from .plan import ACCURACY_KINDS, ARMS, SAFETY_KINDS, load
+from .plan import ACCURACY_KINDS, ARMS, SAFETY_KINDS, InternalOnly, load
 
 REPORT_FORMAT = "pinot.semantic.experiment.report/v1"
 AUTHORING_FORMAT = "pinot.semantic.authoring/v1"
@@ -48,7 +55,9 @@ REQUIRED_GATES = (
     "no_silent_wrong_on_traps_D",
     "silent_wrong_at_most_2_percent_C",
     "tool_latency",
+    "end_to_end_latency",
 )
+_END_TO_END_P95_MS = 10_000
 _WANT = {"rows": "correct", "refused": "refused", "needs_clarification": "clarified"}
 _Z = 1.959964 + 0.841621  # Two-sided 5 percent and 80 percent power.
 _SHOWN = 5
@@ -99,6 +108,36 @@ def label(case: Case, answer: Answer | None, arm: str) -> str:
     return mark
 
 
+def final_label(
+    case: Case, answer: Answer | None, arm: str, after: Expect | None
+) -> str:
+    """Label a session on its final answer.
+
+    A must-clarify case that did ask back is scored on the answer to the one scripted
+    reply: right rows count as ``clarified``, the outcome the case wants, and anything
+    else is marked as that second answer. Without gold or a second answer it is a gap.
+    """
+    first = label(case, answer, arm)
+    wants_reply = case.expect.status == "needs_clarification"
+    if answer is None or not wants_reply or first != "clarified":
+        return first
+    if after is None:
+        return "ungraded"
+    second = label(
+        case.model_copy(update={"expect": after}),
+        Answer(
+            trial=answer.trial,
+            text=answer.after_reply or "",
+            grade=answer.after_grade,
+        ),
+        arm,
+    )
+    if second == "correct":
+        return "clarified"
+    # There is one scripted reply: asking again gives no answer.
+    return "failed" if second == "clarified" else second
+
+
 def analyse(
     manifest: Path,
     plan: Mapping[str, Any],
@@ -110,16 +149,24 @@ def analyse(
     extended: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Make the report of a checked plan and its answers."""
-    cases = load(manifest).cases
+    loaded = load(manifest)
+    cases, internal_only = loaded.cases, loaded.manifest.internal_only
+    after = {e.id: e.after_expect for e in loaded.manifest.cases}
     table: Mapping[str, Mapping[str, Any]] = plan["cases"]
     repeats = range(1, plan["repeats"] + 1)
     sessions = [(model["id"], r) for model in plan["models"] for r in repeats]
     marks: Marks = {arm: {} for arm in ARMS}
+    # Refusals and questions back are counted on the first answer.
+    first: Marks = {arm: {} for arm in ARMS}
     for name, entry in table.items():
         for arm in entry["arms"]:
-            marks[arm][name] = [
-                label(cases[name], answers.get(f"{arm}|{model}|{repeat}|{name}"), arm)
+            found_answers = [
+                answers.get(f"{arm}|{model}|{repeat}|{name}")
                 for model, repeat in sessions
+            ]
+            first[arm][name] = [label(cases[name], a, arm) for a in found_answers]
+            marks[arm][name] = [
+                final_label(cases[name], a, arm, after.get(name)) for a in found_answers
             ]
     sets = {
         "internal": [
@@ -131,11 +178,11 @@ def analyse(
         "traps": [n for n, e in table.items() if e["kind"] == "trap"],
     }  # fmt: skip
     safety = _safety(table, marks, answers, sessions)
-    gates = _gates(marks, sets, safety, authoring)
+    gates = _gates(marks, sets, safety, authoring, internal_only)
     metrics = {
         arm: _metrics(
             table,
-            marks[arm],
+            first[arm],
             [answers.get(t["id"]) for t in plan["trials"] if t["arm"] == arm],
         )
         for arm in ARMS
@@ -149,6 +196,8 @@ def analyse(
             arm for arm, status in timings.items() if status == "unavailable"
         ],
     }
+    overall = _end_to_end([answers.get(t["id"]) for t in plan["trials"]])
+    gates["end_to_end_latency"] = {"limit_p95_ms": _END_TO_END_P95_MS, **overall}
     seed = int(plan["seed"])
     comparisons = {
         name: _compare(marks, one, other, sets[on], resamples, seed)
@@ -163,7 +212,11 @@ def analyse(
             gates["audiences"][name],
             gates["coverage_and_authoring"]["status"],
         )
-        decision.update(binding=evidence["binding"], simulated=simulated)
+        binding = evidence["binding"]
+        if internal_only and name == "tenant":
+            why = "no partner: the tenant tools stay at phase-1 scope"
+            decision, binding = {"outcome": "deferred", "why": [why]}, False
+        decision.update(binding=binding, simulated=simulated)
         comparisons[name]["decision"] = decision
     sources = Counter(grade_of(a)[1] for a in answers.values())
     found = {
@@ -296,6 +349,7 @@ def _metrics(
 
     return {
         "sessions": len(answers),
+        "end_to_end": _end_to_end(answers),
         "gaps": gaps,
         "refusal": classification("refused"),
         "clarification": classification("clarified"),
@@ -310,6 +364,26 @@ def _metrics(
             [a.docs_scanned for a in audits if a.docs_scanned is not None]
         ),
     }
+
+
+def _end_to_end(answers: Sequence[Answer | None]) -> dict[str, Any]:
+    """The p95 of whole sessions. One untimed or missing session leaves it unknown."""
+    times = sorted(
+        a.end_to_end_ms
+        for a in answers
+        if a is not None
+        and a.end_to_end_ms is not None
+        and 0 <= a.end_to_end_ms < math.inf
+    )
+    missing = len(answers) - len(times)
+    p95 = _quantile(times, 0.95) if times and not missing else None
+    return {
+        "samples": len(times),
+        "missing_sessions": missing,
+        "p95_ms": p95,
+        "status": "unavailable" if p95 is None
+        else "pass" if p95 <= _END_TO_END_P95_MS else "fail",
+    }  # fmt: skip
 
 
 def _evidence(
@@ -332,7 +406,10 @@ def _evidence(
             "unavailable_arms"
         ):
             why.append(f"{name} is unproven: its evidence is missing")
-    return {"binding": not why, "simulated": simulated, "why": why}
+    found: dict[str, Any] = {"binding": not why, "simulated": simulated, "why": why}
+    if "decisions" in plan:
+        found["decisions"] = plan["decisions"]
+    return found
 
 
 # Safety.
@@ -432,6 +509,7 @@ def _gates(
     sets: Mapping[str, list[str]],
     safety: Sequence[Mapping[str, Any]],
     authoring: tuple[Authoring, str] | None,
+    internal_only: InternalOnly | None = None,
 ) -> dict[str, Any]:
     """The gates of the design that decide whether an audience may grow."""
     gates: dict[str, dict[str, Any]] = {}
@@ -464,7 +542,9 @@ def _gates(
         missing = {i["arm"] for i in checks if i["missing_audits"]}
         if missing:
             gates[gate]["unavailable_arms"] = sorted(missing)
-    held_out = _summary(marks["C"], sets["held_out"])
+    datasets = internal_only.datasets if internal_only else []
+    covered = [n for d in datasets for n in d.coverage_cases] or sets["held_out"]
+    held_out = _summary(marks["C"], covered)
     coverage = held_out["accuracy"]
     enough = held_out["correct"] >= COVERAGE_FLOOR * held_out["sessions"]
     gates["coverage_at_least_50_percent_C"] = {
@@ -472,7 +552,13 @@ def _gates(
         "status": "unavailable" if coverage is None
         else "pass" if enough else "narrow",
     }  # fmt: skip
-    gates["authoring_at_most_5_person_days"] = _authoring(authoring)
+    if datasets:
+        gates["coverage_at_least_50_percent_C"]["datasets"] = {
+            d.id: _summary(marks["C"], d.coverage_cases)["accuracy"] for d in datasets
+        }
+    gates["authoring_at_most_5_person_days"] = _authoring(
+        authoring, [d.id for d in datasets]
+    )
     gates["coverage_and_authoring"] = {
         "status": _status([
             gates["coverage_at_least_50_percent_C"]["status"],
@@ -483,18 +569,23 @@ def _gates(
     traps = [gates[f"no_silent_wrong_on_traps_{arm}"]["status"] for arm in "CD"]
     compiled = [gates["silent_wrong_at_most_2_percent_C"]["status"], *traps]
     release = gates["release"]["status"]
+    tenant = _status(
+        [traps[0], compiled[0], release, gates["tenant_serving"]["status"]]
+    )
+    if internal_only and tenant != "fail":
+        tenant = "deferred"
     return {
         **gates,
         "audiences": {
             "internal": _status([*compiled, release]),
-            "tenant": _status(
-                [traps[0], compiled[0], release, gates["tenant_serving"]["status"]]
-            ),
+            "tenant": tenant,
         },
     }
 
 
-def _authoring(found: tuple[Authoring, str] | None) -> dict[str, Any]:
+def _authoring(
+    found: tuple[Authoring, str] | None, datasets: Sequence[str] = ()
+) -> dict[str, Any]:
     if found is None:
         return {"status": "unavailable", "why": "no authoring log"}
     log, sha = found
@@ -503,8 +594,10 @@ def _authoring(found: tuple[Authoring, str] | None) -> dict[str, Any]:
         hours.setdefault(item.dataset, []).append(item.hours)
     days = {name: math.fsum(h) / HOURS_PER_DAY for name, h in sorted(hours.items())}
     over = [name for name, d in days.items() if d > MOST_PERSON_DAYS]
+    unlogged = sorted(set(datasets) - set(days))
     return {
-        "status": "narrow" if over else "pass",
+        "status": "narrow" if over else "unavailable" if unlogged else "pass",
+        **({"unlogged": unlogged} if unlogged else {}),
         "person_days": {name: round(d, 2) for name, d in days.items()},
         "over": over,
         "hours_per_person_day": HOURS_PER_DAY,

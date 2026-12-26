@@ -32,6 +32,7 @@ from .plan import (
     MANIFEST_FORMAT,
     SAFETY_KINDS,
     ModelSpec,
+    TenantScope,
     _Frozen,
     split_digest,
     validate_manifest,
@@ -61,6 +62,7 @@ class PartnerInput(_Frozen):
     development: list[str] = Field(default_factory=list)
     held_out: list[str] = Field(min_length=1)
     frozen_on: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    scopes: dict[str, TenantScope] = Field(default_factory=dict)
 
 
 def _sha(path: Path) -> str:
@@ -110,6 +112,14 @@ def _entries(
             "kind": kind,
             "source": item.get("source") or "unspecified",
         }
+        if outcome == "clarify":
+            reply, after = item.get("clarification_reply"), item.get("after_reply")
+            gold = after.get("expect") if isinstance(after, dict) else None
+            if isinstance(reply, str) and reply and isinstance(gold, dict):
+                entry["clarification_reply"] = reply
+                entry["after_expect"] = gold
+            else:
+                found.append(f"{name}: needs clarification_reply and after_reply")
         if isinstance(question, str) and question:
             entry["question"] = question
         if isinstance(item.get("scope"), str):
@@ -151,6 +161,7 @@ def _partner(spec: Path, output: Path) -> dict[str, Any]:
         "held_out": given.held_out,
         "split_sha256": split_digest(given.development, given.held_out),
         "frozen_on": given.frozen_on,
+        "scopes": given.scopes,
     }
 
 

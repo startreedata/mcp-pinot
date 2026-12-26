@@ -686,6 +686,34 @@ def test_of_several_errors_the_first_that_says_something_counts(codes, reason):
     assert ", ".join(map(str, codes)) in said["message"]
 
 
+CAP = {
+    "errorCode": 503,
+    "message": (
+        "Serialized query response size 144352 exceeds threshold 10000 "
+        "for requestId 1000 from broker Broker_broker.test_8099"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("others", "reason", "retry"),
+    [
+        ([], "RESOURCE_LIMIT_REACHED", "fix_request"),
+        ([{"errorCode": 503}], "BROKER_UNAVAILABLE", "retry_later"),
+        ([{"errorCode": 425}], "BROKER_UNAVAILABLE", "retry_later"),
+        ([{**CAP, "errorCode": 427}], "BROKER_UNAVAILABLE", "retry_later"),
+    ],
+)
+def test_a_response_over_its_cap_is_a_resource_limit(others, reason, retry):
+    pinot, service = start()
+    spoil(pinot, MAIN, answer(exceptions=[CAP, CAP, *others], partialResult=True))
+    reply = ask(service, **BY_PLATFORM)
+    said = reply["incomplete"]
+    assert (said["code"], said["retry"]) == (reason, retry)
+    assert not reply.get("rows")
+    assert "144352" not in reply.text
+
+
 def test_a_time_zone_that_pinot_does_not_know_can_be_changed():
     pinot, service = start()
     said = "Caught exception: datetrunc: Timezone Asia/Tokyo not supported"
@@ -833,7 +861,7 @@ def test_servers_that_did_not_answer_are_no_limit():
 # Errors in the checks before the main query.
 
 # A sketch has 4096 registers of 5 bits, six in each 32-bit word, and some headers.
-HLL_BYTES = math.ceil(4096 / 6) * 4 + 68
+HLL_BYTES = math.ceil(4096 / 6) * 4 + 96
 # A question that needs every check. By the number of values in its keys, the groups
 # could take too much memory, but they don't.
 PAIRS = {(row["city"], row["level"]) for row in GERMAN}
@@ -1151,8 +1179,8 @@ def test_far_too_many_groups_are_refused_without_the_main_query(dry_run):
     assert 'SUM("amount")' not in "".join(query.sql for query in pinot.queries)
 
 
-# A t-digest has 210 centroids of 16 bytes, and room for 1050 new values of 20 bytes.
-TDIGEST_BYTES = 16 * 210 + 20 * 1050
+# The estimate for one retained t-digest of compression 100, after merging.
+TDIGEST_BYTES = 512 * 100
 
 
 @pytest.mark.parametrize(
@@ -1295,20 +1323,20 @@ def test_the_groups_of_each_row_are_only_counted_if_it_matters(room, name, statu
 
 @pytest.mark.parametrize(
     ("room", "status", "probes"),
-    [(16_384, "refused", 0), (32_768, "planned", 1), (44_000, "planned", 0)],
+    [(16_384, "refused", 0), (32_768, "planned", 1), (44_280, "planned", 0)],
 )
 def test_sketches_and_exact_counts_share_the_memory_limit(room, status, probes):
     names = ["active_users", "known_users"]
     reply, looks = ask_for_users_by_city(room, names, tags=1.2)
     assert (reply["status"], looks) == (status, probes)
     if probes:
-        # Ten sketches of 2,800 bytes and 120 memberships of 16 bytes each.
-        assert reply["plan"]["memory"] == "up to 29.2 KB of 32 KB allowed"
+        # Ten sketches of 2,828 bytes and 120 memberships of 16 bytes each.
+        assert reply["plan"]["memory"] == "up to 29.5 KB of 32 KB allowed"
 
 
 # What ten cities take: their digests, and next to these the users, if each event is in
 # two of the cities, and if it could be in all of them.
-DIGESTS, SOME_USERS, ALL_USERS = 10 * 24_360, 16 * 200, 16 * 1000
+DIGESTS, SOME_USERS, ALL_USERS = 10 * TDIGEST_BYTES, 16 * 200, 16 * 1000
 
 
 @pytest.mark.parametrize(

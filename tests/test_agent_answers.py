@@ -234,13 +234,42 @@ def test_governed_sql_withholds_rows_when_pinot_reports_loss(change):
     pinot = events_pinot()
 
     def tamper(sql, payload):
-        if not sql.startswith("EXPLAIN"):
+        # Only the answer query, not the EXPLAIN or the probe of the groups.
+        if not sql.startswith("EXPLAIN") and "COUNT(*)\nFROM" not in sql:
             payload.update(change)
 
     pinot.tamper = tamper
     answer, sent = from_native(pinot)
     assert sent and answer["executed"]
     assert answer["status"] == "incomplete" and has_no_rows(answer)
+
+
+@pytest.mark.parametrize(
+    ("message", "code"),
+    [
+        (
+            "Serialized query response size 144352 exceeds threshold 10000 "
+            "for requestId 1000 from broker Broker_broker.test_8099",
+            "RESOURCE_LIMIT_REACHED",
+        ),
+        ("No broker is available, token=hunter2", "BROKER_EXCEPTION"),
+    ],
+)
+def test_governed_sql_tells_a_response_cap_from_other_503s(message, code):
+    pinot = events_pinot()
+
+    def tamper(sql, payload):
+        if not sql.startswith("EXPLAIN") and "COUNT(*)\nFROM" not in sql:
+            payload["exceptions"] = [{"errorCode": 503, "message": message}] * 2
+            payload["partialResult"] = True
+
+    pinot.tamper = tamper
+    answer, sent = from_native(pinot)
+    assert sent and answer["executed"]
+    assert answer["status"] == "incomplete" and has_no_rows(answer)
+    assert answer["reasons"][0]["code"] == code
+    shown = json.dumps(answer) + render_answer(answer)
+    assert "144352" not in shown and "hunter2" not in shown
 
 
 @pytest.mark.parametrize("distinct", ["COUNT(DISTINCT city)", "DISTINCTCOUNT(city)"])
@@ -634,7 +663,8 @@ def test_governed_sql_counts_only_probes_if_connection_failed(transport, failure
     answer, _ = ask(GOOD, error)
     assert not answer["executed"] and "cost" not in answer
     after_probe, _ = ask(GROUPS, error)
-    assert after_probe["executed"] and after_probe["cost"]["queries"] == 1
+    # The EXPLAIN and the probe of the groups.
+    assert after_probe["executed"] and after_probe["cost"]["queries"] == 2
     assert after_probe["cost"]["answer_query_sent"] is False
 
 

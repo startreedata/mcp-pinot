@@ -29,7 +29,9 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -67,6 +69,10 @@ _ENV = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
 # Claims that say who signed a token or for whom, never which tenant it is.
 _RESERVED_CLAIMS = {"iss", "sub", "aud", "exp", "iat", "nbf", "jti", "scope", "scp"}
 _MOST_TENANTS, _MOST_BINDINGS = 10_000, 100_000
+# Every route adds queries to the proof, which must finish within its lifetime.
+_MOST_ROUTES = 16
+# One spelling per broker: lower case, an explicit port, and no path or login.
+_ENDPOINT = re.compile(r"https?://[a-z0-9_-]+(?:\.[a-z0-9_-]+)*:([1-9][0-9]{0,4})")
 PROOF_SECONDS = 600
 _PROOF_TIMEOUT_MS = 10_000
 # What the broker never answers for a tenant: only its row filter decides.
@@ -392,6 +398,34 @@ class Metadata(Broker, Protocol):
 
 # Builds the broker client of a tenant, with or without its URL parameters.
 type Connect = Callable[[Tenant, Mapping[str, str]], Broker]
+# The same, for one of the pinned broker endpoints.
+type ConnectRoute = Callable[[str, Tenant, Mapping[str, str]], Broker]
+
+
+class _Rotation:
+    """Take turns over the routes of one tenant. A failed statement isn't retried."""
+
+    def __init__(self, brokers: Sequence[Broker]) -> None:
+        self.brokers = tuple(brokers)
+        self._turn = itertools.count()
+
+    def run_generated_query(
+        self,
+        sql: str,
+        *,
+        table: str,
+        options: Sequence[str],
+        timeout_ms: int,
+        request_id: str,
+    ) -> NativeQueryResult:
+        broker = self.brokers[next(self._turn) % len(self.brokers)]
+        return broker.run_generated_query(
+            sql,
+            table=table,
+            options=options,
+            timeout_ms=timeout_ms,
+            request_id=request_id,
+        )
 
 
 def rls_applied(native: object) -> bool:
@@ -687,8 +721,13 @@ class Tenancy:
         windows: Mapping[str, proof.Window],
         interval: float = PROOF_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        routes: Mapping[str, Connect] | None = None,
     ) -> None:
-        """Hold a checked configuration. ``load_tenancy`` checks it."""
+        """Hold a checked configuration. ``load_tenancy`` checks it.
+
+        ``routes`` are the pinned broker endpoints, each with its own ``connect``.
+        Without them, ``connect`` reaches the one direct broker.
+        """
         self.tenants = dict(tenants)
         self.columns = dict(columns)
         self.bindings = tuple(bindings)
@@ -697,7 +736,8 @@ class Tenancy:
         self.min_version = min_version
         self.audit = audit
         self.metadata = metadata
-        self.connect = connect
+        # An empty name is the one configured broker.
+        self.routes = dict(routes) if routes else {"": connect}
         self.versions = versions
         self.windows = windows
         self.guard = Guard(self, interval=interval, clock=clock)
@@ -739,10 +779,14 @@ class Tenancy:
         with self._lock:
             if tenant not in self._clients:
                 spec = self.tenants[tenant]
+                brokers = [
+                    connect(spec, self._parameters(spec))
+                    for connect in self.routes.values()
+                ]
                 self._clients[tenant] = TenantPinot(
                     spec,
                     self._columns_of(spec),
-                    self.connect(spec, self._parameters(spec)),
+                    brokers[0] if len(brokers) == 1 else _Rotation(brokers),
                     self.metadata,
                     self.guard,
                 )
@@ -784,8 +828,12 @@ class Tenancy:
                 column.table, definition, column.column, column.type
             )
             windows[dataset] = window
-            for one, other in ((first, second), (second, first)):
-                failures += self._prove_canary(column, window, one, other)
+            # One failing route fails the proof, so no request can rotate onto it.
+            for route, connect in self.routes.items():
+                for one, other in ((first, second), (second, first)):
+                    failures += self._prove_canary(
+                        column, window, one, other, route, connect
+                    )
         if failures:
             return Report("failed", failures=tuple(failures), versions=versions)
         passed = set(self.canaries)
@@ -798,9 +846,12 @@ class Tenancy:
                 continue
             problems = []
             for name in sorted(tenant.datasets):
-                problem = self._own_count(self.columns[name], windows[name], tenant)
-                if problem:
-                    problems.append(problem)
+                for route, connect in self.routes.items():
+                    problem = self._own_count(
+                        self.columns[name], windows[name], tenant, route, connect
+                    )
+                    if problem:
+                        problems.append(problem)
             if problems:
                 failures += problems
             else:
@@ -819,7 +870,8 @@ class Tenancy:
         except Exception as error:
             failures.append(f"Pinot's version can't be read: {type(error).__name__}")
             return {}
-        for role in ("controller", "broker"):
+        brokers = [f"broker {route}" if route else "broker" for route in self.routes]
+        for role in ("controller", *brokers):
             seen = proof.version(found.get(role))
             if seen is None:
                 failures.append(f"the {role} doesn't say its version")
@@ -829,11 +881,17 @@ class Tenancy:
         return found
 
     def _prove_canary(
-        self, column: TenantColumn, window: str, one: Tenant, other: Tenant
+        self,
+        column: TenantColumn,
+        window: str,
+        one: Tenant,
+        other: Tenant,
+        route: str,
+        connect: Connect,
     ) -> list[str]:
-        """Prove the broker's filter with one canary, and the other one's rows."""
-        place = f"{column.dataset} as canary {one.name}"
-        broker = self.connect(one, self._parameters(one))
+        """Prove one route's filter with one canary, and the other one's rows."""
+        place = f"{column.dataset} as canary {one.name}{_via(route)}"
+        broker = connect(one, self._parameters(one))
         table = column.table
         count = _count_sql(table, window)
         failures: list[str] = []
@@ -862,7 +920,7 @@ class Tenancy:
         ):
             failures.append(f"{place}: the rows of {other.name} can be seen")
         if column.parameter:
-            bare = self.connect(one, {})
+            bare = connect(one, {})
             if not _missing_parameter(bare, f"{count} LIMIT 1", table):
                 failures.append(
                     f"{place}: missing parameter rejection was not confirmed"
@@ -872,21 +930,32 @@ class Tenancy:
             failures.append(f"{place}: a SET statement isn't refused")
         return failures
 
-    def _own_count(self, column: TenantColumn, window: str, tenant: Tenant) -> str:
-        """Check that a tenant's credential sees exactly its own rows."""
+    def _own_count(
+        self,
+        column: TenantColumn,
+        window: str,
+        tenant: Tenant,
+        route: str,
+        connect: Connect,
+    ) -> str:
+        """Check that a tenant's credential sees exactly its own rows on a route."""
         table = column.table
         count = _count_sql(table, window)
-        broker = self.connect(tenant, self._parameters(tenant))
+        broker = connect(tenant, self._parameters(tenant))
         own = _ask(broker, f"{count} LIMIT 1", table)
         predicate = column.predicate(tenant.value)
         internal = _ask(self.metadata, f"{count} AND {predicate} LIMIT 1", table)
         expected = proof.count(internal)
         if not rls_applied(own) or expected is None or proof.count(own) != expected:
             return (
-                f"{column.dataset} as {tenant.name}: its credential doesn't see "
-                "exactly its own rows"
+                f"{column.dataset} as {tenant.name}{_via(route)}: its credential "
+                "doesn't see exactly its own rows"
             )
         return ""
+
+
+def _via(route: str) -> str:
+    return f" via {route}" if route else ""
 
 
 def _count_sql(table: str, window: str) -> str:
@@ -974,12 +1043,14 @@ def load_tenancy(
     environ: Mapping[str, str] = os.environ,
     interval: float = PROOF_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    connect_route: ConnectRoute | None = None,
 ) -> Tenancy:
     """Read and check the server-owned tenant configuration.
 
     ``models`` are the approved models and ``issuers`` the OAuth issuers whose
     tokens the server verifies. ``connect`` and ``versions`` default to the real
     broker and controller of ``internal``, which must then be a ``PinotClient``.
+    With ``broker.endpoints``, ``connect_route`` takes the place of ``connect``.
     """
     try:
         content = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
@@ -993,7 +1064,10 @@ def load_tenancy(
     if content.get("format") != FORMAT:
         raise TenantError(f"format: write {FORMAT}.")
     broker = content.get("broker")
-    _only(broker, {"min_version", "distribution", "version_file"}, "broker")
+    _only(
+        broker, {"min_version", "distribution", "version_file", "endpoints"}, "broker"
+    )
+    endpoints = _endpoints(broker["endpoints"]) if "endpoints" in broker else ()
     distribution = broker.get("distribution", "pinot")
     if not isinstance(distribution, str) or distribution not in proof.FLOORS:
         raise TenantError("broker.distribution: choose pinot or startree.")
@@ -1019,7 +1093,11 @@ def load_tenancy(
     except ValueError as error:
         raise TenantError(f"proof.windows: {error}") from None
     audit = _audit(content.get("audit"), environ)
-    if connect is None or versions is None:
+    if endpoints and connect is not None and connect_route is None:
+        raise TenantError("broker.endpoints: a single connect can't reach each one.")
+    if connect_route is not None and not endpoints:
+        raise TenantError("broker.endpoints: pin the endpoints that routes connect to.")
+    if (connect is None and connect_route is None) or versions is None:
         if not isinstance(internal, PinotClient):
             raise TenantError("Tenant mode needs the server's Pinot client.")
         server = internal
@@ -1031,7 +1109,30 @@ def load_tenancy(
             config = _tenant_config(server, tenant, tables_of(tenant), environ)
             return PinotClient(config, broker_parameters=parameters)
 
-        connect = connect or build
+        def build_route(
+            endpoint: str, tenant: Tenant, parameters: Mapping[str, str]
+        ) -> Broker:
+            scheme, address = endpoint.split("://")
+            host, port = address.rsplit(":", 1)
+            config = replace(
+                _tenant_config(server, tenant, tables_of(tenant), environ),
+                broker_scheme=scheme,
+                broker_host=host,
+                broker_port=int(port),
+            )
+            return PinotClient(config, broker_parameters=parameters)
+
+        # The server's own counts are the reference, so they need a proved broker.
+        own = proof.configured_endpoint(server.config)
+        if endpoints and own not in endpoints:
+            raise TenantError(
+                "broker.endpoints: include the server's configured broker, which "
+                "answers the reference counts."
+            )
+        if endpoints:
+            connect_route = connect_route or build_route
+        else:
+            connect = connect or build
         if versions is None:
             source = broker.get("version_file")
             if not isinstance(source, str) or not source.strip():
@@ -1039,9 +1140,16 @@ def load_tenancy(
             inventory = Path(source).expanduser()
 
             def versions() -> dict[str, str]:
-                return proof.read_versions(server.config, distribution, inventory)
+                return proof.read_versions(
+                    server.config, distribution, inventory, endpoints
+                )
 
         _check_credentials(server, tenants, build)
+    routes: dict[str, Connect] = {}
+    if connect_route is not None:
+        routes = {name: partial(connect_route, name) for name in endpoints}
+        connect = routes[endpoints[0]]
+    assert connect is not None  # noqa: S101 - one of the two was set above.
     return Tenancy(
         tenants,
         columns,
@@ -1055,7 +1163,24 @@ def load_tenancy(
         windows=windows,
         interval=interval,
         clock=clock,
+        routes=routes,
     )
+
+
+def _endpoints(content: Any) -> tuple[str, ...]:
+    """Check the pinned broker endpoints. That each is one broker is the operator's."""
+    if not isinstance(content, list) or not 0 < len(content) <= _MOST_ROUTES:
+        raise TenantError(f"broker.endpoints: list 1 to {_MOST_ROUTES} direct brokers.")
+    for item in content:
+        match = _ENDPOINT.fullmatch(item) if isinstance(item, str) else None
+        if match is None or int(match[1]) > 65535:
+            raise TenantError(
+                "broker.endpoints: write each as scheme://host:port in lower case, "
+                "with no path or login."
+            )
+    if len(set(content)) != len(content):
+        raise TenantError("broker.endpoints: list each broker once.")
+    return tuple(content)
 
 
 def _check_credentials(

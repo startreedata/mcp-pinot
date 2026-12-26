@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Models can set column permissions and restrict value lookups. Agent grants
+  can set a sensitivity ceiling.
+- The experiment runner can call a local model, record tool use and grade
+  follow-up answers. It keeps simulated runs separate from measured results.
+- Tenant mode can verify several pinned broker endpoints. Model owners can
+  opt into selective startup checks and require replay of verified queries.
+
 ### Fixed
+- Exact distinct counts stay in cost class C even with an indexed filter.
+  Governed SQL checks group and aggregate memory budgets before dispatch.
+- Upsert coverage excludes replaced rows. The agent profile refuses grouping
+  by multi-value dimensions to avoid counting the same row multiple times.
 - Semantic validation now warns when a missing `INT` can outrank a real `LONG`
   in `GREATEST`, even if the query excludes missing values of the `LONG` column.
 

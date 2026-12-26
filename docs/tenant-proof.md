@@ -1,10 +1,47 @@
 # Tenant proof
 
-[Tenant mode](tenant-mode.md) supports one direct broker per server. Configure a
-stable URL for that broker and use the same route for tenant traffic and proof
-queries. A load balancer, a pool of brokers or an alias that rotates across
-instances cannot establish which broker answered. Leave tenant mode off for
-those routes.
+[Tenant mode](tenant-mode.md) sends tenant traffic only to direct brokers that it
+can prove one by one: the configured broker, or a [pinned list](#pin-several-brokers)
+of them. A load balancer or an alias that rotates across instances cannot
+establish which broker answered. Leave tenant mode off for those routes.
+
+## Pin several brokers
+
+To use more than one broker, list each one's stable URL in `broker.endpoints`:
+
+```json
+"broker": {
+  "distribution": "startree",
+  "min_version": "0.20.0",
+  "version_file": "/run/psm/versions.json",
+  "endpoints": [
+    "https://broker-0.example:8099",
+    "https://broker-1.example:8099"
+  ]
+}
+```
+
+The routing contract is:
+
+- **You attest** that each URL always reaches the same single broker, and that
+  all of them serve the cluster of the configured controller. The server cannot
+  tell a direct address from a load balancer's by looking at it, so check this
+  against your deployment, not only the DNS name.
+- Write 1 to 16 distinct URLs as `scheme://host:port` in lower case, with no
+  path or login. The server's own `PINOT_BROKER_URL` must be one of them,
+  because it answers the reference counts of the proof.
+- The inventory's `brokers` keys must be exactly this list. An added, removed or
+  renamed broker fails the next proof. Change the list and restart.
+- Every check below runs on every URL, and every broker must meet the version
+  floor. One failed canary or version turns all tenants off. A tenant whose own
+  count fails on any broker at startup stays off.
+- Tenant statements take turns over the list. A failed statement is not retried
+  on another broker. A broker that is down fails its share of requests, and
+  fails the next proof.
+
+Each broker adds the proof's queries, so all of them must finish within the
+proof's lifetime. Without `endpoints`, the server uses only the configured
+broker.
 
 ## Choose the release and proof window
 
@@ -47,7 +84,8 @@ the configured type.
 The deployment operator supplies a read-only JSON file. The deployment must
 provide the adapter that writes it. The adapter reads live inventory for the
 controller and **every** broker serving this process, verifies that exactly
-one broker serves the configured route, and atomically replaces the file.
+one broker serves the configured route (or each pinned URL), and atomically
+replaces the file.
 Refresh more frequently than once a minute. Do not refresh the timestamp
 unless both observations succeeded.
 
@@ -77,8 +115,9 @@ version series. If the build mapping is unavailable, withhold the inventory.
 ## What passes
 
 The server checks the inventory at startup and on every refresh. It sends
-uncached counts to the configured broker with the same engine options as
-tenant requests. For each canary, the broker's filtered count must be positive,
+uncached counts to the configured broker, or to each pinned one, with the same
+engine options as tenant requests. The inventory is not read between proofs, so
+a broker change can go unseen until the next refresh, at most ten minutes later. For each canary, the broker's filtered count must be positive,
 complete, and match the internal count with the explicit tenant predicate.
 The tenant count relies on the broker policy alone. A count restricted to the
 other canary must return zero. Every other tenant's own count is checked at

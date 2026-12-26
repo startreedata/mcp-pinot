@@ -804,6 +804,7 @@ def test_an_order_is_read_from_the_sql() -> None:
 
 def configure(monkeypatch: pytest.MonkeyPatch, **values: object) -> None:
     names = (*PATH_VARIABLES, ENVIRONMENT_VARIABLE, TARGET_VARIABLE, APPROVED_VARIABLE)
+    names = (*names, "SEMANTIC_VERIFIED_CASES")
     for name in names:
         monkeypatch.delenv(name, raising=False)
     for name, value in values.items():
@@ -916,13 +917,95 @@ def test_scheduled_drift_of_paths_alone_compares_the_files(
     assert report["environment"] is None
 
 
+@pytest.mark.parametrize(
+    ("status", "said", "code"),
+    [("complete", "passed", PASSED), ("refused", "failed", FOUND)],
+)
+def test_replay_tells_only_how_it_went(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    lock: Path,
+    pinot: FakePinot,
+    status: str,
+    said: str,
+    code: int,
+) -> None:
+    expect = (
+        {"status": status, "fields": {"status": status}}
+        if status == "complete"
+        else {"status": status, "reasons": ["NOT_FOUND_OR_NOT_PERMITTED"]}
+    )
+    case = {
+        "id": "secret-case",
+        "description": "All events",
+        "tool": "query_metrics",
+        "arguments": {"dataset": "events", "metrics": ["event_count"], "time": WEEK},
+        "expect": expect,
+    }
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps({"format": "pinot.semantic.eval/v1", "cases": [case]}), "utf-8"
+    )
+    configure(
+        monkeypatch,
+        SEMANTIC_MODELS_PATH=models,
+        SEMANTIC_LOCK_PATH=lock,
+        SEMANTIC_VERIFIED_CASES=cases,
+        **{ENVIRONMENT_VARIABLE: "staging", TARGET_VARIABLE: TARGET},
+    )
+    found = ops(capsys, "replay", "--within", tmp_path, connect=lambda: pinot)
+    assert found == (code, f"replay: {said}\nexit code {code}\n", "")
+
+
+def test_replay_asks_nothing_of_a_target_that_is_not_validated(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    lock: Path,
+    pinot: FakePinot,
+) -> None:
+    cases = tmp_path / "cases.json"
+    cases.write_text("{}", "utf-8")
+    values = {
+        "SEMANTIC_MODELS_PATH": models,
+        "SEMANTIC_LOCK_PATH": lock,
+        "SEMANTIC_VERIFIED_CASES": cases,
+        ENVIRONMENT_VARIABLE: "staging",
+    }
+    configure(monkeypatch, **values)
+    code, _, err = ops(capsys, "replay", "--within", tmp_path, connect=never)
+    assert code == REFUSED
+    assert TARGET_VARIABLE in err
+    configure(monkeypatch, **values, **{TARGET_VARIABLE: TARGET})
+    pinot.definitions.clear()
+    code, out, _ = ops(capsys, "replay", "--within", tmp_path, connect=lambda: pinot)
+    assert (code, out) == (FOUND, "replay: not_validated\nexit code 1\n")
+    assert pinot.queries == []
+
+
 def test_the_workflow_is_hourly_read_only_and_offline_for_pull_requests() -> None:
     workflow = ROOT / ".github" / "workflows" / "semantic-drift.yml"
     content = yaml.safe_load(workflow.read_text(encoding="utf-8"))
     # YAML reads the key "on" as True.
     triggers = content[True]
     assert {"schedule", "workflow_dispatch", "pull_request"} <= triggers.keys()
-    assert triggers["schedule"] == [{"cron": "17 * * * *"}]
+    # Every hour once, with the nightly one apart.
+    assert triggers["schedule"] == [
+        {"cron": "17 0-1,3-23 * * *"},
+        {"cron": "17 2 * * *"},
+    ]
+    [replayed] = [
+        step
+        for step in content["jobs"]["target"]["steps"]
+        if "semantic_ops.py replay" in step.get("run", "")
+    ]
+    assert "vars.SEMANTIC_VERIFIED_CASES != ''" in replayed["if"]
+    assert "github.event.schedule == '17 2 * * *'" in replayed["if"]
+    assert "always()" not in replayed["if"]
+    assert "replay" not in json.dumps(content["jobs"]["offline"])
     assert triggers["workflow_dispatch"]["inputs"]["approved_only"]["default"] is True
     assert content["env"][APPROVED_VARIABLE] == (
         "${{ github.event_name != 'workflow_dispatch' || inputs.approved_only }}"

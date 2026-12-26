@@ -122,7 +122,7 @@ def _list(
         rows = _count(session, chosen, rules, limit)
         found = [
             row
-            for row in rows
+            for row in _listed(chosen, rows)
             if fold(str(row[0])).startswith(fold(search))
             or (label and with_missing and stored_value(column, row[0]) is None)
         ]
@@ -190,6 +190,8 @@ def _count(
     rules = [*session.near, *bound.default_conditions]
     if wanted:
         rules.append(f"({' OR '.join(wanted)})")
+    if (listed := _approved(chosen)) is not None:
+        rules.append(listed.sql)
     lines = [
         # No column can have a space in its name, so GROUP BY takes it for no other one.
         f'SELECT {name}, COUNT(*) AS "row count"',
@@ -210,6 +212,25 @@ def _count(
     if any(type(count) is not int for _, count in answer.rows):
         raise CheckFailedError(UNREADABLE)
     return answer.rows
+
+
+def _approved(chosen: BoundDimension) -> Condition | None:
+    """Keep to the values in the model if the owner has approved only these."""
+    if chosen.exposure != "enumerated":
+        return None
+    missing = chosen.column.marks_missing
+    return Condition(chosen.column, "in", chosen.values or (), missing=missing)
+
+
+def _listed(
+    chosen: BoundDimension, rows: Sequence[Sequence[Any]]
+) -> Sequence[Sequence[Any]]:
+    """Leave out what a row with several values has next to an approved one."""
+    if chosen.exposure != "enumerated":
+        return rows
+    known = {str(as_json(value)) for value in chosen.values or ()}
+    stored = [(stored_value(chosen.column, row[0]), row) for row in rows]
+    return [row for value, row in stored if value is None or str(value) in known]
 
 
 def _recount(

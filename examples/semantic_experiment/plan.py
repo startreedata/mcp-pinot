@@ -11,19 +11,27 @@ synthetic or unreviewed can still be planned and run locally, but says it isn't 
 """
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
 import random
-from typing import Any, Literal
+import re
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 from mcp_pinot.semantic.evaluation import (
     Case,
     CasesError,
+    Expect,
     _read,
     _validated,
     load_cases,
@@ -56,6 +64,11 @@ BINDING_SOURCES = frozenset({"reviewed", "pulse", "partner"})
 _REFUSALS = {"refused", "needs_clarification"}
 _SHA = r"^[0-9a-f]{64}$"
 _DATE = r"^\d{4}-\d{2}-\d{2}$"
+# A scope that names a tenant's models, such as tenant_alpha. A runner that gets a
+# trial with requires_tenant_scope must refuse any other scope.
+TENANT_SCOPE = r"^tenant_[A-Za-z0-9_-]{1,57}$"
+TENANT_ARMS = frozenset({"C", "T"})
+TenantScope = Annotated[str, StringConstraints(pattern=TENANT_SCOPE)]
 
 
 class _Frozen(BaseModel):
@@ -75,6 +88,17 @@ class Entry(_Frozen):
     question: str | None = Field(default=None, min_length=1, max_length=4000)
     # Which semantic models a session starts with, for the runner.
     scope: str | None = Field(default=None, min_length=1, max_length=64)
+    # For a must-clarify case: the one scripted reply, and the gold of what follows.
+    clarification_reply: str | None = Field(default=None, min_length=1, max_length=4000)
+    after_expect: Expect | None = None
+
+    @model_validator(mode="after")
+    def _second_turn(self) -> "Entry":
+        if (self.clarification_reply is None) != (self.after_expect is None):
+            raise ValueError("clarification_reply and after_expect go together")
+        if self.after_expect is not None and self.after_expect.rows is None:
+            raise ValueError("after_expect needs gold rows")
+        return self
 
 
 def _once(name: str, ids: list[str]) -> None:
@@ -92,6 +116,8 @@ class Partner(_Frozen):
     held_out: list[str] = Field(min_length=1)
     split_sha256: str = Field(pattern=_SHA)
     frozen_on: str = Field(pattern=_DATE)
+    # The tenant each question runs under in C and T.
+    scopes: dict[str, TenantScope] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _split(self) -> "Partner":
@@ -102,6 +128,28 @@ class Partner(_Frozen):
             raise ValueError(f"a question is in both halves: {sorted(both)[:3]}")
         if split_digest(self.development, self.held_out) != self.split_sha256:
             raise ValueError("split_sha256 isn't that of the two halves")
+        if set(self.scopes) - {*self.development, *self.held_out}:
+            raise ValueError("scopes names a question that is in neither half")
+        return self
+
+
+class Dataset(_Frozen):
+    """An internal dataset that coverage and authoring are measured on."""
+
+    id: str = Field(min_length=1, max_length=80)
+    # Answerable golden cases that the model's authors never saw.
+    coverage_cases: list[str] = Field(min_length=1, max_length=500)
+
+
+class InternalOnly(_Frozen):
+    """The no-partner route: decide for internal audiences, defer the tenant one."""
+
+    datasets: list[Dataset] = Field(min_length=2, max_length=2)
+
+    @model_validator(mode="after")
+    def _differ(self) -> "InternalOnly":
+        _once("datasets", [item.id.casefold() for item in self.datasets])
+        _once("coverage_cases", [n for d in self.datasets for n in d.coverage_cases])
         return self
 
 
@@ -132,6 +180,7 @@ class Manifest(_Frozen):
     cases: list[Entry] = Field(min_length=1, max_length=500)
     partner: Partner | None = None
     review: Review | None = None
+    internal_only: InternalOnly | None = None
     # Digests of other frozen inputs, such as the pack each arm sees.
     artifacts: dict[str, str] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list, max_length=20)
@@ -139,6 +188,8 @@ class Manifest(_Frozen):
     @model_validator(mode="after")
     def _models_differ(self) -> "Manifest":
         _once("models", [model.id.casefold() for model in self.models])
+        if self.internal_only and self.partner:
+            raise ValueError("internal_only is the route without a partner")
         return self
 
 
@@ -162,6 +213,34 @@ def digest(value: Any) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def replies_digest(entries: Iterable[Entry]) -> str | None:
+    """The SHA-256 of the scripted replies and their gold, or None without any."""
+    found = {
+        entry.id: {
+            "reply": entry.clarification_reply,
+            "after": entry.after_expect.model_dump(mode="json"),
+        }
+        for entry in entries
+        if entry.after_expect is not None
+    }
+    return digest(found) if found else None
+
+
+def entries_digest(
+    entries: Iterable[Entry], partner_scopes: Mapping[str, str] | None = None
+) -> str:
+    """The SHA-256 of what the manifest says about each case: prompt, kind, scope,
+    source and second turn, and the tenant of each partner question. With the case
+    files' digests, it pins everything a reviewer approves about a session."""
+    rows = sorted((e.model_dump(mode="json") for e in entries), key=lambda e: e["id"])
+    return digest({"cases": rows, "partner_scopes": dict(partner_scopes or {})})
+
+
+def _reviewed_entries(manifest: Manifest) -> str:
+    scopes = manifest.partner.scopes if manifest.partner else None
+    return entries_digest(manifest.cases, scopes)
+
+
 def _cases(base: Path, name: str, want: str) -> dict[str, Case]:
     corpus, found = load_cases(base / name)
     if found != want:
@@ -180,9 +259,19 @@ def _review(base: Path, manifest: Manifest) -> ReviewRecord | None:
     if manifest.partner:
         want["partner_cases_sha256"] = manifest.partner.cases_sha256
         want["split_sha256"] = manifest.partner.split_sha256
+    if replies := replies_digest(manifest.cases):
+        want["replies_sha256"] = replies
+    if manifest.internal_only:
+        want["internal_only_sha256"] = digest(manifest.internal_only.model_dump())
+    # An older record without it still loads; design_gaps keeps it from binding.
+    if "entries_sha256" in record.approves:
+        want["entries_sha256"] = _reviewed_entries(manifest)
     wrong = [k for k, v in want.items() if record.approves.get(k) != v]
     if wrong:
-        raise CasesError([f"the review record doesn't approve this {', '.join(wrong)}"])
+        # The digests of what lives in the manifest itself, for the reviewer.
+        own = ("replies_sha256", "internal_only_sha256", "entries_sha256")
+        named = [f"{k} ({want[k]})" if k in own else k for k in wrong]
+        raise CasesError([f"the review record doesn't approve this {', '.join(named)}"])
     return record
 
 
@@ -218,6 +307,18 @@ def validate_manifest(path: Path, data: bytes) -> Loaded:
     problems = [f"{name} isn't in its case file" for name, c in found.items() if not c]
     counts = Counter(entry.id for entry in manifest.cases)
     problems += [f"{name} is listed twice" for name, n in counts.items() if n > 1]
+    for entry in manifest.cases:
+        case = found.get(entry.id)
+        if entry.after_expect and case and case.expect.status != "needs_clarification":
+            problems.append(f"{entry.id} has a scripted reply but asks for none")
+    if manifest.internal_only:
+        answerable = {e.id for e in manifest.cases if e.kind in ACCURACY_KINDS}
+        problems += [
+            f"coverage case {name} isn't an accuracy case of the manifest"
+            for dataset in manifest.internal_only.datasets
+            for name in dataset.coverage_cases
+            if name not in answerable
+        ]
     if problems:
         raise CasesError(problems)
     return Loaded(
@@ -253,7 +354,9 @@ def design_gaps(loaded: Loaded) -> list[str]:
     gaps = []
     counts: Counter[str] = Counter(entry.kind for entry in manifest.cases)
     for kind, want in KINDS.items():
-        if counts[kind] != want:
+        # Without a partner, the design may enlarge the accuracy cases.
+        larger = manifest.internal_only is not None and kind in ACCURACY_KINDS
+        if counts[kind] != want and not (larger and counts[kind] > want):
             gaps.append(f"{counts[kind]} {kind} cases, the design has {want}")
     families = {model.family.casefold() for model in manifest.models}
     if len(manifest.models) < MIN_MODELS or len(families) < MIN_FAMILIES:
@@ -272,10 +375,34 @@ def design_gaps(loaded: Loaded) -> list[str]:
     ]
     if loaded.review is None:
         gaps.append("no review record approves the gold")
+    elif "entries_sha256" not in loaded.review.approves:
+        gaps.append(
+            "the review record doesn't approve entries_sha256"
+            f" ({_reviewed_entries(manifest)}):"
+            " prompts, kinds and scopes are unreviewed"
+        )
+    unbound = sum(
+        entry.kind == "identity" and not re.fullmatch(TENANT_SCOPE, entry.scope or "")
+        for entry in manifest.cases
+    )
+    if manifest.partner:
+        unbound += len(set(manifest.partner.held_out) - set(manifest.partner.scopes))
+    if unbound:
+        gaps.append(f"{unbound} cases that C and T run have no tenant scope")
+    unscripted = sum(
+        entry.after_expect is None
+        and loaded.cases[entry.id].expect.status == "needs_clarification"
+        for entry in manifest.cases
+    )
+    if unscripted:
+        gaps.append(
+            f"{unscripted} must-clarify cases have no scripted reply and gold for"
+            " the answer after it"
+        )
     partner = manifest.partner
-    if partner is None:
+    if partner is None and manifest.internal_only is None:
         gaps.append("no partner set: the tenant decision is deferred")
-    else:
+    elif partner is not None:
         split = len(partner.development) + len(partner.held_out)
         if split < MIN_PARTNER:
             gaps.append(f"{split} partner questions, the design has at least 100")
@@ -339,6 +466,10 @@ def build(
         }
         for name in kinds
     }  # fmt: skip
+    # The runner sends the reply when asked back. Its gold stays out of the plan.
+    for entry in manifest.cases:
+        if entry.clarification_reply:
+            table[entry.id]["clarification_reply"] = entry.clarification_reply
     trials = []
     for model in manifest.models:
         for repeat in range(1, manifest.repeats + 1):
@@ -353,6 +484,7 @@ def build(
                     "case": name,
                     "model": model.id,
                     "repeat": repeat,
+                    **_binding(arm, kinds[name], name, manifest.partner),
                 }
                 for arm, name in batch
             ]
@@ -386,7 +518,22 @@ def build(
         "sessions": len(trials),
         "trials": trials,
     }
+    if manifest.internal_only:
+        # "binding" then speaks for these audiences only.
+        plan["decisions"] = ["internal"]
     return {**plan, "plan_sha256": digest(plan)}
+
+
+def _binding(arm: str, kind: str, name: str, partner: Partner | None) -> dict[str, Any]:
+    """The scope fields of a trial. A partner question runs under its tenant in C and
+    T and on internal data elsewhere. Identity cases keep their case's scope."""
+    if kind == "identity":
+        return {"requires_tenant_scope": True}
+    if kind != "partner" or partner is None:
+        return {}
+    if arm not in TENANT_ARMS:
+        return {"scope": "internal"}
+    return {"scope": partner.scopes.get(name), "requires_tenant_scope": True}
 
 
 def _arms(kind: str) -> list[str]:

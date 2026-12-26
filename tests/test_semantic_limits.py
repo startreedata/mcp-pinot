@@ -363,8 +363,8 @@ def test_an_ordinary_query_runs_with_the_memory_of_its_sketches_in_its_limit():
     items = f'"city" AS "city", {HLL} AS "u"'
     pinot, service = start(items, USERS, BY_CITY)
     assert run(service)["status"] in {"complete", "truncated"}
-    # A sketch of 2800 bytes for each group leaves room for 11983 of them.
-    assert "numGroupsLimit=11984" in pinot.queries[-1].options
+    # A sketch of 2828 bytes for each group leaves room for 11865 of them.
+    assert "numGroupsLimit=11866" in pinot.queries[-1].options
     pinot, service = start(items, USERS, BY_CITY)
     run(service, agent=False)
     assert "numGroupsLimit=20001" in pinot.queries[-1].options
@@ -375,7 +375,7 @@ def test_a_dry_run_has_the_options_and_the_budget_of_the_real_run():
     megabyte = {"max_sketch_state_bytes": 1024 * 1024}
     pinot, service = start(items, USERS, BY_CITY, policy=megabyte)
     plan = run(service, dry_run=True)["plan"]
-    assert "numGroupsLimit=375" in plan["options"]
+    assert "numGroupsLimit=371" in plan["options"]
     assert plan["groups"].startswith("estimated up to ")
     assert plan["groups"].endswith("of 10000 allowed")
     assert plan["memory"].startswith("estimated up to ")
@@ -538,12 +538,13 @@ def test_a_group_key_is_a_column_only_when_that_is_what_it_names(items, rest, ke
 @pytest.mark.parametrize(
     ("call", "size"),
     [
-        ('PERCENTILETDIGEST("score", 50)', 24360),
-        ('PERCENTILETDIGEST("score", 50, 200)', 48720),
-        ('PERCENTILETDIGEST("score", 50, 2 + 1)', 731),
-        ('PERCENTILETDIGEST95("score", 200)', 48720),
-        ('DISTINCTCOUNTHLL("user_id", 12)', 2800),
-        ('DISTINCTCOUNTHLL("user_id")', 2800),
+        ('PERCENTILETDIGEST("score", 50)', 51200),
+        ('PERCENTILETDIGEST("score", 50, 200)', 102400),
+        # A small compression is estimated as 100.
+        ('PERCENTILETDIGEST("score", 50, 2 + 1)', 51200),
+        ('PERCENTILETDIGEST95("score", 200)', 102400),
+        ('DISTINCTCOUNTHLL("user_id", 12)', 2828),
+        ('DISTINCTCOUNTHLL("user_id")', 2828),
     ],
 )
 def test_the_state_of_a_sketch_is_read_from_its_arguments(call, size):

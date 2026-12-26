@@ -204,6 +204,13 @@ class QueryExecutionResult(BaseModel):
     """Validated bounded rows and the broker's execution evidence."""
 
     columns: list[str] = Field(default_factory=list)
+    column_types: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The broker's data type of each column, in order. Empty if the broker did "
+            "not report one for every column."
+        ),
+    )
     rows: list[dict[str, Any]] = Field(default_factory=list)
     metadata: QueryExecutionMetadata = Field(default_factory=QueryExecutionMetadata)
     single_row: bool = Field(

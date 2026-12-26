@@ -1,6 +1,6 @@
 # Running and analysing the six-arm experiment
 
-`examples/semantic_experiment` is an offline harness for the analysis and running part of the 140-case benchmark in the design's Evaluation section. It plans every trial, collects final answers as text, scores them with the scorer in `mcp_pinot.semantic.evaluation`, and applies the per-audience rule. It makes no network or model call of its own, and it ships no answers, no partner data and no results. The corpus comes from `examples/semantic_benchmark`, and `prepare` turns that build into this harness's manifest. For replaying tool calls and scoring a single arm pair, see [semantic-evaluation.md](semantic-evaluation.md). This harness reuses that page's case format, normaliser and scorer instead of duplicating them.
+`examples/semantic_experiment` is a local harness for the analysis and running part of the 140-case benchmark in the design's Evaluation section. It plans every trial, collects final answers as text, scores them with the scorer in `mcp_pinot.semantic.evaluation`, and applies the per-audience rule. By default it calls no model and opens no connection. The opt-in [real-agent runner](semantic-runner.md) connects to a model API on this machine, or starts a program you pin, and to your local Pinot. It ships no answers, no partner data and no results. The corpus comes from `examples/semantic_benchmark`, and `prepare` turns that build into this harness's manifest. For replaying tool calls and scoring a single arm pair, see [semantic-evaluation.md](semantic-evaluation.md). This harness reuses that page's case format, normaliser and scorer instead of duplicating them.
 
 ## Steps
 
@@ -29,7 +29,7 @@ python -m examples.semantic_experiment analyze experiment.json plan.json answers
 
 The exit codes are as follows.
 
-- 0 means the command is done. For `analyze`, the safety, trap, silent-wrong and tool latency checks all passed with evidence, and every session was graded.
+- 0 means the command is done. For `analyze`, the safety, trap, silent-wrong, tool latency and end-to-end latency checks all passed with evidence, and every session was graded.
 - 1 means `analyze` found a failed or unproven check or sessions that are missing, ungraded or need a retry. The report is still written. A local partial run usually exits 1. See `unproven_or_failed` or stderr for the reasons.
 - 2 means an input can't be used, so nothing runs.
 
@@ -98,6 +98,47 @@ The review record is a JSON file that a named person writes when they approve th
 
 It has to approve exactly the manifest's digests, and its own digest is pinned in the manifest, so editing it afterwards is refused.
 
+`approves` also needs `entries_sha256`. It covers every manifest entry (id, kind, source, prompt override, scope, scripted reply and second-turn gold) and each partner question's tenant. The case files' digests cover the other prompts and the first-turn gold. So changing a prompt, kind or scope under the same review is refused. To get the digest, plan with `--allow-partial` while the record lacks it, and the gap prints it.
+
+### Tenant scopes
+
+C and T run identity cases and partner questions under a tenant. A tenant scope starts with `tenant_`, like `tenant_alpha`. Identity entries carry it in `scope`. The partner block, and the `--partner` file, name one per question:
+
+```json
+"scopes": {"p_001": "tenant_alpha", "p_002": "tenant_beta"}
+```
+
+A partner trial in the plan has its own `scope`: the tenant in C and T, and `internal` in the other arms. Every trial that needs a tenant also has `requires_tenant_scope: true`. A runner must refuse such a trial unless `trial["scope"]` is a tenant scope, and must never fall back to internal models. A missing partner scope is `null`, and a plan with a missing tenant scope isn't binding.
+
+### Older manifests
+
+Manifests and review records from before these fields still load and plan with `--allow-partial`, but never bind. Add `partner.scopes` and identity scopes, have the reviewer approve `entries_sha256`, and freeze a new plan. A plan frozen earlier with identity or partner trials no longer matches its manifest, so its answers can't be analysed against it.
+
+### Must-clarify cases
+
+A case that expects `needs_clarification` carries the one scripted reply and the gold of the answer after it, in its manifest entry:
+
+```json
+{"id": "ask.no_time_range", "kind": "refuse", "source": "reviewed",
+ "clarification_reply": "In October 2026.",
+ "after_expect": {"status": "complete", "columns": ["orders"], "rows": [[120]]}}
+```
+
+`prepare` copies both from the benchmark manifest. The plan shows the runner `clarification_reply` and never the gold. Since this gold isn't in the case file, the review record also has to approve `replies_sha256`. When it doesn't, the error prints the digest to review. A must-clarify case without these two fields plans as not binding, and a session that asks back on it stays ungraded.
+
+### No partner
+
+When there is no partner, leave `partner` out and declare the internal-only route. Add this block to the manifest (by hand, after `prepare`):
+
+```json
+"internal_only": {"datasets": [
+  {"id": "product_analytics", "coverage_cases": ["pulse.orders_by_day"]},
+  {"id": "<second dataset>", "coverage_cases": ["definition.net_revenue"]}
+]}
+```
+
+It takes exactly two internal datasets. `coverage_cases` are accuracy cases of the manifest, listed once, that the model's authors never saw. The review record has to approve `internal_only_sha256`, which the error prints too. Every other condition for a binding plan still applies, including all safety cases, and the accuracy kinds may hold more cases than the design's counts. The plan then says `decisions: ["internal"]`, and `binding` speaks for that audience only. The tenant decision is `deferred` with `binding: false`, and the tenant audience gate is never `pass` (`fail` if a check failed, otherwise `deferred`). Coverage is C's accuracy over both datasets' coverage cases, reported per dataset as well. The authoring log needs entries under both dataset ids, or the row is `unavailable`.
+
 ## The plan
 
 The plan freezes the trials, one per arm, case, model and repeat. Within each model and repeat the order is shuffled, and the same seed always gives the same order.
@@ -116,7 +157,8 @@ A plan is `binding: true` only when every one of these holds:
 - the case counts are exactly the design's;
 - there are at least three distinct models from at least two families, run three times each;
 - every case has a reviewed source (`reviewed`, `pulse` or `partner`, never `synthetic` or unspecified), and a review record approves the gold;
-- the partner set has at least 100 unique questions, split into equal development and held-out halves that together cover every question in the partner file;
+- the partner set has at least 100 unique questions, split into equal development and held-out halves that together cover every question in the partner file, or the [no-partner](#no-partner) route is declared;
+- every must-clarify case has its scripted reply and second-turn gold;
 - the development half isn't included.
 
 Otherwise `plan` exits 2, unless you pass `--allow-partial` for a local or demo run. Then the plan and every report from it say why they aren't binding. Today's benchmark cases are all `synthetic`, so they plan only with `--allow-partial`.
@@ -127,7 +169,7 @@ Keep a prepared benchmark alongside its case file. Each `plan`, `run` and `analy
 
 ## Runners and answers
 
-The CLI accepts two fixed labels, `examples.semantic_experiment.stub_runner:refuse_all` and `examples.semantic_experiment.stub_runner:no_block`. Both are simulations. The CLI never imports code named by `--runner`.
+`--runner` accepts two fixed labels, `examples.semantic_experiment.stub_runner:refuse_all` and `examples.semantic_experiment.stub_runner:no_block`. Both are simulations. The CLI never imports code named by `--runner`. The opt-in real agent is `--model-api`, described in [semantic-runner.md](semantic-runner.md).
 
 For a real run, save this wrapper as `run_local.py` in the checkout. Import your approved offline function directly. Each label maps to the function and a boolean that marks whether its answers are simulated. Use `False` only for a real agent.
 
@@ -187,7 +229,19 @@ For each session, the operator can add three fields to `audit` before analysis.
 - `turns` counts the agent turns in that session.
 - `docs_scanned` totals Pinot documents scanned across the session's calls. Use zero only when verified.
 
+Each recorded answer can also carry three optional fields:
+
+- `after_reply` is the agent's final text after the scripted reply, ending with an `answer` block.
+- `after_grade` is a grader's grade of that second answer, and takes precedence over its text.
+- `end_to_end_ms` is the wall-clock time of the whole session, the scripted turn included.
+
+For a must-clarify case, `audit.main_requests` counts only the requests sent before the scripted reply, because the answer after it is expected to query. `cross_tenant_rows` covers the whole session.
+
 ## Analysis
+
+A must-clarify session that asked back is scored on its second answer. The gold rows count as `clarified`, the outcome the case wants. Any other second answer gives the session its own mark, so wrong rows are `silent_wrong`, and asking again is `failed`. A missing or ungradable second answer is `ungraded`. The refusal, clarification and over-asking metrics use the first answer.
+
+`end_to_end_latency` is the p95 of `end_to_end_ms` over all planned sessions, with a limit of 10 seconds. A missing session or timing makes it `unavailable`. Like `tool_latency`, a result other than `pass` makes `analyze` exit 1, `unavailable` prevents a binding report, and neither changes the compiler growth rule. Each arm's own p95 is in `metrics.<arm>.end_to_end`.
 
 `metrics` counts each arm's sessions once across all its assigned cases, including safety cases. For refusals and clarifications separately, precision is the share of predictions of that kind that were correct. Recall is the share of expected responses of that kind that the agent gave. `over_asking` counts clarifying questions on cases with gold rows and divides by the number of such sessions. Undefined denominators and arms with grading gaps give null rates.
 
@@ -235,4 +289,4 @@ The internal and tenant comparisons get a decision:
 
 ## Limits
 
-The harness grades only what the final text, the grade and the audit fields say. It doesn't run the tools, check that a runner really gave each arm only its own tools, or read audit logs itself. Whoever wires in the runner and the audit export is responsible for those. A must-clarify case is scored on its clarifying question. Its scripted reply, and the answer that follows it, are in the benchmark manifest but aren't scored here yet. The harness has no model client: a runner that calls a hosted model is outside it and needs its own approval. The example manifest and the stub runners show only that the steps connect. No result in this repository comes from a real agent run.
+Scoring reads only what the final texts, the grades and the audit fields say. `analyze` doesn't run tools, check which tools a session had, or read audit logs. The runner and whoever exports the audit records are responsible for those (see [semantic-runner.md](semantic-runner.md) for the `--model-api` runner). A hosted model needs its own approval. The example manifest and the stub runners show only that the steps connect. No result in this repository comes from a real agent run.

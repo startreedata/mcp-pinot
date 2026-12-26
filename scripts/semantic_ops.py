@@ -12,6 +12,10 @@ All commands are opt-in and read-only:
     what the scheduled workflow runs. Only a configuration that is entirely unset is
     skipped with 0.
 
+``replay``
+    Replay the verified cases of $SEMANTIC_VERIFIED_CASES on the configured target,
+    once ``drift`` against it is clean. It prints only a status.
+
 ``distributed``
     For each case of a cases file, plan the SQL of one fixed time window with the
     semantic layer. Then ask for ``EXPLAIN PLAN FOR`` that SQL with the star-tree on
@@ -35,10 +39,13 @@ compared, the control didn't apply, or a configured environment names no target.
 import argparse
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 import hashlib
+import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -67,6 +74,8 @@ TARGET_VARIABLE = "SEMANTIC_OPS_TARGET"
 PATH_VARIABLES = ("SEMANTIC_MODELS_PATH", "SEMANTIC_LOCK_PATH")
 ENVIRONMENT_VARIABLE = "SEMANTIC_DRIFT_ENVIRONMENT"
 APPROVED_VARIABLE = "SEMANTIC_APPROVED_ONLY"
+# The cases that replay the verified queries. Unset means no replay.
+CASES_VARIABLE = "SEMANTIC_VERIFIED_CASES"
 # Match the operator name, never a column or value in the plan's predicate.
 _TREE_MARKER = re.compile(r"^\s*(?:[A-Z0-9]+_)*STAR_?TREE(?:_|\b)", re.IGNORECASE)
 # Of row comparisons: equal, different, or impossible to tell apart.
@@ -138,6 +147,10 @@ def main(
     """
     args = _parser().parse_args(argv)
     try:
+        if args.command == "replay":
+            status, code = replay(os.environ, within=args.within, connect=connect)
+            print(f"replay: {status}\nexit code {code}")
+            return code
         if args.command == "scheduled":
             report, target = scheduled(
                 os.environ, offline=args.offline, within=args.within, connect=connect
@@ -248,6 +261,16 @@ def _parser() -> argparse.ArgumentParser:
         "--offline",
         action="store_true",
         help="compare only the files with the lock, even if a target is configured",
+    )
+    replayed = commands.add_parser(
+        "replay",
+        help="replay verified cases on the configured target, printing only a status",
+    )
+    replayed.add_argument(
+        "--within",
+        type=Path,
+        required=True,
+        help="refuse models, lock or cases outside this folder",
     )
     for command in (drift_, checks, planned):
         command.add_argument(
@@ -432,6 +455,55 @@ def scheduled(
     if offline and environment:
         report["note"] += f" The target of {environment} is checked by another job."
     return report | {"environment": environment or None}, target
+
+
+def replay(
+    environ: Mapping[str, str], *, within: Path, connect: Connect | None = None
+) -> tuple[str, int]:
+    """Replay the verified cases on the configured target, and tell only how it went.
+
+    The models are compared with their lock and the target's tables first, and nothing
+    is asked if that finds anything. All that the replay writes and logs is dropped,
+    because it holds rows. Returns a fixed status and the exit code.
+    """
+    names = (*PATH_VARIABLES, ENVIRONMENT_VARIABLE, TARGET_VARIABLE, CASES_VARIABLE)
+    values = [environ.get(name, "").strip() for name in names]
+    if missing := [
+        name for name, value in zip(names, values, strict=True) if not value
+    ]:
+        raise Refusal(f"replay needs {', '.join(missing)}")
+    models, lock, _, named, cases = values
+    _inside(within, [Path(models), Path(lock), Path(cases)])
+    if not Path(cases).is_file():
+        raise Refusal(f"{CASES_VARIABLE} is not a file")
+    target = _target(named)
+    disabled = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            pinot = _client(target, connect)
+            if pinot is None:  # Not for a named target.
+                return "not_validated", INCONCLUSIVE
+            checked = drift(Path(models), Path(lock), pinot, approved_only=True)
+            if checked["status"] != "no_drift":
+                return "not_validated", checked["exit_code"]
+            # Only here, so that the other commands don't need the evaluation.
+            from mcp_pinot.semantic import cli
+
+            code = cli.main(
+                ["eval", models, cases, "--require-verified", "--json"], pinot
+            )
+    except Refusal:
+        raise
+    except Exception:  # A message or a traceback can hold values.
+        return "error", INCONCLUSIVE
+    finally:
+        logging.disable(disabled)
+    if code == PASSED:
+        return "passed", PASSED
+    if code == REFUSED:
+        return "invalid_cases", REFUSED
+    return "failed", FOUND
 
 
 def _unnamed(item: Drift, names: Sequence[str]) -> bool:

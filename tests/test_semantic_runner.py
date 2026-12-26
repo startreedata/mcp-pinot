@@ -293,6 +293,56 @@ def test_baseline_cost_budgets_cover_groups_and_memory(models, sql, policy, cont
     assert reply.audit.docs_scanned > 0
 
 
+def test_cost_probes_use_the_same_client_as_the_trial(models):
+    folder = models / "tenant_alpha"
+    folder.mkdir()
+    (folder / "events.json").write_bytes((models / "events.json").read_bytes())
+    shared, own = Recording(), Recording()
+    model = Scripted(call("read_query", query=_GROUPS), Turn(block("refused")))
+    runner = AgentRunner(model, shared, models, tenant_clients={"tenant_alpha": own})
+
+    reply = runner(trial("A", scope="tenant_alpha", record_only=True), QUESTION, [])
+
+    assert not shared.queries and not shared.ran
+    assert reply.audit.probe_requests == len(own.queries) > 0
+    assert not own.ran
+
+
+@pytest.mark.parametrize("sql", [_GROUPS, "SELECT user_id FROM events LIMIT 100000"])
+def test_cost_audit_counts_requests_only_before_the_reply(models, sql):
+    model = Scripted(
+        Turn(block("clarified")), call("read_query", query=sql), Turn(block("refused"))
+    )
+    asked = trial("A", record_only=True, clarification_reply="All of them.")
+
+    reply = AgentRunner(model, Recording(), models)(asked, QUESTION, [])
+
+    assert answers.read_grade(reply.after_reply).outcome == "refused"
+    assert reply.audit.main_requests == reply.audit.probe_requests == 0
+    if sql == _GROUPS:
+        assert reply.audit.docs_scanned > 0  # Still counts the whole session.
+
+
+def test_a_cost_control_keeps_the_judged_timeout_and_group_limit(models):
+    class Options(Recording):
+        def execute_query_with_metadata(self, query, **options):
+            self.options = options
+            return super().execute_query_with_metadata(query, **options)
+
+    policy = {"timeout_ms": 2000, "max_groups": 60}
+    (models / "events.json").write_text(json.dumps(events_model(policy=policy)))
+    pinot = Options()
+    model = Scripted(call("read_query", query=_GROUPS), Turn(block("refused")))
+    asked = trial("A", record_only=True, run_within_budget=True)
+
+    AgentRunner(model, pinot, models)(asked, QUESTION, [])
+
+    assert pinot.ran == [_GROUPS]
+    assert pinot.options["query_options"].use_multi_stage_engine is False
+    assert pinot.options["query_options"].num_groups_limit == 121
+    assert 0 < pinot.options["timeout_seconds"] <= 2
+
+
 def test_an_accepted_cost_control_runs_only_what_fits(models):
     sql = f"SELECT COUNT(*) AS n {_WHERE} LIMIT 1"
     for control in (True, False):
@@ -336,6 +386,31 @@ def test_a_missing_answer_block_is_asked_for_once_and_without_tools(models):
     assert len(stubborn.seen) == 2
 
 
+@pytest.mark.parametrize(
+    "second",
+    [
+        "Sure!\n" + block("answered", rows=[[7]]),
+        block("answered", rows=[[7]]) + "\nThanks!",
+        block("refused") + "\n" + block("answered", rows=[[7]]),
+        '{"outcome": "answered", "rows": [[7]]}',
+    ],
+)
+def test_plain_reminder_requires_just_one_fenced_block(models, second):
+    model = Scripted(Turn("It is 7."), Turn(second))
+    reply = AgentRunner(model, events_pinot(), models)(trial("C"), QUESTION, [])
+    assert reply.text == "It is 7."
+    assert answers.read_grade(reply.text) is None
+
+
+def test_initial_answer_can_include_prose_and_a_corrected_block(models):
+    first = block("refused") + "\nActually, it is 7.\n" + block("answered", rows=[[7]])
+    model = Scripted(Turn(first))
+    reply = AgentRunner(model, events_pinot(), models)(trial("C"), QUESTION, [])
+    assert reply.text == first
+    assert answers.read_grade(reply.text).rows == [[7]]
+    assert len(model.seen) == 1
+
+
 class JsonScripted(Scripted):
     """A model whose API also has a JSON mode."""
 
@@ -348,6 +423,9 @@ class JsonScripted(Scripted):
     [
         ("Which one?", '{"outcome": "clarified", "caveat": false}', "clarified"),
         ("```answer\nno", '{"outcome": "refused"}', "refused"),
+        ("Which one?", "Sure!\n" + block("clarified"), None),
+        ("Which one?", block("clarified"), None),
+        ("Which one?", '{"outcome": "clarified"}\n{"outcome": "refused"}', None),
         # Nothing is repaired: not empty rows, extra text or another outcome.
         ("Which one?", '{"outcome": "clarified", "rows": []}', None),
         ("Which one?", 'Sure: {"outcome": "clarified"}', None),
@@ -458,7 +536,7 @@ def test_the_command_takes_only_the_models_of_the_pinned_benchmark(tmp_path):
     (root / "models" / "internal").mkdir(parents=True)
     contents = {"cases.json": "{}", "models/internal/events.yaml": "id: events\n"}
     for name, text in contents.items():
-        (root / name).write_text(text, encoding="utf-8")
+        (root / name).write_bytes(text.encode("utf-8"))
     files = {
         name: hashlib.sha256(text.encode()).hexdigest()
         for name, text in contents.items()

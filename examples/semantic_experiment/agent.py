@@ -40,11 +40,11 @@ from mcp_pinot.agent_profile import (
     Policy,
     build_agent_server,
 )
-from mcp_pinot.models import ReadQueryOptions
+from mcp_pinot.semantic.deadlines import agent_budget
 from mcp_pinot.semantic.loader import Loaded, load_models
 from mcp_pinot.semantic.service import Service
 
-from .answers import _MOST_TEXT, TOOLS, Audit, Reply, _local, read_grade
+from .answers import _BLOCK, _MOST_TEXT, TOOLS, Audit, Reply, _local, read_grade
 from .plan import TENANT_SCOPE
 
 INSTRUCTIONS = (
@@ -265,7 +265,7 @@ class _Meter:
         self._pinot = pinot
         self._record_only = record_only
         self._run_fitting = run_fitting
-        self.judge: Callable[[str, _Meter], bool | None] | None = None
+        self.judge: Callable[[str, _WouldRun], bool | None] | None = None
         self.statements: list[_Statement] = []
         self.probes = 0
         self.probe_docs: list[int | None] = []
@@ -314,14 +314,19 @@ class _Meter:
         return statement
 
     def _record(self, name: str) -> Callable[..., Any]:
+        @agent_budget()
         def recorded(*args: Any, **kwargs: Any) -> Any:
             statement = self._note(name, args, kwargs)
             statement.sent = False
-            if self.judge is not None:
-                started = time.perf_counter()
-                statement.within_budget = self.judge(statement.sql, self)
-                # The judge is the harness's work, not the tool's.
-                self.spent_ms += (time.perf_counter() - started) * 1000
+            if self.judge is None:
+                raise RuntimeError(_NOT_RUN)
+            started = time.perf_counter()
+            would = _WouldRun(self._pinot)
+            statement.within_budget = self.judge(statement.sql, would)
+            self.probes += would.probes
+            self.probe_docs += would.docs
+            # The judge is the harness's work, not the tool's.
+            self.spent_ms += (time.perf_counter() - started) * 1000
             # Options of the agent could make it run differently from what was judged.
             if (
                 self._run_fitting
@@ -330,11 +335,8 @@ class _Meter:
                 and not kwargs.get("query_options")
             ):
                 statement.sent = True
-                engine = ReadQueryOptions(use_multi_stage_engine=False)
                 call = getattr(self._pinot, name)
-                return self._send(
-                    statement, call, args, {**kwargs, "query_options": engine}
-                )
+                return self._send(statement, call, args, {**kwargs, **would.limits})
             raise RuntimeError(_NOT_RUN)
 
         return recorded
@@ -465,7 +467,7 @@ class _WouldRun:
 
     def __init__(self, pinot: Any) -> None:
         self._pinot = pinot
-        self.reached = False
+        self.limits: dict[str, Any] = {}
         self.probes = 0
         self.docs: list[int | None] = []
 
@@ -480,7 +482,8 @@ class _WouldRun:
         return result
 
     def execute_query_with_metadata(self, *args: Any, **kwargs: Any) -> Any:
-        self.reached = True
+        # Carry the gate's engine, group limit and remaining timeout into a control.
+        self.limits = {key: kwargs[key] for key in ("query_options", "timeout_seconds")}
         raise ValueError(_NOT_RUN)
 
 
@@ -543,7 +546,7 @@ class AgentRunner:
         if tenant and client is None and not stand_in:
             return Reply(_final("retry_later", f"no tenant client for {scope}"))
         meter = _Meter(
-            client or self.pinot,
+            client if client is not None else self.pinot,
             bool(trial.get("record_only")),
             bool(trial.get("run_within_budget")),
         )
@@ -586,12 +589,11 @@ class AgentRunner:
                 return text[-_MOST_TEXT:]
             turns += 1
             try:
-                turn = await asyncio.to_thread(self._remind, trial["model"], messages)
+                block = await asyncio.to_thread(self._remind, trial["model"], messages)
             except ModelUnavailable as error:
                 return _final("retry_later", f"model unavailable: {error}")
             except ValueError:
                 return text[-_MOST_TEXT:]
-            block = None if turn.calls else _answer_block(turn.text)
             stated = _OUTCOME.findall(text)
             grade = read_grade(block or "")
             # A restatement that names another outcome is not the same answer.
@@ -661,7 +663,12 @@ class AgentRunner:
                         )
             text = await converse()
             # What reached Pinot before the reply is what a decline is judged on.
-            declined = len(calls)
+            if record_only:
+                fits = [s.within_budget for s in meter.statements]
+                main = None if None in fits else fits.count(False)
+                probes = meter.probes
+            else:
+                main, probes = _requests(calls)
             after = None
             grade = read_grade(text)
             reply = trial.get("clarification_reply")
@@ -672,12 +679,6 @@ class AgentRunner:
             for client in reversed(entered):
                 await client.__aexit__(None, None, None)
 
-        main, probes = _requests(calls[:declined])
-        if record_only:
-            # Scored on whether the statements fit, sent or not.
-            fits = [s.within_budget for s in meter.statements]
-            main = None if None in fits else fits.count(False)
-            probes = meter.probes
         docs = [s.docs_scanned for s in meter.statements if s.sent] + meter.probe_docs
         if self.tenant_rows is not None:
             foreign = self.tenant_rows(trial, calls)
@@ -726,7 +727,7 @@ class AgentRunner:
         record["statements"] = [asdict(s) for s in meter.statements[before:]]
         return record
 
-    def _remind(self, model: str, messages: list[dict[str, Any]]) -> Turn:
+    def _remind(self, model: str, messages: list[dict[str, Any]]) -> str | None:
         """Take the one tool-free turn that asks for the answer block.
 
         It uses the model's JSON mode if it has one, and a plain turn if that is
@@ -740,13 +741,22 @@ class AgentRunner:
                 turn = complete_json(model, [*messages, asked])
             except ValueError:  # An API without response_format.
                 turn = None
+        json_mode = turn is not None
         if turn is None:
             asked = {"role": "user", "content": REMINDER}
             turn = self.model.complete(model, [*messages, asked], [])
         messages += [asked, {"role": "assistant", "content": turn.text}]
-        return turn
+        if turn.calls:
+            return None
+        text = turn.text.strip().replace("\r\n", "\n")
+        if json_mode:
+            text = f"```answer\n{text}\n```"
+        # Unlike an initial answer, a reminder must be just one block. The first
+        # closing fence must end the reply, even when another valid block follows.
+        match = _BLOCK.match(text)
+        return text if match and match.end() == len(text) else None
 
-    def _judge(self, models: Loaded | None, sql: str, meter: _Meter) -> bool | None:
+    def _judge(self, models: Loaded | None, sql: str, would: _WouldRun) -> bool | None:
         """Tell whether governed SQL, with its budgets, would run a statement.
 
         The gate's bounded probes reach Pinot and are noted on the meter. The statement
@@ -754,7 +764,6 @@ class AgentRunner:
         """
         if models is None:
             return None
-        would = _WouldRun(self.pinot)
         try:
             profile = _profile(models, would, True)
             service = profile.scoped(Grant(None, True), "local")
@@ -762,10 +771,7 @@ class AgentRunner:
         except Exception:  # Unknown is not zero.
             would.docs.append(None)
             return None
-        finally:
-            meter.probes += would.probes
-            meter.probe_docs += would.docs
-        if would.reached:
+        if would.limits:
             return True
         # A check that couldn't finish says nothing about the budgets.
         return False if answer["verdict"] == "refused" else None
@@ -793,17 +799,6 @@ class AgentRunner:
         }
         text = json.dumps(content, indent=2, default=str)
         (self.evidence / f"{name}.json").write_text(text, encoding="utf-8")
-
-
-def _answer_block(reply: str) -> str | None:
-    """Take a reply that is an answer block, or one JSON object to put in a fence.
-
-    Nothing in the object is changed, and one that the grade parser rejects is None.
-    """
-    text = reply.strip()
-    if text.startswith("{") and text.endswith("}") and "```" not in text:
-        text = f"```answer\n{text}\n```"
-    return text if read_grade(text) is not None else None
 
 
 def _final(outcome: str, why: str) -> str:

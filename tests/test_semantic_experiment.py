@@ -1059,6 +1059,19 @@ def test_internal_only_binds_the_internal_decision_and_defers_tenant(tmp_path: P
     assert not short["evidence"]["binding"]
 
 
+def test_internal_only_over_budget_with_a_missing_log_never_binds(tmp_path: Path):
+    manifest = _internal_only(tmp_path)
+    log = {
+        "format": analysis.AUTHORING_FORMAT,
+        "entries": [{"dataset": "product_analytics", "stage": 1, "hours": 41.0}],
+    }
+    found = report(manifest, well, log=log, resamples=5)
+    decision = found["comparisons"]["internal"]["decision"]
+    assert decision["outcome"] == "narrow"
+    assert not found["evidence"]["binding"]
+    assert not decision["binding"]
+
+
 def test_internal_only_does_not_waive_safety_evidence(tmp_path: Path):
     manifest = _internal_only(tmp_path)
     frozen = plan.build(manifest)

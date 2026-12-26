@@ -396,9 +396,11 @@ def _evidence(
     if gaps:
         why.append(f"{gaps} sessions are missing, ungraded or to be retried")
     # A narrow decision takes precedence over missing evidence in the combined row.
-    if any(
-        gates[key]["status"] == "unavailable"
-        for key in ("coverage_at_least_50_percent_C", "authoring_at_most_5_person_days")
+    authoring = gates["authoring_at_most_5_person_days"]
+    if (
+        gates["coverage_at_least_50_percent_C"]["status"] == "unavailable"
+        or authoring["status"] == "unavailable"
+        or authoring.get("unlogged")
     ):
         why.append("coverage_and_authoring is unproven: its evidence is missing")
     for name in (*REQUIRED_GATES, "release", "tenant_serving"):

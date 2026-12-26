@@ -35,7 +35,7 @@ from .deadlines import agent_budget
 from .engine import Pinot
 from .request import TOOLS, misfits, place_of
 from .results import Result, invalid
-from .service import Service
+from .service import VERIFIED, Service
 
 REPORT_FORMAT = "pinot.semantic.report/v1"
 SCORE_FORMAT = "pinot.semantic.score/v1"
@@ -438,12 +438,27 @@ def run_case(service: Service, case: Case) -> dict[str, Any]:
     return result.content
 
 
-def check(service: Service, corpus: Corpus) -> list[dict[str, Any]]:
-    """Run every case, and list those that fail, with what is wrong."""
+def check(
+    service: Service, corpus: Corpus, replayed: set[tuple[str, str]] | None = None
+) -> list[dict[str, Any]]:
+    """Run every case, and list those that fail, with what is wrong.
+
+    ``replayed`` collects the model and the verified query, as the results name them,
+    of each case whose rows match.
+    """
     failures = []
     for case in corpus.cases:
         try:
-            found = problems_of(case.expect, run_case(service, case))
+            content = run_case(service, case)
+            found = problems_of(case.expect, content)
+            if (
+                replayed is not None
+                and case.tool == VERIFIED
+                and case.expect.rows is not None
+                and not found
+            ):
+                origin = content.get("provenance", {})
+                replayed.add((origin["model"], origin["verified_query"]))
         except Exception as error:  # One broken case must not hide the others.
             found = [_clip(f"raised {type(error).__name__}: {error}")]
         if found:
@@ -453,11 +468,20 @@ def check(service: Service, corpus: Corpus) -> list[dict[str, Any]]:
     return failures
 
 
-def evaluate(path: Path, cases: Path, pinot: Pinot, *, as_json: bool = False) -> int:
+def evaluate(
+    path: Path,
+    cases: Path,
+    pinot: Pinot,
+    *,
+    as_json: bool = False,
+    require_verified: bool = False,
+) -> int:
     """Replay the cases on the models at ``path``, and report on stdout.
 
     Returns 0 if every case matches, 1 if one doesn't, and 2 if the file has no valid
     cases. The report names the cases that fail, and says what is wrong, in brief.
+    With ``require_verified``, it is also 1 if no matching case has the rows of a
+    verified query, which the report and stderr then name.
     """
     report: dict[str, Any]
     try:
@@ -467,11 +491,20 @@ def evaluate(path: Path, cases: Path, pinot: Pinot, *, as_json: bool = False) ->
         lines = [f"The case file is not valid: {line}" for line in error.problems]
         _print(report, as_json, lines)
         return UNUSABLE
-    failures = check(Service.load(path, pinot), corpus)
+    service = Service.load(path, pinot)
+    replayed: set[tuple[str, str]] = set()
+    failures = check(service, corpus, replayed if require_verified else None)
+    missing = []
+    if require_verified:
+        for entry in service.entries.values():
+            model = entry.model
+            for query in model.verified_queries:
+                if (f"{model.id}@{model.version}", query.id) not in replayed:
+                    missing.append(f"{model.id}: {query.id}")
     total = len(corpus.cases)
     report = {
         "format": REPORT_FORMAT,
-        "ok": not failures,
+        "ok": not failures and not missing,
         "cases_sha256": digest,
         "total": total,
         "passed": total - len(failures),
@@ -479,6 +512,8 @@ def evaluate(path: Path, cases: Path, pinot: Pinot, *, as_json: bool = False) ->
         "failures": failures[:_FAILURES],
         "more_failures": max(0, len(failures) - _FAILURES),
     }
+    if require_verified:
+        report["missing_verified"] = missing
     lines = []
     for item in report["failures"]:
         lines.append(f"FAIL {item['id']} ({item['tool']})")
@@ -487,7 +522,10 @@ def evaluate(path: Path, cases: Path, pinot: Pinot, *, as_json: bool = False) ->
         lines.append(f"and {report['more_failures']} more cases fail")
     lines.append(f"{report['passed']} of {total} cases match.")
     _print(report, as_json, lines)
-    return MISMATCH if failures else 0
+    # On stderr, so that the report on stdout stays one JSON object.
+    for item in missing:
+        print(f"No matching case has the rows of {item}", file=sys.stderr)
+    return 0 if report["ok"] else MISMATCH
 
 
 def _print(report: Mapping[str, Any], as_json: bool, lines: Sequence[str]) -> None:

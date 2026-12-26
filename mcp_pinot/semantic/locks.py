@@ -26,6 +26,7 @@ from .engine import Pinot
 from .loader import Loaded, ModelError, load_models, templates
 from .model import Model
 from .physical import Table, as_json, column_indexes, read_table, star_trees
+from .segments import SegmentSource, snapshot
 from .service import UNREACHABLE
 
 FORMAT = "pinot.semantic.lock/v1"
@@ -63,8 +64,11 @@ class Drift:
         return f"{self.subject}: {self.text}"
 
 
-def lock_text(path: Path, pinot: Pinot) -> str:
+def lock_text(path: Path, pinot: Pinot, *, segment_stats: bool = False) -> str:
     """Write the lock of every model in a file or a folder, drafts included.
+
+    With ``segment_stats``, each entry also gets the advisory cardinality of its
+    dimension columns, which is never compared for drift.
 
     Raises LockError if a model can't be read, or doesn't fit its table.
     """
@@ -91,12 +95,34 @@ def lock_text(path: Path, pinot: Pinot) -> str:
         if misfits := _misfits(model, table):
             problems += [f"{subject}: doesn't fit its table: {it}" for it in misfits]
             continue
-        entries.append(_entry(model, table, payload or {}))
+        entry = _entry(model, table, payload or {})
+        if segment_stats and model.dimensions:
+            try:
+                entry["segment_stats"] = _segment_stats(pinot, model, table, entry)
+            except UNREACHABLE as error:
+                problems.append(f"{subject}: {trouble(error)}")
+            except ValueError as error:
+                problems.append(f"{subject}: {error}")
+        entries.append(entry)
     if problems:
         raise LockError(problems)
     entries.sort(key=lambda entry: (entry["id"], entry["status"]))
     document = {"format": FORMAT, "models": entries}
     return json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _segment_stats(
+    pinot: Pinot, model: Model, table: Table, entry: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    if not isinstance(pinot, SegmentSource):
+        raise ValueError("this client can't read segment metadata")
+    columns = {
+        item.column
+        if item.column in table.columns
+        else table.misspelled(item.column) or item.column
+        for item in model.dimensions
+    }
+    return snapshot(pinot, table.name, entry["table"]["parts"], sorted(columns))
 
 
 def write_lock(lock: Path, text: str, models: Path | None = None) -> bool:
@@ -222,6 +248,16 @@ def check_drift(
         loaded = path if isinstance(path, Loaded) else load_models(path)
     except ModelError as error:
         return [Drift("models", line) for line in error.problems]
+    return _compare(loaded, entries, pinot, drafts)
+
+
+def _compare(
+    loaded: Loaded,
+    entries: Sequence[Mapping[str, Any]],
+    pinot: Pinot | None,
+    drafts: bool,
+) -> list[Drift]:
+    """List the drift of models from the entries of a lock that was read already."""
     found = [
         Drift(name, problem)
         for name, problems in loaded.problems.items()
@@ -243,6 +279,31 @@ def check_drift(
     for key in sorted(models):
         texts = _drift(models[key], locked.get(key), definition)
         found += [Drift(_subject(*key), text) for text in texts]
+    return found
+
+
+def dependency_drift(
+    loaded: Loaded, lock: Path, pinot: Pinot
+) -> dict[str, list[Drift]]:
+    """Return the table drift of each approved model that has any, by model id.
+
+    Raises LockError for every other drift: a lock or a model file that can't be read,
+    and a model that changed since it was locked, has no entry or is gone. Those say
+    that the approval itself can't be trusted, so no model can be set aside for them.
+    """
+    # One snapshot for both passes: a lock that is replaced in between must not turn
+    # a changed model into a table drift.
+    entries = read_lock(lock)
+    if unapproved := _compare(loaded, entries, None, drafts=False):
+        raise LockError([str(item) for item in unapproved])
+    ids = {
+        _subject(model.id, model.status): model.id
+        for model in loaded.models.values()
+        if model.status == "approved"
+    }
+    found: dict[str, list[Drift]] = {}
+    for item in _compare(loaded, entries, pinot, drafts=False):
+        found.setdefault(ids[item.subject], []).append(item)
     return found
 
 
@@ -277,6 +338,11 @@ def _drift(
         yield f"Pinot has no table {name}"
         return
     now = _entry(model, table, payload or {})["table"]
+    # An older lock has no routing, and stays valid without it.
+    if "routing" not in entry["table"]:
+        now.pop("routing", None)
+    else:
+        now.setdefault("routing", {part: _routing({}) for part in now["parts"]})
     yield from _differences(entry["table"], now)
     yield from (f"doesn't fit its table: {it}" for it in _misfits(model, table))
 
@@ -350,27 +416,51 @@ def _entry(model: Model, table: Table, payload: Mapping[str, Any]) -> dict[str, 
             own := (config.get("segmentsConfig") or {}).get("timeColumnName"), str
         )
     }
+    facts: dict[str, Any] = {
+        "name": table.name,
+        "parts": list(parts),
+        "upsert": table.is_upsert,
+        "segment_time_columns": sorted(times),
+        "columns": dict(sorted(columns.items())),
+        "star_trees": {
+            part: star_trees(config, used) for part, config in parts.items()
+        },
+    }
+    routing = {part: _routing(config) for part, config in parts.items()}
+    # Left out where nothing is set, so that the locks of other tables stay the same.
+    if any(value for found in routing.values() for value in found.values()):
+        facts["routing"] = routing
     return {
         "id": model.id,
         "status": model.status,
         "version": model.version,
         "fingerprint": model.hash,
-        "table": {
-            "name": table.name,
-            "parts": list(parts),
-            "upsert": table.is_upsert,
-            "segment_time_columns": sorted(times),
-            "columns": dict(sorted(columns.items())),
-            "star_trees": {
-                part: star_trees(config, used) for part, config in parts.items()
-            },
-        },
+        "table": facts,
+    }
+
+
+def _routing(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Describe how the broker of one part picks segments and their servers."""
+    routing = config.get("routing")
+    routing = routing if isinstance(routing, dict) else {}
+    pruners = routing.get("segmentPrunerTypes")
+    selector = routing.get("instanceSelectorType")
+    return {
+        "segment_pruners": sorted(str(item).lower() for item in pruners)
+        if isinstance(pruners, list)
+        else [],
+        "instance_selector": selector if isinstance(selector, str) else None,
     }
 
 
 def _used(model: Model) -> set[str]:
-    """Name the columns that a model reads, also in its verified SQL."""
-    names = {item.column for item in model.dimensions}
+    """Name the columns that a model reads, also in its verified SQL.
+
+    A tagged column counts too, because governed SQL can read it although nothing else
+    in the model does. Its name can differ in case from the table's.
+    """
+    names = set(model.columns)
+    names |= {item.column for item in model.dimensions}
     names |= {item.column for item in model.measures if item.column}
     if time := model.dataset.time:
         names |= {time.column, *(item.column for item in time.bucket_columns)}

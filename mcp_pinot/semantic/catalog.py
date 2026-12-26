@@ -13,6 +13,7 @@ from itertools import pairwise
 import json
 from typing import Any
 
+from . import deadlines
 from .answers import is_total
 from .binding import Bound, BoundTime
 from .expressions import names
@@ -495,7 +496,7 @@ def brief(
             **_part_of(
                 "dimensions",
                 (
-                    _brief_dimension(item)
+                    _brief_dimension(model, bound, item)
                     for item in dimensions
                     if not item.hidden and usable("dimensions", item.id)
                 ),
@@ -521,9 +522,12 @@ def _part_of(name: str, entries: Iterable[Any], room: int) -> dict[str, Any]:
     return {name: kept, f"more_{name}": left or None}
 
 
-def _brief_dimension(item: Dimension) -> dict[str, Any]:
+def _brief_dimension(
+    model: Model, bound: Bound | None, item: Dimension
+) -> dict[str, Any]:
     values = _part_of("values", map(str, item.values or ()), _BRIEF_VALUES)
-    return compact({"id": item.id, "synonyms": item.synonyms, **values})
+    only = {"only_for_filters": _is_only_for_filters(model, bound, item.id) or None}
+    return compact({"id": item.id, "synonyms": item.synonyms, **values, **only})
 
 
 def example(
@@ -550,6 +554,7 @@ def example(
         or len(metrics) > MOST_METRICS
         or len(dimensions) > MOST_DIMENSIONS
         or not all(_usable(bound)(*part) for part in parts)
+        or any(_is_only_for_filters(model, bound, name) for name in dimensions)
         or (bound and any(_holds_times(bound, name) for name in dimensions))
     ):
         return None
@@ -567,6 +572,16 @@ def example(
             "time": {"range": last} if last else {},
         }
     )
+
+
+def _is_only_for_filters(model: Model, bound: Bound | None, name: str) -> bool:
+    """Match the grouping restrictions of query_metrics for this caller."""
+    if bound is not None and deadlines.is_agent():
+        chosen = bound.dimensions.get(name)
+        if chosen is not None and not chosen.column.single_value:
+            return True
+    tag = model.tag(model.dimension[name].column)
+    return tag is not None and tag.is_closed
 
 
 def _holds_times(bound: Bound, name: str) -> bool:
@@ -792,6 +807,8 @@ def _dimension(bound: Bound, item: Dimension) -> dict[str, Any]:
             "more_other_names": more or None,
             "null_label": item.null_label,
             "lookup": True if item.lookup else None,
+            "only_for_filters": _is_only_for_filters(bound.model, bound, item.id)
+            or None,
         }
     )
 

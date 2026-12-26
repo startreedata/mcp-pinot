@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import (
     AfterValidator,
@@ -180,6 +180,69 @@ class Dataset(_Part):
         if self.table.endswith(("_OFFLINE", "_REALTIME")):
             raise ValueError("write the table without _OFFLINE or _REALTIME")
         return self
+
+
+Sensitivity = Literal["public", "internal", "confidential", "restricted"]
+# From the least to the most sensitive.
+SENSITIVITIES: tuple[Sensitivity, ...] = get_args(Sensitivity)
+# The list is closed, because a misspelt class would protect nothing.
+ColumnClass = Literal[
+    "pci_pan",
+    "pci_sad",
+    "secret",
+    "credential",
+    "phi",
+    "personal_direct",
+    "personal_quasi",
+]
+# Nobody can open a column of one of these.
+DENIED_CLASSES: frozenset[ColumnClass] = frozenset(
+    {"pci_pan", "pci_sad", "secret", "credential"}
+)
+ValueExposure = Literal["none", "enumerated", "live_lookup"]
+
+
+class ColumnTag(_Part):
+    """Who may use a column of the table, and whether its values may come out.
+
+    A column without a tag works as if there were no tags. With one, all is closed that
+    the tag doesn't open.
+    """
+
+    sensitivity: Sensitivity | None = None
+    classes: list[ColumnClass] = Field(default_factory=list, max_length=20)
+    value_exposure: ValueExposure = "none"
+    usable: bool | None = None
+
+    @model_validator(mode="after")
+    def _check(self) -> "ColumnTag":
+        denied = sorted(DENIED_CLASSES.intersection(self.classes))
+        if self.usable and denied:
+            raise ValueError(f"a column of class {denied[0]} can never be usable")
+        if not self.is_usable:
+            if self.value_exposure != "none":
+                raise ValueError("a column that isn't usable has value_exposure: none")
+        elif self.sensitivity is None:
+            raise ValueError(f"say its sensitivity: {', '.join(SENSITIVITIES)}")
+        return self
+
+    @property
+    def is_usable(self) -> bool:
+        """Tell whether anything may read the column. For phi, the owner has to say."""
+        if DENIED_CLASSES.intersection(self.classes):
+            return False
+        return "phi" not in self.classes if self.usable is None else self.usable
+
+    @property
+    def is_closed(self) -> bool:
+        """Tell whether no stored value may come out, so that it can only be counted."""
+        return self.value_exposure == "none"
+
+    def is_within(self, ceiling: Sensitivity) -> bool:
+        """Tell whether a caller with this ceiling may see the column."""
+        return self.sensitivity is not None and SENSITIVITIES.index(
+            self.sensitivity
+        ) <= SENSITIVITIES.index(ceiling)
 
 
 class Dimension(_Part):
@@ -406,6 +469,7 @@ class Model(_Part):
     owner: Term
     description: Text = Field(min_length=1)
     dataset: Dataset
+    columns: dict[Column, ColumnTag] = Field(default_factory=dict, max_length=1000)
     dimensions: list[Dimension] = Field(default_factory=list, max_length=500)
     measures: list[Measure] = Field(min_length=1, max_length=500)
     metrics: list[Metric] = Field(min_length=1, max_length=500)
@@ -439,6 +503,15 @@ class Model(_Part):
     def verified_query(self) -> dict[str, VerifiedQuery]:
         """The verified queries by id."""
         return {item.id: item for item in self.verified_queries}
+
+    @cached_property
+    def tags(self) -> dict[str, ColumnTag]:
+        """The tags by column in small letters, as Pinot ignores the case of names."""
+        return {name.lower(): tag for name, tag in self.columns.items()}
+
+    def tag(self, column: str) -> ColumnTag | None:
+        """Look up the tag of a column, if it has one."""
+        return self.tags.get(column.lower())
 
     def metrics_of(self, metric: Metric) -> list[Metric]:
         """List a metric and those that its expression names, directly or not."""

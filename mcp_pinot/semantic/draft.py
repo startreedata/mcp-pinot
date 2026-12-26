@@ -1,11 +1,22 @@
 """Write the first draft of a model from what Pinot knows about a table."""
 
+from collections import Counter
 from collections.abc import Iterator, Mapping
+import json
 import re
 from typing import Any
 
 from .loader import TIME_BUCKET
-from .physical import GROUPABLE, NUMBERS, Clock, Column, Table, read_table
+from .patterns import Patterns
+from .physical import (
+    GROUPABLE,
+    NUMBERS,
+    Clock,
+    Column,
+    Table,
+    read_table,
+    star_trees,
+)
 from .timeline import GRAIN_MS, Grain
 
 _HEAD = """\
@@ -58,8 +69,14 @@ _STARTS: Mapping[str, Grain] = {
 }
 
 
-def draft(name: str, definition: Mapping[str, Any]) -> str:
-    """Write a model file for a table, from its schema and configs."""
+def draft(
+    name: str, definition: Mapping[str, Any], patterns: Patterns | None = None
+) -> str:
+    """Write a model file for a table, from its schema and configs.
+
+    A sum is only proposed where something shows that the column adds up: a star-tree
+    or a rollup at ingestion that sums it, or ``patterns`` of reviewed queries.
+    """
     name = without_type(name)
     table = read_table(name, definition)
     if table is None:
@@ -71,7 +88,9 @@ def draft(name: str, definition: Mapping[str, Any]) -> str:
     # Dimensions and metrics share their ids, and row_count is one of a metric.
     taken = {"row_count"}
     lines += _dimensions(table, taken)
-    lines += _numbers(table, taken)
+    patterns = patterns or Patterns()
+    lines += _numbers(table, taken, _evidence(table, definition, patterns))
+    lines += _usage(table, patterns)
     return "".join(lines)
 
 
@@ -130,12 +149,81 @@ def _dimensions(table: Table, taken: set[str]) -> Iterator[str]:
         yield f"  - {{id: {name}, column: {_text(column.name)}}}\n"
 
 
-def _numbers(table: Table, taken: set[str]) -> Iterator[str]:
-    """Count the rows, and sum the columns that the schema calls metrics."""
-    summed = [
+def _evidence(
+    table: Table, definition: Mapping[str, Any], patterns: Patterns
+) -> dict[str, list[str]]:
+    """Say for each column what shows that its values are added up."""
+    found: dict[str, dict[str, None]] = {}
+
+    def note(column: str, why: str) -> None:
+        found.setdefault(column.lower(), {})[why] = None
+
+    for part in ("offline", "realtime"):
+        config = definition.get(part)
+        if not isinstance(config, dict):
+            continue
+        for tree in star_trees(config, set(table.columns)):
+            for pair in tree["aggregations"]:
+                if pair["function"] == "SUM":
+                    note(pair["column"], "a star-tree")
+        ingestion = config.get("ingestionConfig") or {}
+        for item in ingestion.get("aggregationConfigs") or []:
+            function = str(item.get("aggregationFunction", "")).strip().upper()
+            if function.startswith("SUM("):
+                note(str(item.get("columnName", "")), "the rollup at ingestion")
+        indexing = config.get("tableIndexConfig") or {}
+        # Pinot only rolls up the rows of a stream this way, and sums every metric.
+        if part == "realtime" and indexing.get("aggregateMetrics") is True:
+            for column in table.columns.values():
+                if column.is_metric:
+                    note(column.name, "the rollup at ingestion")
+    for name, count in patterns.summed.items():
+        note(name, f"{count} of {patterns.queries} reviewed queries")
+    return {name: list(reasons) for name, reasons in found.items()}
+
+
+def _usage(table: Table, patterns: Patterns) -> Iterator[str]:
+    """Suggest what to describe first, from how reviewed queries use the columns."""
+    if not patterns.queries:
+        return
+    names = {name.lower(): name for name in table.columns}
+    yield (
+        f"# From {patterns.queries} reviewed queries. Give what people use most good\n"
+        "# descriptions and synonyms, and consider them for verified_queries.\n"
+    )
+    uses: tuple[tuple[str, Counter[str]], ...] = (
+        ("Grouped by", patterns.grouped),
+        ("Filtered by", patterns.filtered),
+    )
+    for label, counts in uses:
+        common = [
+            f"{_one_line(names[name])} ({count})"
+            for name, count in sorted(counts.items(), key=lambda it: (-it[1], it[0]))
+            if name in names
+        ][:5]
+        if common:
+            yield f"#   {label}: {', '.join(common)}\n"
+
+
+def _one_line(name: str) -> str:
+    """Write a column name so that it can't end a comment."""
+    return name if _PLAIN.fullmatch(name) else json.dumps(name)
+
+
+def _numbers(
+    table: Table, taken: set[str], evidence: Mapping[str, list[str]]
+) -> Iterator[str]:
+    """Count the rows, and sum the columns that evidence shows to add up."""
+    numbers = [
         column
         for column in table.columns.values()
-        if column.is_metric and column.type in NUMBERS and column.single_value
+        if column.type in NUMBERS and column.single_value and not column.clock
+    ]
+    summed = [column for column in numbers if column.name.lower() in evidence]
+    unproven = [
+        _one_line(column.name)
+        for column in numbers
+        if column.is_metric and column.name.lower() not in evidence
     ]
     taken.add("rows")
     named = [(column, _id(f"total_{column.name}", taken)) for column in summed]
@@ -148,8 +236,15 @@ def _numbers(table: Table, taken: set[str]) -> Iterator[str]:
             "# A sum without any value is null. Add on_empty: zero where that means\n"
             "# 0, such as for refunds.\n"
         )
+    if unproven:
+        yield (
+            "# No sum is proposed for these metric columns, because nothing shows\n"
+            "# that they add up. Balances, prices and ratios usually don't:\n"
+            f"#   {', '.join(unproven)}\n"
+        )
     yield "measures:\n  - {id: rows, aggregation: count}\n"
     for column, name in named:
+        yield f"  # Summed by {', '.join(evidence[column.name.lower()])}.\n"
         yield (
             f"  - {{id: {name}_sum, aggregation: sum, column: {_text(column.name)}"
             f"{_missing(column)}}}\n"

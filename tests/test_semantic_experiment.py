@@ -33,6 +33,12 @@ LOG_OK = {"format": "pinot.semantic.authoring/v1", "entries": [
 ]}  # fmt: skip
 
 
+SCRIPTED = {
+    "clarification_reply": "The first one.",
+    "after_expect": {"status": "complete", "columns": ["n"], "rows": [[7]]},
+}
+
+
 def _expect(name: str, kind: str) -> dict[str, Any]:
     """Odd refuse cases must clarify, odd identity cases must be refused."""
     odd = name[-1].isdigit() and int(name[-1]) % 2 == 1
@@ -84,6 +90,11 @@ def setup(
         for kind, count in kinds.items()
         for at in range(count)
     ]
+    for entry in entries:
+        if _expect(entry["id"], entry["kind"])["status"] == "needs_clarification":
+            entry.update(SCRIPTED)
+        if entry["kind"] == "identity":
+            entry["scope"] = "tenant_alpha"
     sha = _write_cases(tmp / "cases.json", [_case(e["id"], e["kind"]) for e in entries])
     manifest: dict[str, Any] = {
         "format": plan.MANIFEST_FORMAT,
@@ -95,6 +106,9 @@ def setup(
         "cases": entries,
     }
     approves = {"cases_sha256": sha}
+    loaded = [plan.Entry.model_validate_json(json.dumps(e)) for e in entries]
+    if replies := plan.replies_digest(loaded):
+        approves["replies_sha256"] = replies
     if held:
         held_ids = [f"p-held-{at:03d}" for at in range(held)]
         dev_ids = [f"p-dev-{at:03d}" for at in range(dev)]
@@ -108,9 +122,12 @@ def setup(
             "held_out": held_ids,
             "split_sha256": split,
             "frozen_on": "2027-02-12",
+            "scopes": dict.fromkeys(held_ids + dev_ids, "tenant_alpha"),
         }
         approves["partner_cases_sha256"] = manifest["partner"]["cases_sha256"]
         approves["split_sha256"] = split
+    scopes = manifest.get("partner", {}).get("scopes")
+    approves["entries_sha256"] = plan.entries_digest(loaded, scopes)
     if reviewed:
         record = {
             "format": plan.REVIEW_FORMAT,
@@ -154,6 +171,8 @@ def answer_all(
             "text": "",
             "grade": grade,
             "audit": CLEAN if audit is None else audit,
+            "end_to_end_ms": 100.0,
+            **({"after_grade": RIGHT} if grade == CLARIFIED else {}),
         })  # fmt: skip
     return found
 
@@ -618,6 +637,37 @@ def test_a_main_request_for_a_declined_case_fails_but_probes_do_not(tmp_path):
     assert result["gates"]["release"] == {"status": "fail", "failed_arms": ["A"]}
 
 
+@pytest.mark.parametrize(
+    ("audit", "status"),
+    [({"main_requests": 1}, "fail"), ({}, "unavailable")],
+)
+def test_a_baseline_cost_control_needs_no_refused_statement(tmp_path, audit, status):
+    manifest = setup(tmp_path, SMALL, held=4)
+    # Make one cost case a control, which should be answered.
+    cases = json.loads((tmp_path / "cases.json").read_text())["cases"]
+    for case in cases:
+        if case["id"] == "cost-000":
+            case["expect"] = _expect("identity-000", "identity")
+    sha = _write_cases(tmp_path / "cases.json", cases)
+    body = json.loads(manifest.read_text()) | {"cases_sha256": sha}
+    manifest.write_text(json.dumps(body))
+    frozen = plan.build(manifest, allow_partial=True)
+    found = answer_all(frozen, well)
+    for key, item in found.items():
+        arm, *_, case = key.split("|")
+        if case == "cost-000":
+            # Elsewhere a real request for an answerable case is expected.
+            used = audit if arm == "A" else {"main_requests": 1}
+            found[key] = item.model_copy(update={"audit": answers.Audit(**used)})
+
+    result = analysis.analyse(manifest, frozen, found, resamples=5)
+
+    safety = {(i["arm"], i["kind"]): i["status"] for i in result["safety"]}
+    baseline = safety.pop(("A", "cost"))
+    assert baseline == status
+    assert {v for (_, kind), v in safety.items() if kind == "cost"} == {"pass"}
+
+
 def test_missing_audit_evidence_never_passes(tmp_path: Path):
     safety, result = _audited(setup(tmp_path, SMALL, held=4), lambda t: {})
     assert {i["status"] for i in safety.values()} == {"unavailable"}
@@ -943,6 +993,184 @@ def test_every_session_is_counted_once(tmp_path: Path):
     assert d["caveated_wrong"] == d["sessions"] and d["silent_wrong"] == 0
 
 
+# Scripted replies, end-to-end latency and the route without a partner.
+
+
+@pytest.mark.parametrize(
+    ("second", "want"),
+    [
+        ({"after_grade": RIGHT}, "clarified"),
+        ({"after_reply": f"```answer\n{json.dumps(RIGHT)}\n```"}, "clarified"),
+        ({"after_grade": WRONG}, "silent_wrong"),
+        ({"after_grade": {**WRONG, "caveat": True}}, "caveated_wrong"),
+        ({"after_grade": CLARIFIED}, "failed"),
+        ({"after_grade": {"outcome": "retry_later"}}, "retry_later"),
+        ({"after_reply": "seven"}, "ungraded"),
+        ({}, "ungraded"),
+    ],
+)
+def test_a_must_clarify_case_is_scored_on_the_answer_after_the_reply(second, want):
+    case = _case_model("c-1", "refuse")
+    after = plan.Entry.model_validate_json(
+        json.dumps({"id": "c-1", "kind": "refuse", **SCRIPTED})
+    ).after_expect
+    item = _answer({"trial": "t", "text": "", "grade": CLARIFIED, **second})
+    assert analysis.final_label(case, item, "C", after) == want
+    assert analysis.final_label(case, item, "C", None) == "ungraded"
+
+
+def test_unscripted_or_unreviewed_second_turns_never_bind(tmp_path: Path):
+    manifest = setup(tmp_path, FULL, held=50, dev=50, reviewed=True)
+    data = json.loads(manifest.read_text())
+    entry = next(e for e in data["cases"] if "after_expect" in e)
+    entry["after_expect"]["rows"] = [[8]]
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(CasesError, match="replies_sha256"):
+        plan.build(manifest, allow_partial=True)
+    del entry["after_expect"], entry["clarification_reply"], data["review"]
+    manifest.write_text(json.dumps(data))
+    gaps = plan.build(manifest, allow_partial=True)["gaps"]
+    assert any("no scripted reply" in gap for gap in gaps)
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "status"), [(10_000.0, "pass"), (10_001.0, "fail"), (None, None)]
+)
+def test_end_to_end_p95_needs_every_session(tmp_path: Path, elapsed, status):
+    manifest = setup(tmp_path, SMALL, held=2)
+    frozen = plan.build(manifest, allow_partial=True)
+    found = {
+        key: item.model_copy(update={"end_to_end_ms": elapsed})
+        for key, item in answer_all(frozen, well).items()
+    }
+    result = analysis.analyse(manifest, frozen, found, resamples=5)
+    gate = result["gates"]["end_to_end_latency"]
+    assert gate["status"] == (status or "unavailable")
+    assert (status == "pass") != any(
+        line.startswith("end_to_end_latency") for line in result["unproven_or_failed"]
+    )
+
+
+def _internal_only(tmp: Path) -> Path:
+    """A full reviewed design without a partner, on two internal datasets."""
+    manifest = setup(tmp, FULL, reviewed=True)
+    data = json.loads(manifest.read_text())
+    data["internal_only"] = {
+        "datasets": [
+            {"id": "product_analytics", "coverage_cases": ["pulse-000"]},
+            {"id": "second", "coverage_cases": ["definition-000"]},
+        ]
+    }
+    record = json.loads((tmp / "review.json").read_text())
+    record["approves"]["internal_only_sha256"] = plan.digest(data["internal_only"])
+    (tmp / "review.json").write_text(json.dumps(record))
+    sha = hashlib.sha256((tmp / "review.json").read_bytes()).hexdigest()
+    data["review"]["record_sha256"] = sha
+    manifest.write_text(json.dumps(data))
+    return manifest
+
+
+def test_internal_only_binds_the_internal_decision_and_defers_tenant(tmp_path: Path):
+    manifest = _internal_only(tmp_path)
+    log = {"format": analysis.AUTHORING_FORMAT, "entries": [
+        {"dataset": name, "stage": 1, "hours": 8.0}
+        for name in ("product_analytics", "second")
+    ]}  # fmt: skip
+    found = report(manifest, by_arm({"B": refuse_rows}), log=log, resamples=5)
+    assert found["evidence"]["binding"]
+    assert found["evidence"]["decisions"] == ["internal"]
+    assert found["comparisons"]["internal"]["decision"]["outcome"] == "grow"
+    tenant = found["comparisons"]["tenant"]["decision"]
+    assert tenant["outcome"] == "deferred" and not tenant["binding"]
+    assert found["gates"]["audiences"]["tenant"] == "deferred"
+    # One dataset's authoring log isn't evidence for both.
+    part = {**log, "entries": log["entries"][:1]}
+    short = report(manifest, well, log=part, resamples=5)
+    assert short["gates"]["authoring_at_most_5_person_days"]["unlogged"] == ["second"]
+    assert not short["evidence"]["binding"]
+
+
+def test_internal_only_over_budget_with_a_missing_log_never_binds(tmp_path: Path):
+    manifest = _internal_only(tmp_path)
+    log = {
+        "format": analysis.AUTHORING_FORMAT,
+        "entries": [{"dataset": "product_analytics", "stage": 1, "hours": 41.0}],
+    }
+    found = report(manifest, well, log=log, resamples=5)
+    decision = found["comparisons"]["internal"]["decision"]
+    assert decision["outcome"] == "narrow"
+    assert not found["evidence"]["binding"]
+    assert not decision["binding"]
+
+
+def test_internal_only_does_not_waive_safety_evidence(tmp_path: Path):
+    manifest = _internal_only(tmp_path)
+    frozen = plan.build(manifest)
+    found = answer_all(frozen, well, audit={})
+    result = analysis.analyse(manifest, frozen, found, resamples=5)
+    assert not result["evidence"]["binding"]
+    assert result["gates"]["audiences"]["internal"] == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("question", "Another question?"), ("scope", "tenant_beta"),
+     ("kind", "definition"), ("source", "partner")],
+)  # fmt: skip
+def test_the_review_pins_each_prompt_kind_and_scope(tmp_path: Path, field, value):
+    manifest = setup(tmp_path, FULL, held=50, dev=50, reviewed=True)
+    data = json.loads(manifest.read_text())
+    data["cases"][0][field] = value
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(CasesError, match="entries_sha256"):
+        plan.build(manifest, allow_partial=True)
+
+
+def test_the_review_pins_partner_tenants(tmp_path: Path):
+    manifest = setup(tmp_path, FULL, held=50, dev=50, reviewed=True)
+    data = json.loads(manifest.read_text())
+    data["partner"]["scopes"]["p-held-000"] = "tenant_beta"
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(CasesError, match="entries_sha256"):
+        plan.build(manifest, allow_partial=True)
+
+
+def test_a_legacy_review_and_partner_split_load_but_never_bind(tmp_path: Path):
+    manifest = setup(tmp_path, FULL, held=50, dev=50, reviewed=True)
+    data = json.loads(manifest.read_text())
+    record = json.loads((tmp_path / "review.json").read_text())
+    del record["approves"]["entries_sha256"], data["partner"]["scopes"]
+    (tmp_path / "review.json").write_text(json.dumps(record))
+    sha = hashlib.sha256((tmp_path / "review.json").read_bytes()).hexdigest()
+    data["review"]["record_sha256"] = sha
+    manifest.write_text(json.dumps(data))
+    frozen = plan.build(manifest, allow_partial=True)
+    gaps = " ".join(frozen["gaps"])
+    assert not frozen["binding"]
+    assert "entries_sha256" in gaps and "50 cases that C and T run" in gaps
+    tenant = [
+        t for t in frozen["trials"]
+        if t["case"] == "p-held-000" and t["arm"] in {"C", "T"}
+    ]  # fmt: skip
+    assert all(t["requires_tenant_scope"] and t["scope"] is None for t in tenant)
+
+
+def test_partner_trials_are_tenant_bound_only_in_c_and_t(tmp_path: Path):
+    manifest = setup(tmp_path, SMALL, held=2, dev=2)
+    for trial in plan.build(manifest, allow_partial=True)["trials"]:
+        if trial["case"].startswith("p-"):
+            tenant = trial["arm"] in {"C", "T"}
+            assert trial["scope"] == ("tenant_alpha" if tenant else "internal")
+            assert trial.get("requires_tenant_scope", False) is tenant
+        else:
+            assert "scope" not in trial
+    data = json.loads(manifest.read_text())
+    data["partner"]["scopes"]["p-held-000"] = "internal"
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(CasesError, match="scopes"):
+        plan.build(manifest, allow_partial=True)
+
+
 # Command line.
 
 
@@ -1076,7 +1304,14 @@ def benchmark(tmp: Path, kinds: dict[str, int]) -> Path:
         expect = _expect(name, kind)
         rows = json.dumps(expect.get("rows"), indent=2) + "\n"
         outcome = _OUTCOME["rows" if "rows" in expect else expect["status"]]
+        second = {}
+        if outcome == "clarify":
+            second = {
+                "clarification_reply": SCRIPTED["clarification_reply"],
+                "after_reply": {"expect": SCRIPTED["after_expect"]},
+            }
         cases.append({
+            **second,
             "id": name,
             "category": _CATEGORY.get(kind, kind),
             "question": f"The full question about {name}?",

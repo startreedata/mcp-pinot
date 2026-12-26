@@ -128,17 +128,71 @@ Rows that arrive after the time are not used, and the answer is `incomplete`.
 
 ## Limits
 
-- The model's `max_groups` and `max_sketch_state_bytes` checks apply to semantic
-  requests and verified templates. Governed SQL checks the result limit, time
-  range, default filters and timeout. Leave SQL disabled for principals that
-  require the semantic group and memory checks.
+- Governed SQL checks `max_groups` and `max_sketch_state_bytes` before it sends your
+  SQL. For `GROUP BY` or `SELECT DISTINCT`, a probe counts the groups, and more than
+  `max_groups` (or one fewer than the broker's row limit) is refused with
+  `GROUP_BUDGET_EXCEEDED`, whatever your `LIMIT` is. For an exact distinct count, a
+  probe reads the rows and column values, and an estimate over the memory limit is
+  refused with `SKETCH_STATE_EXCEEDED`. So are a distinct count of an expression or
+  a multi-value column, and a group key that uses a multi-value column.
+  `SUM(DISTINCT x)` and `AVG(DISTINCT x)` are always refused this way.
+- `SELECT DISTINCT` with an aggregate, and `GROUP BY` an aggregate, are refused with
+  `INVALID_REQUEST`. As in Pinot, `GROUP BY` takes an alias only when its case matches.
+- The probes use the time range, the model's default filters and your plain `=` and
+  `IN` conditions. Text with a `'` in it and all other conditions are not applied,
+  so a query that only those narrow can still be refused. The values in the memory
+  estimate come from a sketch with a 20% margin, so it isn't a proof. Data can also
+  change between a probe and your SQL; a `numGroupsLimit` on your SQL is the
+  backstop for groups.
+- Probes count in `cost.queries` and share the call deadline. A refusal over a group
+  or memory budget has `cost.answer_query_sent: false` and `cost.prediction.class: D`.
+  If nothing had to be sent to see it, `cost.queries` is 0 and `executed` is false.
+- An exact distinct count is always predicted class C, even with a filter index, so
+  `allowed_cost_classes: [A, B]` refuses it before any probe.
 - Governed SQL has no tenant or identity handling. Whoever calls it decides who may, and
   it is not offered in tenant mode.
 - The default conditions of a model are only met by `=` and `IN`. A model with another
   kind has to be queried with `query_metrics`.
 - Table discovery and SQL share the [call deadline](semantic-limits.md). A late
   result is withheld.
-- Cells are what Pinot returns. Columns have no types, and a dry run of governed SQL
-  doesn't exist.
-- Governed SQL answers have no `as_of`, because they can't be run again for the same
-  time.
+- Cells are what Pinot returns. A dry run of governed SQL doesn't exist.
+- Governed SQL answers have no `time` or `as_of`. The range is whatever numbers the SQL
+  has, so there is no anchor to replay. To run it again, send the same SQL.
+
+## What clients can rely on
+
+In every `psm.result/v1` answer, `contract`, `verdict`, `status`, `answered`, `executed`,
+`tool` and `tier` are there for any call that was made with a tool. Each column of an
+answer with rows has a `name`. Everything else is optional.
+
+A governed SQL column also has a `type`, such as `LONG`, `STRING`, `TIMESTAMP` or
+`STRING_ARRAY`, when Pinot reported a type for every column. It is Pinot's own word for
+the result column, passed on as it is. If it is missing, don't infer it from the cells.
+Columns of semantic answers describe their `kind` instead and need not have a `type`.
+
+The `provenance` of governed SQL has `author: "caller"`. Its `model` is the one that
+admitted the SQL, not a definition of the numbers in the answer.
+
+## Clients of the legacy `read_query`
+
+`read_query` of the legacy interface keeps its own schema and four-state `verdict`
+(`complete`, `truncated`, `partial`, `unknown`). A client that wants one answer shape can
+convert its structured content itself:
+
+```python
+from mcp_pinot.agent_answers import legacy_answer
+from mcp_pinot.models import QueryResult
+
+answer = legacy_answer(QueryResult.model_validate(structured_content))
+```
+
+This is a change of shape, not of trust. The `tier` is `legacy_sql`, and no model checks
+the SQL. Rows are only kept when the legacy verdict and the execution evidence both say
+`complete` and the one page from offset 0 holds all of them. Everything else, a truncated
+page included, is `incomplete` with no rows, because the legacy result does not show
+whether Pinot can have dropped groups. There are no column types, `time` or `as_of`. The
+legacy path also doesn't ask Pinot to fail on missing segments as the agent profile
+does, so use the agent profile where that matters.
+
+The adapter is for internal users who may already call `read_query`. It decides nothing
+about access and is not for tenants.

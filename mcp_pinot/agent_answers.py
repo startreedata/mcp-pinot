@@ -24,10 +24,17 @@ from typing import Any, Literal, get_args
 from uuid import uuid4
 
 from .agent_sql import Checked, Refusal, SqlClient, check
-from .models import QueryExecutionResult, QueryVerdict, ReadQueryOptions
+from .agent_sql_budget import budget_refusal
+from .models import (
+    QueryExecutionResult,
+    QueryResult,
+    QueryVerdict,
+    ReadQueryOptions,
+)
 from .observability import query_request_id
 from .pinot_client import PinotBrokerQueryError
 from .semantic import deadlines
+from .semantic.budget import groups_limit
 from .semantic.findings import RETRY, Reason
 from .semantic.results import CONTRACT as LEGACY_CONTRACT
 from .semantic.results import (
@@ -51,7 +58,7 @@ APPLICATION = "mcp-pinot-agent"
 # What is kept back for reading the answer, and the least time that a query is worth.
 _SPARE_MS, _LEAST_MS = 250, 200
 
-type Tier = Literal["context", "compiled", "verified", "governed_sql"]
+type Tier = Literal["context", "compiled", "verified", "governed_sql", "legacy_sql"]
 TOOL = "read_query"
 TIER: Tier = "governed_sql"
 _TIERS: Mapping[str, Tier] = {
@@ -438,6 +445,9 @@ def sql_answer(
         said = "The definition of the table can't be read now."
         reason = Reason("BROKER_UNAVAILABLE", said)
         return _stopped(TOOL, TIER, "incomplete", [reason])
+    # Probes end early enough to leave time for reading the answer.
+    session = checked.session
+    session.deadline = min(session.deadline, monotonic() + (room() - _SPARE_MS) / 1000)
     try:
         answer = _submit(checked, pinot, room)
     except CheckFailedError as error:
@@ -460,7 +470,16 @@ def sql_answer(
         cost["queries"] = len(probes) + int(answer["executed"])
         for name in ("docs_scanned", "time_ms"):
             cost[name] = cost.get(name, 0) + sum(p.cost.get(name, 0) for p in probes)
+        if session.forecast:
+            cost["prediction"] = session.forecast
         answer["executed"] = True
+    elif session.forecast.get("class") == "D":
+        # Over a budget, which was seen without sending anything to Pinot.
+        answer["cost"] = {
+            "queries": 0,
+            "answer_query_sent": False,
+            "prediction": session.forecast,
+        }
     return answer
 
 
@@ -468,6 +487,7 @@ def _submit(
     checked: Checked, pinot: SqlClient, room: Callable[[], float]
 ) -> dict[str, Any]:
     # A successful page shorter than the written LIMIT may still be capped.
+    rules = None
     if not checked.single or checked.distinct:
         rules = checked.session.broker_rules(check_distinct=checked.distinct)
         if not rules.is_known:
@@ -497,6 +517,13 @@ def _submit(
                 [reason],
                 "Use a metric with explicit approximation.",
             )
+    if over := budget_refusal(
+        checked.select, checked.table, checked.session, rules.rows if rules else None
+    ):
+        return _stopped(TOOL, TIER, "refused", [over], "Narrow the query.")
+    grouped = not checked.single and (
+        checked.select.args.get("group") or checked.select.args.get("distinct")
+    )
     budget = deadlines.current()
     cap = min(SQL_MS, checked.model.policy.timeout_ms)
     if budget is not None:
@@ -516,7 +543,13 @@ def _submit(
             request_id=request_id,
             application_name=APPLICATION,
             # The checks of the model are the ones of this engine.
-            query_options=ReadQueryOptions(use_multi_stage_engine=False),
+            query_options=ReadQueryOptions(
+                use_multi_stage_engine=False,
+                # A backstop for rows that arrive after the probe.
+                num_groups_limit=(
+                    groups_limit(checked.model.policy) if grouped else None
+                ),
+            ),
         )
     except PinotBrokerQueryError as error:
         reason = _broker_reason(error)
@@ -564,6 +597,8 @@ def _broker_reason(error: PinotBrokerQueryError) -> Reason:
     codes = error.broker_error_codes
     code = next((_BROKER[number] for number in codes if number in _BROKER), "")
     code = code or "BROKER_EXCEPTION"
+    if error.response_size_capped:
+        code = "RESOURCE_LIMIT_REACHED"
     numbers = f" (error {', '.join(map(str, codes))})" if codes else ""
     return Reason(code, f"{_WHY[code].removesuffix('.')}{numbers}.")
 
@@ -612,6 +647,8 @@ def _from_execution(
             "owner": model.owner,
             "table": model.dataset.table,
             "sql": checked.statement,
+            # The model only admits the SQL. It does not define its numbers.
+            "author": "caller",
             "request_id": request_id,
         },
         "cost": {
@@ -627,6 +664,9 @@ def _from_execution(
         fields |= {"reasons": reasons, "next_step": judged.next_step or _after(reasons)}
         return _finish(fields | {"verdict": verdict, "answered": False})
     columns = [{"name": name} for name in names]
+    if len(execution.column_types) == len(names):
+        for column, kind in zip(columns, execution.column_types, strict=True):
+            column["type"] = kind
     rows = [[row[name] for name in names] for row in execution.rows]
     shown = fitting(columns, rows)
     if verdict == "complete" and len(shown) < len(rows):
@@ -659,6 +699,75 @@ def _incomplete_code(judged: QueryVerdict, execution: QueryExecutionResult) -> s
     if judged.reason == "EXECUTION_LIMIT_REACHED" and groups:
         return "NUM_GROUPS_LIMIT_REACHED"
     return _FROM_QUERY.get(judged.reason or "", "UNVERIFIABLE_RESPONSE")
+
+
+# From the legacy read_query.
+
+_WHOLE_PAGE = (
+    "Filter or aggregate so that one page from offset 0 holds the whole answer, then "
+    "run it again."
+)
+_UNCHECKED_SQL = (
+    "This is SQL that the caller wrote, run without the checks of a model. Tell the "
+    "user that the definition is the caller's own."
+)
+
+
+def legacy_answer(result: QueryResult) -> dict[str, Any]:
+    """Write what the legacy ``read_query`` returned as a ``psm.result/v1`` answer.
+
+    A client calls this itself. ``read_query`` and its schema stay as they are. Rows
+    are only kept if they are the whole answer: the verdict and Pinot's evidence both
+    say ``complete``, and the page starts at offset 0. A truncated page is left out,
+    because the legacy result does not show whether Pinot can have dropped groups.
+    The answer has no column types, time range or ``as_of``, which ``read_query`` does
+    not return. Its ``tier`` is ``legacy_sql``: no model admitted the SQL.
+    """
+    metadata = result.metadata
+    names = result.columns
+    fields: dict[str, Any] = {
+        "tool": TOOL,
+        "tier": "legacy_sql",
+        "executed": True,
+        "provenance": compact(
+            {
+                "author": "caller",
+                "request_id": metadata.request_id,
+                "query_sha256": metadata.query_sha256,
+            }
+        ),
+    }
+    whole = (
+        result.verdict.status == "complete"
+        and metadata.completeness == "complete"
+        and result.offset == 0
+        and not result.has_more
+        and not result.truncated
+        and result.row_count == result.total_rows == len(result.rows)
+        and len(set(names)) == len(names)
+        and all(set(row) == set(names) for row in result.rows)
+    )
+    if not whole:
+        said = "The legacy result does not show that these rows are the whole answer."
+        reasons = [_reason(Reason("UNVERIFIABLE_RESPONSE", said))]
+        fields |= {"reasons": reasons, "next_step": _WHOLE_PAGE}
+        return _finish(fields | {"verdict": "incomplete", "answered": False})
+    columns = [{"name": name} for name in names]
+    rows = [[row[name] for name in names] for row in result.rows]
+    shown = fitting(columns, rows)
+    verdict = "complete"
+    if len(shown) < len(rows):
+        verdict = "truncated"
+        fields |= {"total_rows": len(rows), "next_step": _TOO_LONG}
+    fields |= {
+        "verdict": verdict,
+        "answered": True,
+        "columns": columns,
+        "rows": shown,
+        "row_count": len(shown),
+        "notices": [_UNCHECKED_SQL],
+    }
+    return _finish(fields)
 
 
 # The text.
@@ -829,6 +938,8 @@ def _rows(answer: Mapping[str, Any]) -> list[str]:
 
 
 def _source(source: Mapping[str, Any]) -> str:
+    if "model" not in source and source.get("author") == "caller":
+        return "Source: SQL of the caller, not checked against a model."
     text = (
         f"Source: {source.get('model', '?')} of {source.get('owner', '?')}, "
         f"table {source.get('table', '?')}"

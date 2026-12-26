@@ -29,11 +29,24 @@ def version(value: object) -> tuple[int, int, int] | None:
     return (int(match[1]), int(match[2]), int(match[3])) if match else None
 
 
-def read_versions(config: PinotConfig, distribution: str, path: Path) -> dict[str, str]:
-    """Read the operator's live inventory for this controller and direct broker.
+def configured_endpoint(config: PinotConfig) -> str:
+    """Name the server's own broker as the inventory and a pinned list write it."""
+    return f"{config.broker_scheme}://{config.broker_host}:{config.broker_port}"
+
+
+def read_versions(
+    config: PinotConfig,
+    distribution: str,
+    path: Path,
+    routes: tuple[str, ...] = (),
+) -> dict[str, str]:
+    """Read the operator's live inventory for this controller and direct brokers.
 
     Pinot's controller /version describes its local jars. It says nothing about
-    the broker serving our queries, or about the StarTree Cloud release.
+    the brokers serving our queries, or about the StarTree Cloud release.
+
+    Without pinned ``routes`` the inventory covers the configured broker, under
+    ``broker``. With them it covers exactly those, each under ``broker <route>``.
     """
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("distribution") != distribution:
@@ -47,12 +60,17 @@ def read_versions(config: PinotConfig, distribution: str, path: Path) -> dict[st
         or controller.get("url") != config.controller_url
     ):
         raise ValueError("The version evidence doesn't cover this controller.")
-    endpoint = f"{config.broker_scheme}://{config.broker_host}:{config.broker_port}"
-    if not isinstance(brokers, dict) or set(brokers) != {endpoint}:
-        raise ValueError("The inventory must cover one direct broker.")
+    expected = set(routes) or {configured_endpoint(config)}
+    if not isinstance(brokers, dict) or set(brokers) != expected:
+        raise ValueError("The inventory must cover exactly the direct brokers in use.")
+    served = (
+        {f"broker {route}": brokers[route] for route in routes}
+        if routes
+        else {"broker": brokers[configured_endpoint(config)]}
+    )
     return {
         "controller": controller["version"],
-        "broker": brokers[endpoint],
+        **served,
         "observed_at": str(observed),
     }
 

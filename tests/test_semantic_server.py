@@ -2350,8 +2350,17 @@ def test_the_sql_of_the_layer_passes_its_own_checks(pinot, changes):
     service = serve(pinot, model)
     result = service.query_metrics(QueryRequest(**(COUNT | changes)))
     assert result.content["status"] == "complete"
-    found = [why for query in pinot.queries for why in service.objections(query.sql)]
-    assert found == []
+    for query in pinot.queries:
+        found = service.objections(query.sql)
+        if 'DISTINCTCOUNTHLL("platform", 12) AS "values_1"' in query.sql:
+            # The group estimate must include the missing-value marker.
+            assert len(found) == 2
+            assert found[0].startswith(
+                "DISTINCTCOUNTHLL(platform) would also take rows"
+            )
+            assert found[1].startswith("Or use query_metrics")
+        else:
+            assert found == []
 
 
 def test_a_text_that_a_measure_counts_is_checked_too(store):

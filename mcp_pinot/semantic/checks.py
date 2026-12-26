@@ -596,7 +596,8 @@ def _requests(session: Session, service: Service) -> Iterator[Finding]:
             yield Finding(place, f"is {value:.4g}, and {reason}", is_error=False)
     for name, dimension in bound.dimensions.items():
         # A time is only for filters, and one with many values can still be a filter.
-        if not dimension.spec.hidden and dimension.column.type != "TIMESTAMP":
+        is_shown = not (dimension.spec.hidden or dimension.is_closed)
+        if is_shown and dimension.column.type != "TIMESTAMP":
             result = _ask(service, model, first, whole, [name])
             yield from _judged(f"dimensions[{name}]", result, _TOO_MANY)
     for grain in bound.time.grains if bound.time else ():

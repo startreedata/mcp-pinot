@@ -266,9 +266,10 @@ The tools `find_metrics`, `describe_dataset`, `lookup_values`, `query_metrics` a
 
 For an internal agent, start with the [agent profile](docs/agent-profile.md).
 It exposes `whoami` and the five semantic tools. A separate policy can grant
-`read_query`. For a tenant deployment, use [tenant mode](docs/tenant-mode.md)
-with OAuth, a dedicated read-only credential per tenant and a
-[verified broker](docs/tenant-proof.md). Tenants have no SQL tool.
+`read_query`. Review [column permissions](docs/column-governance.md) before
+granting SQL access. For a tenant deployment, use [tenant mode](docs/tenant-mode.md)
+with OAuth, a dedicated read-only credential per tenant and
+[verified broker endpoints](docs/tenant-proof.md). Tenants have no SQL tool.
 
 Run these commands from the checkout against Pinot's batch QuickStart.
 
@@ -291,7 +292,9 @@ Check the [answer contract](docs/agent-answers.md) before quoting a number.
 See [managing models](docs/semantic-lifecycle.md) for lock review and
 [operations](docs/semantic-operations.md) for hourly drift checks and distributed
 query comparisons. To test a change, start with the [140 synthetic questions](docs/semantic-benchmark.md).
-The [six-arm study](docs/semantic-experiment.md) separately measures agent answers.
+Use the [local model runner](docs/semantic-runner.md) to collect tool calls and
+answers for the [six-arm study](docs/semantic-experiment.md). Run the
+[two-server checks](docs/semantic-conformance.md) on a disposable cluster.
 
 ## Incident evidence
 

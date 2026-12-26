@@ -8,7 +8,7 @@ The SQL that runs is the SQL that was checked, as written but without comments. 
 never printed back from a parsed form.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
@@ -20,9 +20,10 @@ from .query_shape import group_trimming, returns_one_row
 from .semantic.binding import Bound, condition
 from .semantic.budget import call_name, partitioned_counts, why_untrusted
 from .semantic.findings import Reason
+from .semantic.governance import CALLER_AGGREGATES, revealed
 from .semantic.guard import mistakes
 from .semantic.model import Model
-from .semantic.physical import Clock
+from .semantic.physical import Clock, Column
 from .semantic.service import Service
 from .semantic.source import CheckFailedError, Session
 from .semantic.syntax import columns_in, conditions_of, function_name
@@ -155,6 +156,8 @@ class Checked:
     statement: str
     row_limit: int
     columns: tuple[str, ...]
+    select: exp.Select
+    table: Mapping[str, Column]
 
 
 def _refuse(
@@ -230,6 +233,8 @@ def check(query: str, pinot: SqlClient, service: Service) -> Checked:
             f"The model of {model.id} doesn't fit its table: {bound.problem}.",
             next_step="Don't send this again. Tell the user why there is no answer.",
         )
+    if (closed := _closed_columns(select, bound)) is not None:
+        raise closed
     if unknown := _unknown_columns(select, bound):
         raise Refusal([Reason("INVALID_REQUEST", item) for item in unknown], _FIX)
     # What the model always applies has to be proven in the WHERE, not just mentioned.
@@ -274,6 +279,8 @@ def check(query: str, pinot: SqlClient, service: Service) -> Checked:
         statement,
         bounded.row_limit,
         _output_names(select),
+        select,
+        table_columns,
     )
 
 
@@ -543,6 +550,64 @@ def _unbounded_time(select: exp.Select, bound: Bound, model: Model) -> list[Reas
         )
         return [Reason("TIME_RANGE_TOO_LARGE", message, longest, end - start)]
     return []
+
+
+def _closed_columns(select: exp.Select, bound: Bound) -> Refusal | None:
+    """Refuse what the tags of the model close, wherever the SQL names it.
+
+    In a model with tags, a column that isn't there gets the same answer as one that
+    the caller may not use.
+    """
+    model = bound.model
+    if not model.tags:
+        return None
+    closed = {name for name, tag in model.tags.items() if not tag.is_usable}
+    never = "Don't send this again. Tell the user that SQL can't use this column here."
+    always = {
+        bound.dimensions[rule.dimension].column.name.lower()
+        for rule in model.dataset.default_filters
+    }
+    if closed & always:
+        # The SQL would have to repeat a condition on a column that it can't name.
+        return _refuse(
+            "COLUMN_NOT_PERMITTED",
+            "SQL can't read this dataset here, because it always applies a condition "
+            "on something that isn't open to SQL.",
+            next_step=f"Use query_metrics with dataset {model.id}.",
+        )
+    known = {name.lower() for name in bound.table.columns} - closed
+    outputs = {name.lower() for name in _output_names(select)} - closed
+    named = {column.name.lower(): column.name for column in select.find_all(exp.Column)}
+    if refused := [text for name, text in named.items() if name not in known | outputs]:
+        return Refusal(
+            [
+                Reason(
+                    "COLUMN_NOT_PERMITTED",
+                    f"There is no column {name[:60]} here that SQL can use.",
+                )
+                for name in refused[:_MOST_PROBLEMS]
+            ],
+            never,
+        )
+    # The model always asks for a range of the time, so that isn't a way to find it out.
+    time = {bound.time.column.name.lower()} if bound.time else set()
+    shown = revealed(select, CALLER_AGGREGATES, lambda _: True)
+    in_range = revealed(select, CALLER_AGGREGATES, lambda _: False)
+    hidden = {name for name, tag in model.tags.items() if tag.is_closed}
+    if wrong := sorted(hidden & ((shown - time) | in_range)):
+        return Refusal(
+            [
+                Reason(
+                    "VALUE_EXPOSURE_DISABLED",
+                    f"The values of {named[name][:60]} aren't shown here. SQL can only "
+                    "use it in COUNT and DISTINCTCOUNT, or compare it with whole "
+                    "values by =, <>, IN or IS NULL.",
+                )
+                for name in wrong[:_MOST_PROBLEMS]
+            ],
+            f"{_FIX} Or use query_metrics with dataset {model.id}.",
+        )
+    return None
 
 
 def _unknown_columns(select: exp.Select, bound: Bound) -> list[str]:

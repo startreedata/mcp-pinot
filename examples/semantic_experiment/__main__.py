@@ -23,6 +23,7 @@ from mcp_pinot.semantic.evaluation import (
 from . import stub_runner
 from .analysis import DECISIONS, analyse, load_authoring
 from .answers import Runner, load_answers, run
+from .artifacts import benchmark_inputs
 from .plan import build, check_plan, load, questions, split_digest
 from .prepare import prepare
 
@@ -67,6 +68,74 @@ def _freeze(args: argparse.Namespace) -> int:
     return 0
 
 
+_PINS = ("benchmark_manifest_sha256", "benchmark_corpus_sha256")
+
+
+def _models(args: argparse.Namespace, plan: Mapping[str, Any]) -> Path:
+    """The model folder of a run, which can't differ from a benchmark the plan pins."""
+    artifacts = plan["inputs"]["artifacts"]
+    pins = {key: artifacts[key] for key in _PINS if key in artifacts}
+    root = args.benchmark
+    if root is None and pins:
+        # Where check_plan has just verified the pinned benchmark.
+        cases = load(args.manifest).manifest.cases_file
+        root = (args.manifest.parent / cases).parent
+    if root is None:
+        if args.semantic_models is None or not args.semantic_models.exists():
+            raise CasesError(["--model-api needs --semantic-models or --benchmark"])
+        return args.semantic_models
+    stated, found = benchmark_inputs(root)
+    if any(found[key] != value for key, value in pins.items()):
+        raise CasesError(["--benchmark isn't the benchmark that the plan pins"])
+    models = root / "models"
+    extra = [
+        path
+        for path in models.rglob("*")
+        if path.is_file() and path.relative_to(root).as_posix() not in stated["files"]
+    ]
+    if extra:
+        raise CasesError([f"{extra[0]} isn't a file of the benchmark"])
+    given = args.semantic_models
+    if given is not None and given.resolve() != models.resolve():
+        raise CasesError([f"--semantic-models isn't the benchmark's {models}"])
+    return models
+
+
+def _agent(args: argparse.Namespace, plan: Mapping[str, Any]) -> Runner:
+    """Build the opt-in real agent on a local model API and the configured Pinot."""
+    # The command line has no tenant's client, so it can't stand in for a tenant.
+    tenants = sum(
+        bool(trial.get("requires_tenant_scope"))
+        and plan["cases"][trial["case"]].get("source") != "synthetic"
+        for trial in plan["trials"]
+    )
+    if tenants and not args.simulated:
+        raise CasesError(
+            [
+                f"{tenants} trials of partner or reviewed tenant cases need the "
+                "tenant's own Pinot client. Register an AgentRunner with "
+                "tenant_clients (docs/semantic-runner.md)."
+            ]
+        )
+    models = _models(args, plan)
+    # Imported here, so that the other commands never load the server's settings.
+    from mcp_pinot import server
+
+    from .agent import AgentRunner, LocalApiModel
+
+    try:
+        model = LocalApiModel(args.model_api)
+    except ValueError as error:
+        raise CasesError([str(error)]) from error
+    return AgentRunner(
+        model,
+        server.pinot_client,
+        models,
+        evidence=args.evidence,
+        simulated=args.simulated,
+    )
+
+
 def _command(args: argparse.Namespace, runners: Runners) -> int:
     if args.command == "freeze":
         return _freeze(args)
@@ -92,11 +161,15 @@ def _command(args: argparse.Namespace, runners: Runners) -> int:
         return 0
     plan = check_plan(_parse(_read(args.plan, 64_000_000)), args.manifest)
     if args.command == "run":
-        runner, simulated = runners[args.runner]
+        if args.model_api:
+            spec, runner, simulated = "model-api", _agent(args, plan), args.simulated
+        else:
+            spec, (runner, simulated) = args.runner, runners[args.runner]
+            simulated = simulated or args.simulated
         done, earlier = load_answers(args.resume, plan) if args.resume else ({}, False)
         asked = questions(load(args.manifest), plan["cases"])
         found = run(
-            plan, runner, asked, done, simulated=simulated or earlier, spec=args.runner
+            plan, runner, asked, done, simulated=simulated or earlier, spec=spec
         )
         _write(found, args.output)
         return 0
@@ -141,7 +214,13 @@ def main(argv: Sequence[str], *, runners: Runners = _RUNNERS) -> int:
     two = commands.add_parser("run", help="ask an approved offline runner")
     two.add_argument("manifest", type=Path)
     two.add_argument("plan", type=Path)
-    two.add_argument("--runner", required=True, choices=runners, help="approved runner")
+    who = two.add_mutually_exclusive_group(required=True)
+    who.add_argument("--runner", choices=runners, help="approved runner")
+    who.add_argument("--model-api", help="a real agent: a loopback chat API URL")
+    two.add_argument("--semantic-models", type=Path, help="with --model-api")
+    two.add_argument("--benchmark", type=Path, help="with --model-api: a built one")
+    two.add_argument("--evidence", type=Path, help="with --model-api: transcripts")
+    two.add_argument("--simulated", action="store_true", help="never binding")
     two.add_argument("--resume", type=Path, help="answers to keep")
     two.add_argument("-o", "--output", type=Path, required=True)
     three = commands.add_parser("analyze", help="score answers and apply the rule")

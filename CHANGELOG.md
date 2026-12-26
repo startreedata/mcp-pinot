@@ -7,7 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.3.0] - 2026-12-25
+
+### Added
+- Models can set column permissions and restrict value lookups. Agent grants
+  can set a sensitivity ceiling.
+- The experiment runner can call a local model, record tool use and grade
+  follow-up answers. It keeps simulated runs separate from measured results.
+- Tenant mode can verify several pinned broker endpoints. Model owners can
+  opt into selective startup checks and require replay of verified queries.
+
+### Changed
+- Sketch memory estimates are stricter, so grouped percentiles and approximate
+  distinct counts that ran before can now be refused with `SKETCH_STATE_EXCEEDED`.
+  At the default 32 MiB, one t-digest per group now fits about 655 groups. Narrow
+  the query or raise `policy.max_sketch_state_bytes`. See the
+  [size estimates](docs/semantic-limits.md#sketch-size-estimates).
+
 ### Fixed
+- Grouped queries now check how many values are stored, even if a model
+  lists only a few. Queries over the group budget can now be refused.
+- Exact distinct counts stay in cost class C even with an indexed filter.
+  Governed SQL checks group and aggregate memory budgets before dispatch.
+- Upsert coverage excludes replaced rows. The agent profile refuses grouping
+  by multi-value dimensions to avoid counting the same row multiple times.
 - Semantic validation now warns when a missing `INT` can outrank a real `LONG`
   in `GREATEST`, even if the query excludes missing values of the `LONG` column.
 

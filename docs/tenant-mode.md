@@ -102,6 +102,8 @@ environment variable or file that holds them.
 `"distribution": "pinot"` (at least `1.6.1`), leave `url_parameter` out and give each
 tenant's credential a static row policy. `version_file` is the live version inventory
 the proof reads; [tenant-proof.md](tenant-proof.md) describes it and the windows.
+To send tenant traffic to several brokers, [pin each direct
+URL](tenant-proof.md#pin-several-brokers) in `broker.endpoints`.
 
 The server doesn't start if:
 
@@ -118,7 +120,8 @@ The server doesn't start if:
 - `proof.canaries` doesn't name two different tenants that have every tenant-bound
   dataset, or the audit key is shorter than 32 bytes.
 
-A tenant client reaches the same broker as the server, has no controller credential,
+A tenant client reaches the same broker as the server, or the pinned ones, has no
+controller credential,
 and its table filter shows only the tenant's own tables. Table definitions come from
 the server's own client, and only for the tenant's tables.
 

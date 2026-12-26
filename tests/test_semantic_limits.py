@@ -363,8 +363,8 @@ def test_an_ordinary_query_runs_with_the_memory_of_its_sketches_in_its_limit():
     items = f'"city" AS "city", {HLL} AS "u"'
     pinot, service = start(items, USERS, BY_CITY)
     assert run(service)["status"] in {"complete", "truncated"}
-    # A sketch of 2800 bytes for each group leaves room for 11983 of them.
-    assert "numGroupsLimit=11984" in pinot.queries[-1].options
+    # A sketch of 2828 bytes for each group leaves room for 11865 of them.
+    assert "numGroupsLimit=11866" in pinot.queries[-1].options
     pinot, service = start(items, USERS, BY_CITY)
     run(service, agent=False)
     assert "numGroupsLimit=20001" in pinot.queries[-1].options
@@ -375,7 +375,7 @@ def test_a_dry_run_has_the_options_and_the_budget_of_the_real_run():
     megabyte = {"max_sketch_state_bytes": 1024 * 1024}
     pinot, service = start(items, USERS, BY_CITY, policy=megabyte)
     plan = run(service, dry_run=True)["plan"]
-    assert "numGroupsLimit=375" in plan["options"]
+    assert "numGroupsLimit=371" in plan["options"]
     assert plan["groups"].startswith("estimated up to ")
     assert plan["groups"].endswith("of 10000 allowed")
     assert plan["memory"].startswith("estimated up to ")
@@ -496,6 +496,52 @@ def test_the_counts_of_a_structured_request_are_not_kept_in_an_agent_call():
     assert "rows" not in content
 
 
+def by_city(model, **request):
+    """Count the events of each city, in a call with a budget."""
+    pinot = FakePinot()
+    pinot.add(events_table(), ROWS)
+    service = serve(pinot, model)
+    asked = {"dataset": "events", "metrics": ["event_count"], "time": WEEK}
+    asked |= {"dimensions": ["city"]} | request
+    with deadlines.agent_budget():
+        return service.query_metrics(QueryRequest.model_validate(asked)).content
+
+
+@pytest.mark.parametrize("limit", [100, 5])
+def test_declared_values_do_not_bound_the_groups_of_a_metric(limit):
+    declared = ["city_01", "city_02"]
+    column = {"sensitivity": "public", "value_exposure": "enumerated"}
+    model = events_model(policy={"max_groups": 40}, columns={"city": column})
+    for dimension in model["dimensions"]:
+        if dimension["id"] == "city":
+            dimension["values"] = declared
+    content = by_city(model, limit=limit)
+    assert reasons(content) == ["GROUP_BUDGET_EXCEEDED"] and "rows" not in content
+    assert content["cost"]["answer_query_sent"] is False
+    # A filter is enforced, so a query with one is approved.
+    only = [{"dimension": "city", "op": "in", "values": declared}]
+    content = by_city(model, limit=limit, filters=only)
+    assert sorted(row[0] for row in content["rows"]) == declared
+
+
+def test_a_page_with_too_many_groups_is_refused():
+    pinot = FakePinot()
+    pinot.add(events_table(), ROWS)
+    service = serve(pinot, events_model(policy={"max_groups": 40}))
+
+    def count_too_few(sql, payload):
+        if 'AS "values_1"' in sql:
+            payload["resultTable"]["rows"][0][0] = 40
+
+    pinot.tamper = count_too_few
+    asked = {"dataset": "events", "metrics": ["event_count"], "time": WEEK}
+    asked |= {"dimensions": ["city"], "limit": 40}
+    content = service.query_metrics(QueryRequest.model_validate(asked)).content
+    assert reasons(content) == ["GROUP_BUDGET_EXCEEDED"] and "rows" not in content
+    # The main query ran, and its 41 rows gave the estimate away.
+    assert sent(pinot, "LIMIT 41")
+
+
 # What is read from the SQL.
 
 
@@ -538,12 +584,13 @@ def test_a_group_key_is_a_column_only_when_that_is_what_it_names(items, rest, ke
 @pytest.mark.parametrize(
     ("call", "size"),
     [
-        ('PERCENTILETDIGEST("score", 50)', 24360),
-        ('PERCENTILETDIGEST("score", 50, 200)', 48720),
-        ('PERCENTILETDIGEST("score", 50, 2 + 1)', 731),
-        ('PERCENTILETDIGEST95("score", 200)', 48720),
-        ('DISTINCTCOUNTHLL("user_id", 12)', 2800),
-        ('DISTINCTCOUNTHLL("user_id")', 2800),
+        ('PERCENTILETDIGEST("score", 50)', 51200),
+        ('PERCENTILETDIGEST("score", 50, 200)', 102400),
+        # A small compression is estimated as 100.
+        ('PERCENTILETDIGEST("score", 50, 2 + 1)', 51200),
+        ('PERCENTILETDIGEST95("score", 200)', 102400),
+        ('DISTINCTCOUNTHLL("user_id", 12)', 2828),
+        ('DISTINCTCOUNTHLL("user_id")', 2828),
     ],
 )
 def test_the_state_of_a_sketch_is_read_from_its_arguments(call, size):

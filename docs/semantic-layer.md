@@ -283,6 +283,7 @@ metrics:
 | `owner` | required | Who answers for the numbers. Every result names them. |
 | `description` | required | What one row of the table is. |
 | `dataset`, `measures`, `metrics` | required | See the sections below. |
+| `columns` | none | Set `sensitivity`, `classes`, `value_exposure` and `usable` for each physical column. See [column governance](column-governance.md). |
 | `dimensions`, `verified_queries`, `rules`, `policy` | none | See the sections below. |
 
 An `id` has small letters, digits and underscores, and starts with a letter. A metric and
@@ -493,6 +494,12 @@ no such marks, so load that data again to correct them. After a column is added 
 schema, reload the segments. Until then, the older ones count its default as a value, also
 with null vectors.
 
+The server always sends `enableNullHandling=false`, also for a table with null vectors, and
+writes `IS NULL` and `IS NOT NULL` where a model needs them. These read the null vectors
+without the option. So a real value that equals the default still counts, and each
+measure keeps its own rule for missing values. A group of the default value can also hold
+rows without a value, and a notice says so.
+
 Otherwise nobody can tell a missing value from a real one, for example with the default
 `0` of a metric column. Then the model has to say `missing: skip` to leave out every row
 with that value, or `missing: keep` to count them. A sum needs no such decision, because
@@ -574,6 +581,11 @@ on that column needs a decision about [missing values](#missing-values).
 
 A column that holds whole days stands for days of UTC and can't be split into days of
 another zone.
+
+In a table with upserts, replaced rows count for neither end of the data. Pinot's segment
+metadata still holds their times, so the server looks for the first and the newest row
+among those that are left. If it can't finish the look for the first one, it says nothing
+about where the data starts.
 
 ### Bucket columns
 
@@ -679,8 +691,12 @@ helm upgrade --install mcp-pinot ./helm/mcp-pinot \
   `2026-12-18`, can't be a time column.
 - A model can't use a JSON path, a map or a transformed column. Add a column with an
   ingestion transform instead.
-- Measures can't use columns with several values per row. Dimensions can, and then a row
-  counts for each of its values, and twice for a value that it has twice.
+- Measures can't use columns with several values per row. Dimensions can. In the
+  [agent profile](agent-profile.md), such a dimension is only for filters: `eq` and `in`
+  keep a row if any of its values matches, `ne` and `not_in` keep it if none does, and
+  grouping by it is refused with `MV_SEMANTICS_REQUIRED` before the query runs. The legacy
+  `query_metrics` tool still groups by it. A row then counts for each of its values, and
+  twice for a value that it has twice. Verified SQL is run as its owner wrote it.
 - Pinot adds up in `DOUBLE`. A sum that passes 2^53 on the way can be off in its last
   digits, even if the result is small.
 - A request takes up to five metrics, three dimensions and 20 filters. A value in a

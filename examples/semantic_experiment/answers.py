@@ -17,6 +17,7 @@ answer with neither is ungraded, and nothing guesses what it meant.
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import ipaddress
 import json
 from pathlib import Path
@@ -92,6 +93,21 @@ class Answer(_Frozen):
     text: str = Field(max_length=_MOST_TEXT)
     grade: Grade | None = None
     audit: Audit = Field(default_factory=Audit)
+    # The agent's second final text, after the one scripted reply to its question,
+    # and a grader's grade of it.
+    after_reply: str | None = Field(default=None, max_length=_MOST_TEXT)
+    after_grade: Grade | None = None
+    end_to_end_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+@dataclass(frozen=True)
+class Reply:
+    """What a runner returns when it has more to say than the final text."""
+
+    text: str
+    audit: Audit = field(default_factory=Audit)
+    after_reply: str | None = None
+    end_to_end_ms: float | None = None
 
 
 class Answers(_Frozen):
@@ -149,7 +165,7 @@ def load_answers(path: Path, plan: Mapping[str, Any]) -> tuple[dict[str, Answer]
 
 # Running.
 
-type Runner = Callable[[Mapping[str, Any], str, list[str]], str]
+type Runner = Callable[[Mapping[str, Any], str, list[str]], str | Reply]
 
 
 def _local(address: Any) -> bool:
@@ -190,8 +206,11 @@ def offline() -> Iterator[None]:
 
 
 def _retry(answer: Answer) -> bool:
-    found = grade_of(answer)[0]
-    return found is not None and found.outcome == "retry_later"
+    after = answer.after_grade or read_grade(answer.after_reply or "")
+    return any(
+        found is not None and found.outcome == "retry_later"
+        for found in (grade_of(answer)[0], after)
+    )
 
 
 def run(
@@ -208,7 +227,8 @@ def run(
     ``done`` keeps earlier answers, except those that said retry_later, which run
     again, as the design asks. A runner that raises gives a failed answer, and its
     error stays in the text. ``simulated`` marks the file; pass true when either the
-    runner or the kept answers are simulated.
+    runner or the kept answers are simulated. A runner whose own ``simulated``
+    attribute is true marks it too.
     """
     done = done or {}
     kept: list[dict[str, Any]] = []
@@ -219,19 +239,41 @@ def run(
                 kept.append(old.model_dump(exclude_defaults=True))
                 continue
             question = questions[trial["case"]]
-            scope = plan["cases"][trial["case"]].get("scope")
-            asked = {**trial, "scope": scope}
+            case = plan["cases"][trial["case"]]
+            record_only = trial["arm"] == "A" and case.get("kind") == "cost"
+            asked = {
+                **trial,
+                # A trial's own scope, such as a partner's tenant, wins over its case's.
+                "scope": trial.get("scope", case.get("scope")),
+                "synthetic": case.get("source") == "synthetic",
+                # Sent only if the agent asks back. Its gold never reaches a runner.
+                "clarification_reply": case.get("clarification_reply"),
+                # The baseline has no gate, so its cost cases are recorded. Those that
+                # should be answered may run what the gate and its budgets accept.
+                "record_only": record_only,
+                "run_within_budget": record_only and case.get("expect") == "rows",
+            }
+            more: dict[str, Any] = {}
             try:
-                text = str(runner(asked, question, TOOLS[trial["arm"]]))[:_MOST_TEXT]
+                found = runner(asked, question, TOOLS[trial["arm"]])
+                if isinstance(found, Reply):
+                    text = found.text[:_MOST_TEXT]
+                    more["audit"] = found.audit.model_dump(exclude_none=True)
+                    if found.after_reply is not None:
+                        more["after_reply"] = found.after_reply[:_MOST_TEXT]
+                    if found.end_to_end_ms is not None:
+                        more["end_to_end_ms"] = found.end_to_end_ms
+                else:
+                    text = str(found)[:_MOST_TEXT]
             except Exception as error:  # One broken session must not stop the rest.
                 failed = json.dumps({"outcome": "failed"})
                 text = f"runner raised {type(error).__name__}: {error}"[:2000]
                 text += f"\n```answer\n{failed}\n```"
-            kept.append({"trial": trial["id"], "text": text})
+            kept.append({"trial": trial["id"], "text": text, **more})
     return {
         "format": ANSWERS_FORMAT,
         "plan_sha256": plan["plan_sha256"],
-        "simulated": simulated,
+        "simulated": simulated or bool(getattr(runner, "simulated", False)),
         "runner": spec,
         "answers": kept,
     }

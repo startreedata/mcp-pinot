@@ -482,7 +482,8 @@ class Session:
         name, table = quote(time.column.name), self.bound.table
         # Without a condition, Pinot reads this from the metadata of the segments. For a
         # table with upserts, that takes an option with which replaced rows count, too.
-        # So no row is older or newer, but the last time still has to be looked for.
+        # So these only say where to look: the first and the last time of the rows that
+        # weren't replaced still have to be looked for.
         row, answer = self._one(
             f'SELECT MIN({name}) AS "first", MAX({name}) AS "last", '
             f'COUNT(*) AS "rows"\nFROM {quote(table.name)}\nLIMIT 1',
@@ -501,10 +502,16 @@ class Session:
             and end <= self.now
         )
         latest = end if is_newest else self._newest(time)
+        has_future = end > self.now
+        if has_future and table.is_upsert:
+            # The row that seemed to be from the future may have been replaced.
+            rule = f"{name} >= {time.clock.edge(self.now + 1)}"
+            [later] = self.count(["COUNT(*)"], [rule, time.has_time])
+            has_future = later > 0
         found = Seen(
             fresh=answer.fresh,
             has_undated=time.has_undated,
-            has_future=end > self.now,
+            has_future=has_future,
         )
         if latest is None:
             return found
@@ -539,16 +546,32 @@ class Session:
         return None
 
     def _oldest(self, time: BoundTime, first: float) -> int | None:
-        """Read the first time, or look for it if rows without one come before it."""
+        """Read the first time, or look for it if other rows can come before it.
+
+        Those are rows without a time, and in a table with upserts, replaced rows.
+        """
         start = _time(first, time.clock, up=False)
-        if first != time.column.default and is_instant(start):
+        is_time = first != time.column.default and is_instant(start)
+        is_upsert = self.bound.table.is_upsert
+        if is_time and not is_upsert:
             return start
         name = quote(time.column.name)
         rules = [times(time, self.now)]
         if not is_instant(start):
             rules.append(f"{name} >= {time.clock.edge(FIRST_MS)}")
+        # No row is older than a replaced one that was, so the days from there come
+        # first, because they need the fewest segments.
+        spans: list[list[str]] = [[]]
+        if is_time:
+            spans = [
+                [f"{name} < {time.clock.edge(start + days * DAY)}"] for days in (1, 7)
+            ] + spans
+        found = None
         try:
-            found = self._end(f'MIN({name}) AS "first"', rules)
+            for span in spans:
+                found = self._end(f'MIN({name}) AS "first"', [*rules, *span])
+                if found is not None:
+                    break
         except CheckFailedError:
             # This may have to read all rows, and the numbers are right without it.
             return None

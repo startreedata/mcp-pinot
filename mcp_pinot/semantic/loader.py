@@ -6,13 +6,14 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
-from typing import Any, get_args
+from typing import Any, get_args, get_origin
 
 from pydantic import ValidationError
 import yaml
 
 from . import expressions
 from .conditions import RANGES
+from .governance import conflicts, misuses, sql_misuses
 from .model import Dimension, Metric, Model, Scalar, VerifiedQuery
 from .request import Op
 from .templates import DEFAULT_FILTERS, LIMIT, RESERVED, TIME_RANGE, Template, prepare
@@ -96,7 +97,26 @@ def load_models(path: Path) -> Loaded:
             problems[file.name] = [f"id: {model.id} is also the id in {first}"]
         else:
             models[file.name] = model
+    for name, found in _differing_tags(models).items():
+        problems[name] = found
+        del models[name]
     return Loaded(models, problems)
+
+
+def _differing_tags(models: Mapping[str, Model]) -> dict[str, list[str]]:
+    """Find approved models that open what another one of the same table protects."""
+    approved = {
+        name: model for name, model in models.items() if model.status == "approved"
+    }
+    found: dict[str, list[str]] = {}
+    for name, model in approved.items():
+        for other, second in approved.items():
+            if columns := conflicts(model, second):
+                found.setdefault(name, []).append(
+                    f"columns: {', '.join(columns[:5])} needs the same tag as in "
+                    f"{other}, which has the same table"
+                )
+    return found
 
 
 def templates(model: Model) -> dict[str, Template]:
@@ -320,9 +340,15 @@ def _known_keys(steps: Sequence[int | str]) -> str:
     """Name the key that an unknown one looks like, or else all that there are."""
     *way, unknown = steps
     part: Any = Model
+    is_key = False
     for step in way:
-        if isinstance(step, str):
+        if is_key:
+            is_key = False
+        elif isinstance(step, str):
             part = part.model_fields[step].annotation
+            if get_origin(part) is dict:
+                # The next step is a key that the owner chose, such as a column.
+                is_key, part = True, get_args(part)[1]
             # A list of parts, or a part that can be left out, names the part first.
             while kinds := get_args(part):
                 part = kinds[0]
@@ -377,6 +403,7 @@ def _misfits(model: Model) -> Iterator[str]:
                 f"measures[{measure.id}].filters",
             )
     yield from _metrics(model)
+    yield from misuses(model)
     for rule in model.rules:
         for name in rule.applies_to:
             if name not in model.metric and name not in model.dimension:
@@ -568,6 +595,7 @@ def _query(model: Model, query: VerifiedQuery) -> Iterator[str]:
         except ValueError as error:
             yield f".sql: {error}"
             return
+        yield from (f".sql: {problem}" for problem in sql_misuses(model, template))
         for column in query.columns:
             if column.name not in template.columns:
                 yield f".columns: the SQL has no output column {column.name}"

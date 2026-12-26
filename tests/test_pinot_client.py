@@ -16,6 +16,7 @@ from mcp_pinot.pinot_client import (
     PinotClient,
     get_auth_credentials,
 )
+from mcp_pinot.semantic.deadlines import agent_budget
 
 
 @pytest.fixture
@@ -2230,6 +2231,21 @@ class TestQueryExecutionEvidence:
             "sqlOptionsMode=REJECT",
             "useMultistageEngine=true",
         }
+
+    def test_agent_grouping_uses_the_null_setting_of_its_probe(
+        self, mock_pinot_config, mock_native_http, native_query_response
+    ):
+        client = PinotClient(mock_pinot_config)
+        query = "SELECT id, COUNT(*) FROM test_table GROUP BY id LIMIT 20"
+        with agent_budget():
+            client.execute_query_with_metadata(query)
+        client.execute_query_with_metadata(query)
+        governed, usual = [
+            json.loads(request.content)["queryOptions"].split(";")
+            for request in mock_native_http.requests
+        ]
+        assert governed.count("enableNullHandling=false") == 1
+        assert not any(option.startswith("enableNullHandling=") for option in usual)
 
     def test_group_limit_applies_only_to_the_current_request(
         self, mock_pinot_config, mock_native_http, native_query_response

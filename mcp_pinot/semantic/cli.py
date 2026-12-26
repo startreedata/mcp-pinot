@@ -18,6 +18,7 @@ from .engine import Pinot
 from .loader import Loaded, ModelError, load_models
 from .locks import check_drift, lock_text, write_lock
 from .model import Model
+from .patterns import MAX_BYTES, read_patterns
 from .request import TOOLS, misfits
 from .service import QUERY, UNREACHABLE, VERIFIED, Service
 from .terms import closest
@@ -37,11 +38,11 @@ def main(argv: Sequence[str], pinot: Pinot) -> int:
             stream.reconfigure(encoding="utf-8")
     try:
         if args.command == "init":
-            return _init(args.table, args.output, pinot)
+            return _init(args.table, args.output, pinot, args.queries)
         if args.command == "validate":
             return _validate(args.path, pinot, args.offline, args.strict, args.lock)
         if args.command == "sync":
-            return _sync(args.path, args.lock, pinot)
+            return _sync(args.path, args.lock, pinot, args.segment_stats)
         if args.command == "drift":
             return _drift(args.path, args.lock, pinot)
         if args.command == "compile":
@@ -50,6 +51,14 @@ def main(argv: Sequence[str], pinot: Pinot) -> int:
             # Only this command needs it.
             from .evaluation import evaluate
 
+            if args.require_verified:
+                return evaluate(
+                    args.path,
+                    args.cases,
+                    pinot,
+                    as_json=args.json,
+                    require_verified=True,
+                )
             return evaluate(args.path, args.cases, pinot, as_json=args.json)
         return _query(args.path, args.request, pinot, args.json)
     except UNREACHABLE as error:
@@ -71,6 +80,12 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument(
         "-o", "--output", type=Path, help="new file to write, instead of printing"
     )
+    init.add_argument(
+        "--queries",
+        type=Path,
+        help="SQL file of reviewed queries, as evidence for sums; only column names "
+        "are kept",
+    )
     validate = commands.add_parser(
         "validate", help="check model files, and try all of their parts on Pinot"
     )
@@ -87,6 +102,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     sync.add_argument("path", type=Path, help="model file, or a folder of them")
     sync.add_argument("--lock", type=Path, required=True, help="lock file to write")
+    sync.add_argument(
+        "--segment-stats",
+        action="store_true",
+        help="also record the advisory cardinality of dimension columns per segment",
+    )
     drift = commands.add_parser(
         "drift", help="tell how models and their tables differ from a lock file"
     )
@@ -113,12 +133,26 @@ def _parser() -> argparse.ArgumentParser:
     evaluation.add_argument(
         "--json", action="store_true", help="print the structured result"
     )
+    evaluation.add_argument(
+        "--require-verified",
+        action="store_true",
+        help="also fail if a verified query has no matching case with its rows",
+    )
     return parser
 
 
-def _init(table: str, output: Path | None, pinot: Pinot) -> int:
+def _init(
+    table: str, output: Path | None, pinot: Pinot, queries: Path | None = None
+) -> int:
     table = without_type(table)
-    text = draft(table, pinot.get_table_definition(table) or {})
+    patterns = None
+    if queries is not None:
+        with queries.open("rb") as file:
+            content = file.read(MAX_BYTES + 1)
+        patterns = read_patterns(
+            content.decode("utf-8-sig", errors="replace"), table, pinot.database
+        )
+    text = draft(table, pinot.get_table_definition(table) or {}, patterns)
     if output is None:
         print(text, end="")
         return 0
@@ -159,8 +193,10 @@ def _validate(
     return int(errors > 0 or (strict and warnings > 0))
 
 
-def _sync(path: Path, lock: Path, pinot: Pinot) -> int:
-    text = lock_text(path, pinot)
+def _sync(path: Path, lock: Path, pinot: Pinot, segment_stats: bool = False) -> int:
+    text = lock_text(path, pinot, segment_stats=segment_stats)
+    if segment_stats:
+        print("Segment statistics are advisory: a snapshot that nothing relies on.")
     for entry in json.loads(text)["models"]:
         table = entry["table"]
         print(

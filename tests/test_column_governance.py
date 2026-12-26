@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from semantic_pinot import DAY, FakePinot, events_model, events_pinot, ms, serve
+from semantic_pinot import DAY, FakePinot, events_model, events_pinot, ms, serve, table
 import sqlglot
 
 from mcp_pinot.agent_answers import sql_answer
@@ -275,6 +275,31 @@ def test_a_lookup_only_lists_the_values_that_the_owner_approved() -> None:
     result = service.lookup_values(lookup).content
     assert {row[0] for row in result["rows"]} - {None} == {"web", "ios"}
     assert "android" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    ("kind", "approved", "stored", "expected"),
+    [
+        ("BIG_DECIMAL", "1.10", "1.1", [["1.1", 2]]),
+        ("BIG_DECIMAL", "0.00", "0", [["0", 2]]),
+        ("DOUBLE", "Infinity", float("inf"), [["Infinity", 2], [None, 1]]),
+        ("STRING", "1.10", "1.10", [["1.10", 2], [None, 1]]),
+    ],
+)
+def test_enumerated_lookup_matches_typed_values(kind, approved, stored, expected):
+    pinot = FakePinot()
+    rows = [{"x": stored}, {"x": stored}, {"x": None}]
+    pinot.add(table("events", {"x": kind}), rows)
+    model = events_model(
+        dataset={"table": "events"},
+        columns={"x": {**CLOSED, "value_exposure": "enumerated"}},
+        dimensions=[{"id": "x", "column": "x", "values": [approved]}],
+        measures=[{"id": "n", "aggregation": "count"}],
+        metrics=[{"id": "n", "measure": "n", "description": "Rows."}],
+    )
+    service = serve(pinot, model)
+    lookup = LookupRequest(dataset="events", dimension="x")
+    assert service.lookup_values(lookup).content["rows"] == expected
 
 
 # The ceiling of a caller.

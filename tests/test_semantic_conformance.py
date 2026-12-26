@@ -8,7 +8,7 @@ import pytest
 from semantic_pinot import DAY, HOUR, FakePinot, ms, serve, table
 
 from mcp_pinot.semantic.deadlines import agent_budget
-from mcp_pinot.semantic.request import QueryRequest
+from mcp_pinot.semantic.request import DescribeRequest, FindRequest, QueryRequest
 
 NOW = ms("2026-06-10T12:00:00")
 # One row is real and newest, and one is real and oldest.
@@ -149,6 +149,20 @@ def test_an_agent_cannot_group_by_several_values(dry_run):
     [reason] = answer["refusal"]["reasons"]
     assert reason["code"] == "MV_SEMANTICS_REQUIRED"
     assert pinot.queries == []
+
+
+def test_an_agent_is_not_offered_a_grouping_it_cannot_run():
+    _, service = several_values()
+    question = FindRequest(query="n by tag")
+    with agent_budget():
+        found = service.find_metrics(question).content
+        described = service.describe_dataset(DescribeRequest(dataset="t")).content
+    assert not any(f["tool"] == "query_metrics" for f in found.get("follow_ups", []))
+    assert found["datasets"][0]["dimensions"][0]["only_for_filters"]
+    assert described["dataset"]["dimensions"][0]["only_for_filters"]
+    legacy = service.find_metrics(question).content
+    assert legacy["follow_ups"][0]["arguments"]["dimensions"] == ["tag"]
+    assert "only_for_filters" not in legacy["datasets"][0]["dimensions"][0]
 
 
 def test_an_agent_can_filter_by_several_values():

@@ -12,7 +12,7 @@ from .compiler import Key, Statement, where
 from .conditions import Condition
 from .engine import EVERY_GROUP, UNREADABLE
 from .findings import Findings
-from .physical import Value, as_json, quote, shown_value
+from .physical import Value, as_json, coerce, quote, shown_value
 from .question import (
     Outcome,
     covered,
@@ -228,9 +228,18 @@ def _listed(
     """Leave out what a row with several values has next to an approved one."""
     if chosen.exposure != "enumerated":
         return rows
-    known = {str(as_json(value)) for value in chosen.values or ()}
-    stored = [(stored_value(chosen.column, row[0]), row) for row in rows]
-    return [row for value, row in stored if value is None or str(value) in known]
+    # Compare in the column's type. Pinot writes decimals without trailing
+    # zeros and infinity as text, unlike the bound values of the model.
+    known = set(chosen.values or ())
+    found = []
+    for row in rows:
+        try:
+            value = stored_value(chosen.column, row[0])
+            if value is None or coerce(value, chosen.column.type) in known:
+                found.append(row)
+        except ValueError:
+            raise CheckFailedError(UNREADABLE) from None
+    return found
 
 
 def _recount(

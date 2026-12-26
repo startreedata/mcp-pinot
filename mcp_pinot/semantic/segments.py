@@ -17,7 +17,8 @@ class SegmentSource(Protocol):
 
     def get_segment_columns(
         self, tableName: str, part: str, columns: list[str]
-    ) -> tuple[Any, Any]: ...
+    ) -> tuple[Any, Any]:
+        """Return the segment list and column metadata for one part of the table."""
 
 
 def part_stats(

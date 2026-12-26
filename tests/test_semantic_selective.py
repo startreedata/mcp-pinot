@@ -19,7 +19,9 @@ from mcp_pinot.semantic.locks import LockError, check_drift, lock_text, write_lo
 from mcp_pinot.semantic.patterns import read_patterns
 from mcp_pinot.semantic.quarantine import load_selectively
 from mcp_pinot.semantic.replay import unreplayed
+from mcp_pinot.semantic.request import QueryRequest
 from mcp_pinot.semantic.segments import part_stats
+from mcp_pinot.semantic.service import Service
 
 
 @pytest.fixture
@@ -56,6 +58,54 @@ def test_selective_loading_holds_back_only_the_drifted_model(setup):
     assert "out of date" in service.objections("SELECT city FROM other LIMIT 1")[0]
     assert service.objections("SELECT city FROM events LIMIT 1") == []
     assert pinot.queries == []
+
+
+@pytest.mark.parametrize(
+    ("name", "before"),
+    [
+        ("events", "complete"),  # Held id, also another model's table.
+        ("events_raw", "complete"),  # Held table, near a healthy model's id.
+        ("Events", "refused"),  # Ambiguous before the table changed.
+    ],
+)
+def test_selective_loading_never_redirects_to_another_dataset(tmp_path, name, before):
+    pinot = FakePinot()
+    for dataset, table_name, count in (
+        ("events", "events_raw", 2000),
+        ("mobile_events", "events", 1000),
+        ("event_raw", "mobile", 1000),
+    ):
+        model = events_model(id=dataset)
+        model["dataset"]["table"] = table_name
+        (tmp_path / f"{dataset}.json").write_text(json.dumps(model), "utf-8")
+        pinot.add(events_table(table_name), events(count))
+    lock = tmp_path / "semantic.lock"
+    write_lock(lock, lock_text(tmp_path, pinot), tmp_path)
+    loaded = load_models(tmp_path)
+
+    def ask(dataset):
+        request = QueryRequest(
+            dataset=dataset,
+            metrics=["event_count"],
+            time={"start": "2026-10-31", "end": "2026-11-07"},
+        )
+        return service.query_metrics(request).content
+
+    service = load_selectively(loaded, lock, pinot)
+    first = ask(name)
+    assert first["status"] == before
+    if before == "complete":
+        assert first["rows"] == [[831]]
+    drop_city(pinot, "events_raw")
+    service = load_selectively(loaded, lock, pinot)
+    assert list(service.quarantined) == ["events"]
+    pinot.queries.clear()
+    result = ask(name)
+    assert result["status"] == "refused", result.get("rows")
+    assert pinot.queries == []
+    # Healthy ids and their unambiguous aliases still work.
+    for healthy in ("mobile_events", "event_raw", "mobile", "Mobile"):
+        assert ask(healthy)["rows"] == [[403]]
 
 
 def test_selective_loading_stops_when_no_model_is_left(setup):
@@ -271,6 +321,18 @@ def test_reviewed_queries_give_evidence_but_no_literals():
     assert "secret" not in str(error.value)
 
 
+def test_skipping_a_statement_does_not_log_reviewed_sql(caplog):
+    patterns = read_patterns(
+        "EXPLAIN SELECT SUM(amount) FROM sales WHERE city = 'Oslo';"
+        "SELECT SUM(balance) FROM sales",
+        "sales",
+    )
+    assert patterns.queries == 1
+    assert patterns.summed == {"balance": 1}
+    assert "Oslo" not in caplog.text
+    assert "EXPLAIN SELECT" not in caplog.text
+
+
 def test_init_reads_reviewed_queries(tmp_path, capsys):
     pinot = FakePinot()
     pinot.add(table("sales", {}, {"amount": "INT"}), [])
@@ -297,8 +359,65 @@ def test_replay_coverage_needs_a_case_with_rows(tmp_path):
         "expect": {"status": "planned", "fields": {"status": "planned"}},
     }
     corpus = {"format": "pinot.semantic.eval/v1", "cases": [case]}
-    loaded = load_models(file)
-    assert loaded.problems == {}
-    assert unreplayed(loaded, Corpus.model_validate(corpus)) == ["events: everyone"]
+    service = Service.load(file, FakePinot())
+    assert unreplayed(service, Corpus.model_validate(corpus)) == ["events: everyone"]
     case["expect"] = {"status": "complete", "columns": ["n"], "rows": [[1]]}
-    assert unreplayed(loaded, Corpus.model_validate(corpus)) == []
+    assert unreplayed(service, Corpus.model_validate(corpus)) == []
+
+
+@pytest.mark.parametrize(
+    ("with_sibling", "dataset", "query_id", "missing"),
+    [
+        # An unambiguous table name, including the service's normalized spelling.
+        (False, "events", "everyone", False),
+        (False, "Events", "everyone", False),
+        # An exact dataset id wins over another model's table name.
+        (True, "events", "everyone", True),
+        # Invalid arguments are reported as case failures, not Python exceptions.
+        (False, [], "everyone", True),
+        (False, "events", [], True),
+        (False, "events", {}, True),
+    ],
+)
+def test_require_verified_credits_only_the_resolved_model(
+    tmp_path, capsys, with_sibling, dataset, query_id, missing
+):
+    pinot = FakePinot()
+    pinot.add(events_table(), events())
+    models = tmp_path / "models"
+    models.mkdir()
+    query = {
+        "id": "everyone",
+        "question": "How many events?",
+        "request": {"metrics": ["event_count"]},
+        "verified": {"by": "growth-data", "at": "2026-12-01"},
+    }
+    if with_sibling:
+        first = events_model(id="events", verified_queries=[query])
+        (models / "events.json").write_text(json.dumps(first), "utf-8")
+        query["request"]["metrics"] = ["revenue"]
+    model = events_model(id="summary", verified_queries=[query])
+    (models / "summary.json").write_text(json.dumps(model), "utf-8")
+    case = {
+        "id": "everyone",
+        "description": "All events",
+        "tool": "run_verified_query",
+        "arguments": {
+            "dataset": dataset,
+            "id": query_id,
+            "time": {"start": "2026-10-31", "end": "2026-11-07"},
+        },
+        "expect": {"status": "complete", "columns": ["event_count"], "rows": [[831]]},
+    }
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps({"format": "pinot.semantic.eval/v1", "cases": [case]}), "utf-8"
+    )
+    args = ["eval", str(models), str(cases), "--require-verified", "--json"]
+    assert cli.main(args, pinot) == int(missing)
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["ok"] is not missing
+    assert report["failed"] == int(not dataset or not query_id)
+    line = "No case checks the rows of verified query summary: everyone\n"
+    assert captured.err == (line if missing else "")

@@ -453,11 +453,18 @@ def check(service: Service, corpus: Corpus) -> list[dict[str, Any]]:
     return failures
 
 
-def evaluate(path: Path, cases: Path, pinot: Pinot, *, as_json: bool = False) -> int:
+def evaluate(
+    path: Path,
+    cases: Path,
+    pinot: Pinot,
+    *,
+    as_json: bool = False,
+    require_verified: bool = False,
+) -> int:
     """Replay the cases on the models at ``path``, and report on stdout.
 
-    Returns 0 if every case matches, 1 if one doesn't, and 2 if the file has no valid
-    cases. The report names the cases that fail, and says what is wrong, in brief.
+    Returns 0 if every case matches, 1 for a mismatch or missing required verified
+    query, and 2 if the file has no valid cases. Missing queries are named on stderr.
     """
     report: dict[str, Any]
     try:
@@ -467,11 +474,20 @@ def evaluate(path: Path, cases: Path, pinot: Pinot, *, as_json: bool = False) ->
         lines = [f"The case file is not valid: {line}" for line in error.problems]
         _print(report, as_json, lines)
         return UNUSABLE
-    failures = check(Service.load(path, pinot), corpus)
+    service = Service.load(path, pinot)
+    failures = check(service, corpus)
+    missing = []
+    if require_verified:
+        from .replay import unreplayed
+
+        # Use the same models and cases that were just evaluated.
+        missing = unreplayed(service, corpus)
+        for item in missing:
+            print(f"No case checks the rows of verified query {item}", file=sys.stderr)
     total = len(corpus.cases)
     report = {
         "format": REPORT_FORMAT,
-        "ok": not failures,
+        "ok": not failures and not missing,
         "cases_sha256": digest,
         "total": total,
         "passed": total - len(failures),
@@ -487,7 +503,7 @@ def evaluate(path: Path, cases: Path, pinot: Pinot, *, as_json: bool = False) ->
         lines.append(f"and {report['more_failures']} more cases fail")
     lines.append(f"{report['passed']} of {total} cases match.")
     _print(report, as_json, lines)
-    return MISMATCH if failures else 0
+    return MISMATCH if failures or missing else 0
 
 
 def _print(report: Mapping[str, Any], as_json: bool, lines: Sequence[str]) -> None:

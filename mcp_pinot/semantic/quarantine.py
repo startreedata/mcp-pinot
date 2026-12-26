@@ -10,11 +10,14 @@ import logging
 from pathlib import Path
 
 from .engine import Pinot
+from .findings import Findings
 from .guard import is_table, parse
 from .loader import Loaded
 from .locks import LockError, dependency_drift
 from .model import Model
-from .service import Service
+from .resolver import shown
+from .service import Entry, Service
+from .terms import words
 
 logger = logging.getLogger("mcp-pinot.semantic")
 
@@ -32,6 +35,28 @@ class SelectiveService(Service):
         """Serve ``loaded``, and keep the tables of ``quarantined`` models closed."""
         super().__init__(loaded, pinot, call_id=call_id)
         self.quarantined = dict(quarantined)
+        self._held_names = {
+            words(alias)
+            for model in quarantined.values()
+            for alias in (model.id, model.dataset.table)
+        }
+
+    def _find(self, name: str, findings: Findings) -> Entry | None:
+        """Holding a dataset must never redirect its callers to a different one."""
+        entry = super()._find(name, findings)
+        if entry is None or entry.model.id == name:
+            return entry
+        # An exact id takes precedence over a table alias. A normalized match
+        # must still be unique when the held models are taken into account.
+        if name in self.quarantined or (
+            name != entry.model.dataset.table and words(name) in self._held_names
+        ):
+            findings.refuse(
+                "NOT_FOUND_OR_NOT_PERMITTED",
+                f"There is no dataset {shown(name)} here.",
+            )
+            return None
+        return entry
 
     def objections(self, sql: str, is_multi_stage: bool = False) -> list[str]:
         """Also refuse SQL on the table of a held model that asks for checks.

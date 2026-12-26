@@ -37,7 +37,8 @@ def read_patterns(text: str, table: str, database: str = "") -> Patterns:
     if len(text.encode()) > MAX_BYTES:
         raise ValueError(f"the file of queries is larger than {MAX_BYTES} bytes")
     try:
-        statements = sqlglot.parse(text, read="trino")
+        # SQLGlot also quotes input in warnings for statements it skips.
+        statements = sqlglot.parse(text, read="trino", error_message_context=0)
     except (SqlglotError, RecursionError):
         raise ValueError("the file of queries can't be parsed as SQL") from None
     found = Patterns()

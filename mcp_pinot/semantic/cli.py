@@ -48,7 +48,18 @@ def main(argv: Sequence[str], pinot: Pinot) -> int:
         if args.command == "compile":
             return _compile(args.path, args.request, pinot, args.json)
         if args.command == "eval":
-            return _eval(args.path, args.cases, pinot, args.json, args.require_verified)
+            # Only this command needs it.
+            from .evaluation import evaluate
+
+            if args.require_verified:
+                return evaluate(
+                    args.path,
+                    args.cases,
+                    pinot,
+                    as_json=args.json,
+                    require_verified=True,
+                )
+            return evaluate(args.path, args.cases, pinot, as_json=args.json)
         return _query(args.path, args.request, pinot, args.json)
     except UNREACHABLE as error:
         print(trouble(error), file=sys.stderr)
@@ -128,27 +139,6 @@ def _parser() -> argparse.ArgumentParser:
         help="also fail if a verified query has no case that checks its rows",
     )
     return parser
-
-
-def _eval(
-    path: Path, cases: Path, pinot: Pinot, as_json: bool, require_verified: bool
-) -> int:
-    # Only this command needs it.
-    from .evaluation import evaluate
-
-    code = evaluate(path, cases, pinot, as_json=as_json)
-    if not require_verified:
-        return code
-    from .evaluation import UNUSABLE, load_cases
-    from .replay import unreplayed
-
-    if code == UNUSABLE:
-        return code
-    missing = unreplayed(load_models(path), load_cases(cases)[0])
-    # On stderr, so that the report on stdout stays one JSON object.
-    for item in missing:
-        print(f"No case checks the rows of verified query {item}", file=sys.stderr)
-    return max(code, int(bool(missing)))
 
 
 def _init(

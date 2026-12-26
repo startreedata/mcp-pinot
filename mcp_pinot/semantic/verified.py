@@ -58,7 +58,7 @@ from .syntax import (
     literal_value,
     takes_values,
 )
-from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Template, slot_of
+from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Partner, Template, slot_of
 from .terms import closest
 from .windows import describe
 
@@ -286,6 +286,7 @@ class _Written:
         self.table = {
             name.lower(): column for name, column in self.bound.table.columns.items()
         }
+        self.comparisons: dict[tuple[str, Partner], str] = {}
         self.extra: dict[str, str] = {}
         self.outputs = self._outputs()
 
@@ -343,7 +344,9 @@ class _Written:
             if groups is not None:
                 # Rows up to one more than the groups that are allowed count them.
                 fetch = max(fetch, groups + 1)
-        sql = self.template.render({**slots, LIMIT: str(fetch)}, extra)
+        sql = self.template.render(
+            {**slots, LIMIT: str(fetch)}, extra, comparisons=self.comparisons
+        )
         if denied := session.plan_cost(sql):
             findings.reasons.append(denied)
             return Outcome()
@@ -360,7 +363,10 @@ class _Written:
             return Outcome("planned", content | {"plan": {"sql": sql} | plan})
         if groups is not None and self.template.select.args.get("having"):
             probe = self.template.render(
-                {**slots, LIMIT: str(groups + 1)}, extra, before_having=True
+                {**slots, LIMIT: str(groups + 1)},
+                extra,
+                before_having=True,
+                comparisons=self.comparisons,
             )
             if self._over_budget(session.run(probe, options), groups + 1, groups):
                 return Outcome()
@@ -477,7 +483,7 @@ class _Written:
                 return ""
             texts = [f"{number:f}" for number in numbers]
             self.said.append(f"{item.name} {resolver.either(texts)}")
-            return ", ".join(self._number(item.name, number) for number in numbers)
+            return self._numbers(item.name, numbers)
         chosen = self.bound.dimensions[item.dimension]
         found = resolver.condition(
             chosen,
@@ -521,17 +527,35 @@ class _Written:
             )
         return ", ".join(literal(value, column.type) for value in values)
 
-    def _number(self, parameter: str, value: Decimal) -> str:
-        """Write a number for the SQL, with all of its digits next to a decimal."""
-        columns = map(str.lower, self.template.partners(parameter))
-        if all(
-            name in self.table and self.table[name].type == "BIG_DECIMAL"
-            for name in columns
-        ):
-            return literal(value, "BIG_DECIMAL")
-        text = f"{value:f}"
-        # Pinot takes a whole number beyond 64 bits for another one that fits.
-        return text if "." in text or abs(value) < 2**63 else f"{text}.0"
+    def _numbers(self, parameter: str, values: Sequence[Decimal]) -> str:
+        """Choose literals for each comparison without changing other uses."""
+
+        def written(value: Decimal, whole: bool) -> str:
+            if whole and value == value.to_integral_value():
+                value = Decimal(int(value))
+            text = f"{value:f}"
+            # Pinot takes a whole number beyond 64 bits for another one that fits.
+            return text if "." in text or abs(value) < 2**63 else f"{text}.0"
+
+        text = ", ".join(written(value, False) for value in values)
+        partners = self.template.partners(parameter)
+        for partner in partners:
+            column = self.table.get(partner.column)
+            if column is None:
+                continue
+            # BIG_DECIMAL accepts exact text, but a unary minus needs a number.
+            if column.type == "BIG_DECIMAL" and not partner.negated:
+                compared = ", ".join(literal(value, column.type) for value in values)
+            elif column.type in WHOLE or column.type == "BIG_DECIMAL":
+                # An INT comparison in FILTER needs 0, but NULLIF needs 0.0.
+                compared = ", ".join(written(value, True) for value in values)
+            else:
+                continue
+            if len(partners) == 1:
+                return compared
+            if compared != text:
+                self.comparisons[parameter, partner] = compared
+        return text
 
     # What comes back.
 
@@ -822,5 +846,4 @@ def _checked(item: Parameter, text: str) -> Decimal:
         raise ValueError(
             f"{item.name} is from {low:.15g} to {high:.15g}, not {resolver.shown(text)}"
         )
-    # In a FILTER, Pinot can't compare an INT with 1000.0.
-    return Decimal(int(value)) if value == value.to_integral_value() else value
+    return Decimal(int(value)) if is_whole else value

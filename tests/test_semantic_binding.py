@@ -2006,6 +2006,28 @@ def test_a_number_goes_into_sql_as_its_column_needs_it(rule, fits):
         assert answer["rows"] == [[sum(fits(row, Decimal(text)) for row in rows)]], text
 
 
+@pytest.mark.parametrize(
+    ("price", "written"),
+    [
+        ("9007199254740993.0", "9007199254740993"),
+        ("123456789.123456789", "'123456789.123456789'"),
+    ],
+)
+def test_a_decimal_comparison_stays_exact_when_a_parameter_is_reused(price, written):
+    sql = (
+        'SELECT COUNT(*) AS "n" FROM "t" '
+        'WHERE "price" = {{at}} AND "amount" >= {{at}} LIMIT {{limit}}'
+    )
+    at = {"name": "at", "type": "number", "minimum": 1, "maximum": 1e16}
+    query = verified("some", sql=sql, parameters=[at])
+    rows = [{"price": Decimal(text), "amount": 10**16} for text in (price, "1")]
+    columns = {"price": "BIG_DECIMAL", "amount": "LONG"}
+    _, service = small(rows, columns, verified_queries=[query])
+    answer = run(service, "some", parameters={"at": price})
+    assert answer["rows"] == [[1]]
+    assert f'"price" = {written} AND' in answer["provenance"]["sql"]
+
+
 def test_a_decimal_is_a_number_if_it_has_a_scale():
     sql = 'SELECT "x" AS "x" FROM "t" LIMIT {{limit}}'
     query = verified("all", sql=sql, columns=[{"name": "x", "scale": 0.01}])

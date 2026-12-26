@@ -47,6 +47,14 @@ _STAND_IN = re.compile(rf"\bSLOT__([A-Za-z0-9_]+?)__END\b|\b{_LIMIT_NUMBER}\b")
 
 
 @dataclass(frozen=True, slots=True)
+class Partner:
+    """The column compared with a slot and whether the SQL negates the slot."""
+
+    column: str
+    negated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Template:
     """Checked SQL.
 
@@ -66,7 +74,7 @@ class Template:
         extra: Sequence[str] = (),
         *,
         before_having: bool = False,
-        comparisons: Mapping[tuple[str, str], str] | None = None,
+        comparisons: Mapping[tuple[str, Partner], str] | None = None,
     ) -> str:
         """Put the literals in, in one pass, so that no literal is read as a slot."""
 
@@ -102,7 +110,7 @@ class Template:
                 name = slot_of(column)
                 if name is None:
                     continue
-                key = (name, _partner(column).lower())
+                key = (name, _partner(column))
                 if key in comparisons:
                     overrides[column.this.meta["start"]] = comparisons[key]
         return _STAND_IN.sub(written, text)
@@ -247,8 +255,8 @@ class Template:
             column.meta[GIVEN] = plain(values.get(slot_of(column) or ""))
         return select
 
-    def partners(self, parameter: str) -> set[str]:
-        """List the columns that a parameter is compared with, and "" for other uses."""
+    def partners(self, parameter: str) -> set[Partner]:
+        """List the comparisons of a parameter, with an empty name for other uses."""
         return set(map(_partner, self._places(parameter)))
 
     def near(self) -> Mapping[str, set[str | None]]:
@@ -471,17 +479,19 @@ def _is_special(select: exp.Select) -> bool:
     )
 
 
-def _partner(slot: exp.Column) -> str:
+def _partner(slot: exp.Column) -> Partner:
     """Return the one column that a slot is compared with, or else nothing."""
     node = slot.parent
-    while isinstance(node, exp.Paren):
+    negated = False
+    while isinstance(node, exp.Paren | exp.Neg):
+        negated |= isinstance(node, exp.Neg)
         node = node.parent
     if not isinstance(node, exp.Predicate):
-        return ""
+        return Partner("")
     sides = [side.unnest() for side in node.iter_expressions()]
     names = {side.name for side in sides if isinstance(side, exp.Column)}
     others = [name for name in names if not _STAND_IN.fullmatch(name)]
-    return others[0] if len(others) == 1 else ""
+    return Partner(others[0].lower(), negated) if len(others) == 1 else Partner("")
 
 
 def _sides(test: exp.Expr) -> list[exp.Expr]:

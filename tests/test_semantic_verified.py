@@ -552,15 +552,25 @@ def test_a_number_is_written_out_for_the_sql(pinot, kind, said, written, number)
     assert f'"amount" < {written}\n' in content["provenance"]["sql"]
 
 
-def test_one_number_can_be_a_double_and_an_integer_comparison(pinot):
-    total = 'SUM("amount") FILTER (WHERE "amount" > {{x}})'
+@pytest.mark.parametrize(
+    ("rule", "said", "written"),
+    [
+        ('"amount" > {{x}}', "0.0", '"amount" > 0'),
+        ('"amount" > -{{x}}', "1.0", '"amount" > -1'),
+        ('-({{x}}) < "amount"', "1.0", '-(1) < "amount"'),
+    ],
+)
+def test_one_number_can_be_a_double_and_an_integer_comparison(
+    pinot, rule, said, written
+):
+    total = f'SUM("amount") FILTER (WHERE {rule})'
     divisor = "COALESCE(NULLIF(" + total + ", {{x}}), 1)"
     item = f'ROUND(COUNT(*) / {divisor}, 1) AS "each"'
     params = [{"name": "x", "type": "number", "minimum": 0, "maximum": 9}]
     query = checked(select(item, 'AND "amount" <> 0'), parameters=params)
-    plan = ask(pinot, query, parameters={"x": "0.0"}, dry_run=True)["plan"]
+    plan = ask(pinot, query, parameters={"x": said}, dry_run=True)["plan"]
     # Both the calculation and the evidence for the divisor use the same types.
-    expected = 'COALESCE(NULLIF(SUM("amount") FILTER (WHERE "amount" > 0), 0.0), 1)'
+    expected = f'COALESCE(NULLIF(SUM("amount") FILTER (WHERE {written}), {said}), 1)'
     assert plan["sql"].count(expected) == 2
 
 

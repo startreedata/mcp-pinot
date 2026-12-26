@@ -58,7 +58,7 @@ from .syntax import (
     literal_value,
     takes_values,
 )
-from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Template, slot_of
+from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE, Partner, Template, slot_of
 from .terms import closest
 from .windows import describe
 
@@ -286,7 +286,7 @@ class _Written:
         self.table = {
             name.lower(): column for name, column in self.bound.table.columns.items()
         }
-        self.comparisons: dict[tuple[str, str], str] = {}
+        self.comparisons: dict[tuple[str, Partner], str] = {}
         self.extra: dict[str, str] = {}
         self.outputs = self._outputs()
 
@@ -528,13 +528,7 @@ class _Written:
         return ", ".join(literal(value, column.type) for value in values)
 
     def _numbers(self, parameter: str, values: Sequence[Decimal]) -> str:
-        """Keep decimal literals except where Pinot compares them with integers."""
-        columns = {name.lower() for name in self.template.partners(parameter)}
-        if all(
-            name in self.table and self.table[name].type == "BIG_DECIMAL"
-            for name in columns
-        ):
-            return ", ".join(literal(value, "BIG_DECIMAL") for value in values)
+        """Choose literals for each comparison without changing other uses."""
 
         def written(value: Decimal, whole: bool) -> str:
             if whole and value == value.to_integral_value():
@@ -543,20 +537,24 @@ class _Written:
             # Pinot takes a whole number beyond 64 bits for another one that fits.
             return text if "." in text or abs(value) < 2**63 else f"{text}.0"
 
-        # An INT comparison in FILTER needs 0, but NULLIF on a DOUBLE needs 0.0.
-        integers = {
-            name
-            for name in columns
-            if name in self.table and self.table[name].type in WHOLE
-        }
         text = ", ".join(written(value, False) for value in values)
-        if integers:
-            normalized = ", ".join(written(value, True) for value in values)
-            if integers == columns:
-                return normalized
-            if normalized != text:
-                for name in integers:
-                    self.comparisons[parameter, name] = normalized
+        partners = self.template.partners(parameter)
+        for partner in partners:
+            column = self.table.get(partner.column)
+            if column is None:
+                continue
+            # BIG_DECIMAL accepts exact text, but a unary minus needs a number.
+            if column.type == "BIG_DECIMAL" and not partner.negated:
+                compared = ", ".join(literal(value, column.type) for value in values)
+            elif column.type in WHOLE or column.type == "BIG_DECIMAL":
+                # An INT comparison in FILTER needs 0, but NULLIF needs 0.0.
+                compared = ", ".join(written(value, True) for value in values)
+            else:
+                continue
+            if len(partners) == 1:
+                return compared
+            if compared != text:
+                self.comparisons[parameter, partner] = compared
         return text
 
     # What comes back.

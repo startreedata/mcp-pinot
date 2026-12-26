@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.3.0] - 2026-12-25
+
 ### Added
 - Models can set column permissions and restrict value lookups. Agent grants
   can set a sensitivity ceiling.
@@ -14,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   follow-up answers. It keeps simulated runs separate from measured results.
 - Tenant mode can verify several pinned broker endpoints. Model owners can
   opt into selective startup checks and require replay of verified queries.
+
+### Changed
+- Sketch memory estimates are stricter, so grouped percentiles and approximate
+  distinct counts that ran before can now be refused with `SKETCH_STATE_EXCEEDED`.
+  At the default 32 MiB, one t-digest per group now fits about 655 groups. Narrow
+  the query or raise `policy.max_sketch_state_bytes`. See the
+  [size estimates](docs/semantic-limits.md#sketch-size-estimates).
 
 ### Fixed
 - Exact distinct counts stay in cost class C even with an indexed filter.

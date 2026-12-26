@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Verified SQL keeps decimal parameters such as `0.0` in functions like `NULLIF`
+  even when the same parameter needs an integer literal in a filter.
+
 ## [6.3.0] - 2026-12-25
 
 ### Added

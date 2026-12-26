@@ -552,6 +552,18 @@ def test_a_number_is_written_out_for_the_sql(pinot, kind, said, written, number)
     assert f'"amount" < {written}\n' in content["provenance"]["sql"]
 
 
+def test_one_number_can_be_a_double_and_an_integer_comparison(pinot):
+    total = 'SUM("amount") FILTER (WHERE "amount" > {{x}})'
+    divisor = "COALESCE(NULLIF(" + total + ", {{x}}), 1)"
+    item = f'ROUND(COUNT(*) / {divisor}, 1) AS "each"'
+    params = [{"name": "x", "type": "number", "minimum": 0, "maximum": 9}]
+    query = checked(select(item, 'AND "amount" <> 0'), parameters=params)
+    plan = ask(pinot, query, parameters={"x": "0.0"}, dry_run=True)["plan"]
+    # Both the calculation and the evidence for the divisor use the same types.
+    expected = 'COALESCE(NULLIF(SUM("amount") FILTER (WHERE "amount" > 0), 0.0), 1)'
+    assert plan["sql"].count(expected) == 2
+
+
 @pytest.mark.parametrize(
     ("kind", "said", "words"),
     [

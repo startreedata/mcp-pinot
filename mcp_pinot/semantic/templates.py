@@ -66,11 +66,12 @@ class Template:
         extra: Sequence[str] = (),
         *,
         before_having: bool = False,
+        comparisons: Mapping[tuple[str, str], str] | None = None,
     ) -> str:
         """Put the literals in, in one pass, so that no literal is read as a slot."""
 
         def written(match: re.Match[str]) -> str:
-            text = slots[match[1] or LIMIT]
+            text = overrides.get(match.start(), slots[match[1] or LIMIT])
             # In 5000-{{x}}, a negative number would start a comment.
             return f" {text}" if text.startswith("-") else text
 
@@ -92,6 +93,18 @@ class Template:
             )
             at = end - len("FROM")
             text = f"{text[:at].rstrip()}, {', '.join(extra)} {text[at:]}"
+        overrides: dict[int, str] = {}
+        if comparisons:
+            # A repeated slot can need different literals. Evidence copied into
+            # the SELECT list can contain more occurrences and shift positions.
+            select = _read(text)[1] if extra else self.select
+            for column in select.find_all(exp.Column):
+                name = slot_of(column)
+                if name is None:
+                    continue
+                key = (name, _partner(column).lower())
+                if key in comparisons:
+                    overrides[column.this.meta["start"]] = comparisons[key]
         return _STAND_IN.sub(written, text)
 
     def call_sql(self, call: exp.Anonymous) -> tuple[str, str]:

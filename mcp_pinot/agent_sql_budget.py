@@ -167,6 +167,8 @@ def _rules(select: exp.Select, table: Mapping[str, Column], bound: Bound) -> lis
         else:
             continue
         column = item.this
+        if isinstance(item, exp.EQ) and isinstance(item.expression, exp.Column):
+            column, values = item.expression, [column]
         if not isinstance(column, exp.Column):
             continue
         found = table.get(column.name.lower())

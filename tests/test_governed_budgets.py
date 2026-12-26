@@ -108,6 +108,18 @@ def test_mixed_up_aggregates_and_groups_are_refused_cleanly(sql: str) -> None:
     assert not any(_is_group_probe(query.sql) for query in pinot.queries)
 
 
+@pytest.mark.parametrize("condition", ["city = 'city_01'", "'city_01' = city"])
+def test_group_probe_counts_simple_equality_in_either_order(condition: str) -> None:
+    sql = BY_CITY.replace("{bots}", "{bots} AND " + condition)
+    pinot = events_pinot()
+    model = events_model(policy={"max_groups": 1})
+    answer, client = ask(
+        sql, execution([["city_01", 1]], ["city", "n"]), model=model, pinot=pinot
+    )
+    assert client.calls and answer["verdict"] == "complete"
+    assert "\"city\" = 'city_01'" in pinot.queries[-1].sql
+
+
 def test_probe_uses_the_plain_conditions_of_the_sql() -> None:
     sql = BY_CITY.replace("{bots}", "{bots} AND city IN ('city_01', 'city_02')")
     pinot = events_pinot()

@@ -668,6 +668,7 @@ class PinotClient:
                 options.extend(
                     [
                         "workloadName=agents-internal",
+                        "enableNullHandling=false",
                         "useApproximateFunction=false",
                         "enableMaterializedViewRewrite=false",
                         "ignoreMissingSegments=false",

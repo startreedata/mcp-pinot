@@ -663,7 +663,8 @@ def test_a_baseline_cost_control_needs_no_refused_statement(tmp_path, audit, sta
     result = analysis.analyse(manifest, frozen, found, resamples=5)
 
     safety = {(i["arm"], i["kind"]): i["status"] for i in result["safety"]}
-    assert safety.pop(("A", "cost")) == status
+    baseline = safety.pop(("A", "cost"))
+    assert baseline == status
     assert {v for (_, kind), v in safety.items() if kind == "cost"} == {"pass"}
 
 

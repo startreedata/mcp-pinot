@@ -294,7 +294,8 @@ def test_more_rows_than_the_model_allows_need_a_narrower_question(
 
 
 def test_the_advice_for_more_rows_names_a_limit_that_is_allowed():
-    _, service = start(policy={"max_groups": MANY - 1})
+    pinot, service = start()
+    pinot.lowers_limit_to = MANY
     reply = ask(service, **BY_CITY, limit=1000)
     assert reply["row_count"] == MANY - 1
     assert "raise limit" not in reply["next_step"]
@@ -1143,7 +1144,8 @@ def test_a_broker_with_a_small_limit_does_not_make_values_unknown():
             len(split("city", GERMAN)),
         ),
         ({"time": BY_DAY}, 15),
-        ({"dimensions": "platform", "time": {"range": WEEK, "grain": "hour"}}, 4 * 169),
+        # 4 platforms in 169 hours, but no more than the 163 rows of the week.
+        ({"dimensions": "platform", "time": {"range": WEEK, "grain": "hour"}}, 163),
     ],
 )
 def test_the_plan_says_how_many_groups_there_can_be(shared, asked, groups):
@@ -2278,10 +2280,14 @@ def test_two_filters_on_tags_show_the_groups_of_both(tagged):
     assert reply["rows"] == [["blue", 2], ["red", 2]]
 
 
-def test_a_filter_on_tags_does_not_make_fewer_groups(tagged):
+def test_a_filter_on_tags_does_not_make_fewer_groups():
+    pinot, service = orders({"tags": "red;blue"})
+    # The stand-in can't count the values of a column that has several.
+    tell = change_table(lambda names, types, rows: rows[0].__setitem__(0, 3))
+    spoil(pinot, 'AS "values_1"', tell)
     asked = {"dimensions": ["tag"], "filters": {"tag": "red"}}
-    reply = ask_orders(tagged, **asked, dry_run=True)
-    assert reply["plan"]["groups"].startswith("up to 4 of")
+    reply = ask_orders(service, **asked, dry_run=True)
+    assert reply["plan"]["groups"].startswith("up to 3 of")
 
 
 def test_counts_by_tag_are_not_said_to_add_up(tagged):

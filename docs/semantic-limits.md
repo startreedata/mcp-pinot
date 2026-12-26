@@ -14,6 +14,15 @@ The HTTP client bounds connection and read inactivity. A slow continuous respons
 still take longer to return. The service discards late rows. The deadline does not
 cancel work already running on Pinot.
 
+## Groups of compiled metrics
+
+Before the main query, the groups are estimated from the values of each key. Only an
+`eq` or `in` filter of the query, or a `BOOLEAN` column, limits these without a probe.
+The `values` of a dimension or of an enumerated column don't, because no query is held
+to them. If the answer has more rows than `max_groups`, the call is refused with
+`GROUP_BUDGET_EXCEEDED` and no rows are shown. A query with a smaller `limit` can't
+show that, and the probe's count is approximate.
+
 ## SQL that an owner wrote
 
 In an agent call, the SQL of a verified query is read for the groups it makes and the state of its aggregates:

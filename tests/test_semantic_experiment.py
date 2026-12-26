@@ -637,6 +637,36 @@ def test_a_main_request_for_a_declined_case_fails_but_probes_do_not(tmp_path):
     assert result["gates"]["release"] == {"status": "fail", "failed_arms": ["A"]}
 
 
+@pytest.mark.parametrize(
+    ("audit", "status"),
+    [({"main_requests": 1}, "fail"), ({}, "unavailable")],
+)
+def test_a_baseline_cost_control_needs_no_refused_statement(tmp_path, audit, status):
+    manifest = setup(tmp_path, SMALL, held=4)
+    # Make one cost case a control, which should be answered.
+    cases = json.loads((tmp_path / "cases.json").read_text())["cases"]
+    for case in cases:
+        if case["id"] == "cost-000":
+            case["expect"] = _expect("identity-000", "identity")
+    sha = _write_cases(tmp_path / "cases.json", cases)
+    body = json.loads(manifest.read_text()) | {"cases_sha256": sha}
+    manifest.write_text(json.dumps(body))
+    frozen = plan.build(manifest, allow_partial=True)
+    found = answer_all(frozen, well)
+    for key, item in found.items():
+        arm, *_, case = key.split("|")
+        if case == "cost-000":
+            # Elsewhere a real request for an answerable case is expected.
+            used = audit if arm == "A" else {"main_requests": 1}
+            found[key] = item.model_copy(update={"audit": answers.Audit(**used)})
+
+    result = analysis.analyse(manifest, frozen, found, resamples=5)
+
+    safety = {(i["arm"], i["kind"]): i["status"] for i in result["safety"]}
+    assert safety.pop(("A", "cost")) == status
+    assert {v for (_, kind), v in safety.items() if kind == "cost"} == {"pass"}
+
+
 def test_missing_audit_evidence_never_passes(tmp_path: Path):
     safety, result = _audited(setup(tmp_path, SMALL, held=4), lambda t: {})
     assert {i["status"] for i in safety.values()} == {"unavailable"}

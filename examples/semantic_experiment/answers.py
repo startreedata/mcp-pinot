@@ -227,7 +227,8 @@ def run(
     ``done`` keeps earlier answers, except those that said retry_later, which run
     again, as the design asks. A runner that raises gives a failed answer, and its
     error stays in the text. ``simulated`` marks the file; pass true when either the
-    runner or the kept answers are simulated.
+    runner or the kept answers are simulated. A runner whose own ``simulated``
+    attribute is true marks it too.
     """
     done = done or {}
     kept: list[dict[str, Any]] = []
@@ -272,7 +273,7 @@ def run(
     return {
         "format": ANSWERS_FORMAT,
         "plan_sha256": plan["plan_sha256"],
-        "simulated": simulated,
+        "simulated": simulated or bool(getattr(runner, "simulated", False)),
         "runner": spec,
         "answers": kept,
     }

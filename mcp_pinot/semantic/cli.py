@@ -48,18 +48,7 @@ def main(argv: Sequence[str], pinot: Pinot) -> int:
         if args.command == "compile":
             return _compile(args.path, args.request, pinot, args.json)
         if args.command == "eval":
-            # Only this command needs it.
-            from .evaluation import evaluate
-
-            if args.require_verified:
-                return evaluate(
-                    args.path,
-                    args.cases,
-                    pinot,
-                    as_json=args.json,
-                    require_verified=True,
-                )
-            return evaluate(args.path, args.cases, pinot, as_json=args.json)
+            return _eval(args.path, args.cases, pinot, args.json, args.require_verified)
         return _query(args.path, args.request, pinot, args.json)
     except UNREACHABLE as error:
         print(trouble(error), file=sys.stderr)
@@ -136,9 +125,20 @@ def _parser() -> argparse.ArgumentParser:
     evaluation.add_argument(
         "--require-verified",
         action="store_true",
-        help="also fail if a verified query has no case that checks its rows",
+        help="also fail if a verified query has no matching case with its rows",
     )
     return parser
+
+
+def _eval(
+    path: Path, cases: Path, pinot: Pinot, as_json: bool, require_verified: bool
+) -> int:
+    # Only this command needs it.
+    from .evaluation import evaluate
+
+    return evaluate(
+        path, cases, pinot, as_json=as_json, require_verified=require_verified
+    )
 
 
 def _init(

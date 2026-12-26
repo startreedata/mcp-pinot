@@ -81,13 +81,14 @@ def hash_bytes(column: Column) -> int:
 def fixed_count(
     dimension: BoundDimension, conditions: Sequence[Condition]
 ) -> int | None:
-    """Tell how many values a dimension can have, if that needs no probe."""
+    """Tell how many values a dimension can have, if that needs no probe.
+
+    The values that a model declares don't count, because no query is held to them.
+    """
     if dimension.column.single_value:
         for item in conditions:
             if item.column is dimension.column and item.op in {"eq", "in"}:
                 return max(1, len(item.values) + item.missing)
-    if dimension.values is not None:
-        return len(dimension.values) + 1
     return 2 if dimension.column.type == "BOOLEAN" else None
 
 

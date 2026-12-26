@@ -74,8 +74,10 @@ mcp-pinot semantic eval examples/semantic_models/airline_stats.yaml \
   examples/semantic_eval/airline_verified.json --require-verified --json
 ```
 
-`--require-verified` also exits with 1, and names the query on stderr, if a verified
-query of an approved model has no case with rows. To schedule it safely:
+`--require-verified` also exits with 1 if a verified query of an approved model didn't
+run in a matching case with rows. It names the query on stderr, and in
+`missing_verified` of the JSON report, whose `ok` is then false. A dry run or a failing
+case doesn't count. To schedule it safely:
 
 - Run it nightly, from the reviewed branch, with a read-only Pinot token that can read
   only the tables of these models.

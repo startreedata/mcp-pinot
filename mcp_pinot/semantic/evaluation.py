@@ -35,7 +35,7 @@ from .deadlines import agent_budget
 from .engine import Pinot
 from .request import TOOLS, misfits, place_of
 from .results import Result, invalid
-from .service import Service
+from .service import VERIFIED, Service
 
 REPORT_FORMAT = "pinot.semantic.report/v1"
 SCORE_FORMAT = "pinot.semantic.score/v1"
@@ -438,12 +438,27 @@ def run_case(service: Service, case: Case) -> dict[str, Any]:
     return result.content
 
 
-def check(service: Service, corpus: Corpus) -> list[dict[str, Any]]:
-    """Run every case, and list those that fail, with what is wrong."""
+def check(
+    service: Service, corpus: Corpus, replayed: set[tuple[str, str]] | None = None
+) -> list[dict[str, Any]]:
+    """Run every case, and list those that fail, with what is wrong.
+
+    ``replayed`` collects the model and the verified query, as the results name them,
+    of each case whose rows match.
+    """
     failures = []
     for case in corpus.cases:
         try:
-            found = problems_of(case.expect, run_case(service, case))
+            content = run_case(service, case)
+            found = problems_of(case.expect, content)
+            if (
+                replayed is not None
+                and case.tool == VERIFIED
+                and case.expect.rows is not None
+                and not found
+            ):
+                origin = content.get("provenance", {})
+                replayed.add((origin["model"], origin["verified_query"]))
         except Exception as error:  # One broken case must not hide the others.
             found = [_clip(f"raised {type(error).__name__}: {error}")]
         if found:
@@ -463,8 +478,10 @@ def evaluate(
 ) -> int:
     """Replay the cases on the models at ``path``, and report on stdout.
 
-    Returns 0 if every case matches, 1 for a mismatch or missing required verified
-    query, and 2 if the file has no valid cases. Missing queries are named on stderr.
+    Returns 0 if every case matches, 1 if one doesn't, and 2 if the file has no valid
+    cases. The report names the cases that fail, and says what is wrong, in brief.
+    With ``require_verified``, it is also 1 if no matching case has the rows of a
+    verified query, which the report and stderr then name.
     """
     report: dict[str, Any]
     try:
@@ -475,15 +492,15 @@ def evaluate(
         _print(report, as_json, lines)
         return UNUSABLE
     service = Service.load(path, pinot)
-    failures = check(service, corpus)
+    replayed: set[tuple[str, str]] = set()
+    failures = check(service, corpus, replayed if require_verified else None)
     missing = []
     if require_verified:
-        from .replay import unreplayed
-
-        # Use the same models and cases that were just evaluated.
-        missing = unreplayed(service, corpus)
-        for item in missing:
-            print(f"No case checks the rows of verified query {item}", file=sys.stderr)
+        for entry in service.entries.values():
+            model = entry.model
+            for query in model.verified_queries:
+                if (f"{model.id}@{model.version}", query.id) not in replayed:
+                    missing.append(f"{model.id}: {query.id}")
     total = len(corpus.cases)
     report = {
         "format": REPORT_FORMAT,
@@ -495,6 +512,8 @@ def evaluate(
         "failures": failures[:_FAILURES],
         "more_failures": max(0, len(failures) - _FAILURES),
     }
+    if require_verified:
+        report["missing_verified"] = missing
     lines = []
     for item in report["failures"]:
         lines.append(f"FAIL {item['id']} ({item['tool']})")
@@ -503,7 +522,10 @@ def evaluate(
         lines.append(f"and {report['more_failures']} more cases fail")
     lines.append(f"{report['passed']} of {total} cases match.")
     _print(report, as_json, lines)
-    return MISMATCH if failures or missing else 0
+    # On stderr, so that the report on stdout stays one JSON object.
+    for item in missing:
+        print(f"No matching case has the rows of {item}", file=sys.stderr)
+    return 0 if report["ok"] else MISMATCH
 
 
 def _print(report: Mapping[str, Any], as_json: bool, lines: Sequence[str]) -> None:

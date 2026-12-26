@@ -43,7 +43,7 @@ from .engine import UNREADABLE
 from .findings import Findings, Path, Reason
 from .loader import TIME_BUCKET
 from .model import Dimension, Metric
-from .physical import WHOLE, as_json, quote, shown_value
+from .physical import WHOLE, Column, as_json, quote, shown_value
 from .request import Filter, QueryRequest, TimeSpec
 from .results import fitting
 from .source import BrokerRules, CheckFailedError, Session
@@ -356,8 +356,7 @@ class Question:
             *(condition.sql for condition in self.conditions),
         ]
 
-    def _sizes(self, window: Window | None) -> Sizes:
-        """Count the values of the keys in a window, to estimate the groups in any."""
+    def _probe_columns(self) -> list[Column]:
         columns = [
             item.column
             for item in self.dimensions
@@ -367,8 +366,12 @@ class Question:
             measure = self.bound.measures[name]
             if measure.spec.aggregation == "distinct_count" and measure.column:
                 columns.append(measure.column)
+        return columns
+
+    def _sizes(self, window: Window | None) -> Sizes:
+        """Count the values of the keys in a window, to estimate the groups in any."""
         rules = self._where(window)
-        counts = self.session.counts(columns, rules)
+        counts = self.session.counts(self._probe_columns(), rules)
 
         def sizes(counts: Counts) -> Sizes:
             return lambda other: estimate(
@@ -520,6 +523,10 @@ class Question:
         """Find a shorter range that fits and can have rows."""
         part = self._longest(window, size_of)
         if part and size_of is None:
+            # An overlong request should not trigger a cardinality probe just
+            # to offer a different window. Only suggest what we can size here.
+            if self._probe_columns():
+                return None
             part = self._longest(part, self._sizes(part))
         if part is None or (part.start, part.end) == (window.start, window.end):
             return None
@@ -587,7 +594,10 @@ class Question:
         if self.request.dry_run:
             return Outcome("planned", self._plan(statement, size, options))
         answer = self.session.select(statement, options)
-        groups = len(answer.rows) if everything else 0
+        # Even a single page can exceed the model budget. Reaching a lower
+        # broker limit only means the page may be truncated.
+        over = len(answer.rows) > self.policy.max_groups
+        groups = len(answer.rows) if everything or over else 0
         if answer.reason and answer.reason.code == "NUM_GROUPS_LIMIT_REACHED":
             groups = self._groups_limit(size)
         elif answer.reason:

@@ -449,6 +449,51 @@ def test_the_json_reminder_is_validated_and_fenced(
     assert [raw[-3]["content"], raw[-1]["content"]] == [first, second]
 
 
+def test_a_bare_valid_grade_is_kept_without_a_reminder(models, tmp_path):
+    bare = '{"outcome": "answered", "rows": [[8]], "caveat": true}'
+    model = Scripted(Turn(bare))
+    runner = AgentRunner(model, events_pinot(), models, evidence=tmp_path / "out")
+
+    reply = runner(trial("C"), QUESTION, [])
+
+    assert reply.text == f"```answer\n{bare}\n```"
+    assert reply.audit.turns == 1
+    [file] = (tmp_path / "out").iterdir()
+    assert json.loads(file.read_text())["messages"][-1]["content"] == bare
+
+
+@pytest.mark.parametrize(
+    ("restated", "kept"),
+    [
+        ({"rows": [[8]], "caveat": True}, True),
+        ({"rows": [[7]], "caveat": True}, False),
+        ({"rows": [[8.0]], "caveat": True}, False),
+        ({"rows": [[8]]}, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "first",
+    [
+        'So: {"outcome": "answered", "rows": [[8]], "caveat": true}',
+        '```json\n{"outcome": "answered", "rows": [[8]], "caveat": true}\n```',
+    ],
+)
+def test_a_reminder_cannot_change_what_was_stated(models, first, restated, kept):
+    model = Scripted(Turn(first), Turn(block("answered", **restated)))
+
+    reply = AgentRunner(model, events_pinot(), models)(trial("C"), QUESTION, [])
+
+    assert (answers.read_grade(reply.text) is not None) is kept
+    assert reply.text.startswith(first)
+
+
+def test_a_simulated_runner_marks_its_answers():
+    plan = {"plan_sha256": "0" * 64, "cases": {}, "trials": []}
+    runner = AgentRunner(Scripted(), events_pinot(), simulated=True)
+
+    assert answers.run(plan, runner, {})["simulated"] is True
+
+
 def test_an_api_without_json_mode_gets_the_plain_reminder(models):
     class Refusing(Scripted):
         def complete_json(self, model, messages):

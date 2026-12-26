@@ -7,21 +7,18 @@ from unittest.mock import patch
 
 import pytest
 import requests
-from semantic_pinot import FakePinot, events, events_model, events_table, table
+from semantic_pinot import END, FakePinot, events, events_model, events_table, table
 
 from mcp_pinot.config import PinotConfig
 from mcp_pinot.pinot_client import PinotClient
 from mcp_pinot.semantic import cli, locks
 from mcp_pinot.semantic.draft import draft
-from mcp_pinot.semantic.evaluation import Corpus
 from mcp_pinot.semantic.loader import load_models
 from mcp_pinot.semantic.locks import LockError, check_drift, lock_text, write_lock
 from mcp_pinot.semantic.patterns import read_patterns
 from mcp_pinot.semantic.quarantine import load_selectively
-from mcp_pinot.semantic.replay import unreplayed
 from mcp_pinot.semantic.request import QueryRequest
 from mcp_pinot.semantic.segments import part_stats
-from mcp_pinot.semantic.service import Service
 
 
 @pytest.fixture
@@ -342,82 +339,80 @@ def test_init_reads_reviewed_queries(tmp_path, capsys):
     assert "column: amount" in capsys.readouterr().out
 
 
-def test_replay_coverage_needs_a_case_with_rows(tmp_path):
-    query = {
-        "id": "everyone",
-        "question": "How many events?",
-        "request": {"metrics": ["event_count"]},
-        "verified": {"by": "growth-data", "at": "2026-12-01"},
-    }
-    file = tmp_path / "events.json"
-    file.write_text(json.dumps(events_model(verified_queries=[query])), "utf-8")
-    case = {
-        "id": "everyone",
-        "description": "All events",
-        "tool": "run_verified_query",
-        "arguments": {"dataset": "events", "id": "everyone"},
-        "expect": {"status": "planned", "fields": {"status": "planned"}},
-    }
-    corpus = {"format": "pinot.semantic.eval/v1", "cases": [case]}
-    service = Service.load(file, FakePinot())
-    assert unreplayed(service, Corpus.model_validate(corpus)) == ["events: everyone"]
-    case["expect"] = {"status": "complete", "columns": ["n"], "rows": [[1]]}
-    assert unreplayed(service, Corpus.model_validate(corpus)) == []
+FIRST, SECOND = "other: everyone", "second: everyone"
 
 
 @pytest.mark.parametrize(
-    ("with_sibling", "dataset", "query_id", "missing"),
+    ("datasets", "change", "missing", "failed"),
     [
-        # An unambiguous table name, including the service's normalized spelling.
-        (False, "events", "everyone", False),
-        (False, "Events", "everyone", False),
-        # An exact dataset id wins over another model's table name.
-        (True, "events", "everyone", True),
-        # Invalid arguments are reported as case failures, not Python exceptions.
-        (False, [], "everyone", True),
-        (False, "events", [], True),
-        (False, "events", {}, True),
+        (["other", "second"], None, [], 0),
+        # A table that only one model has, and that is no id, still names its model.
+        (["events", "second"], None, [], 0),
+        (["Events", "second"], None, [], 0),
+        (["other"], "bad_dataset", [FIRST, SECOND], 1),
+        (["other"], "list_id", [FIRST, SECOND], 1),
+        (["other"], "dict_id", [FIRST, SECOND], 1),
+        # The table of the second model is the id of the first one, which is what runs.
+        (["other"], None, [SECOND], 0),
+        (["other", "second"], "dry_run", [FIRST, SECOND], 0),
+        (["other", "second"], "wrong_rows", [FIRST, SECOND], 2),
     ],
 )
-def test_require_verified_credits_only_the_resolved_model(
-    tmp_path, capsys, with_sibling, dataset, query_id, missing
+def test_require_verified_needs_a_matching_run_of_each_query(
+    tmp_path, capsys, monkeypatch, datasets, change, missing, failed
 ):
+    monkeypatch.setattr("mcp_pinot.semantic.service.clock.time_ns", lambda: END * 10**6)
     pinot = FakePinot()
-    pinot.add(events_table(), events())
-    models = tmp_path / "models"
-    models.mkdir()
+    folder = tmp_path / "models"
+    folder.mkdir()
     query = {
         "id": "everyone",
         "question": "How many events?",
         "request": {"metrics": ["event_count"]},
         "verified": {"by": "growth-data", "at": "2026-12-01"},
     }
-    if with_sibling:
-        first = events_model(id="events", verified_queries=[query])
-        (models / "events.json").write_text(json.dumps(first), "utf-8")
-        query["request"]["metrics"] = ["revenue"]
-    model = events_model(id="summary", verified_queries=[query])
-    (models / "summary.json").write_text(json.dumps(model), "utf-8")
-    case = {
-        "id": "everyone",
-        "description": "All events",
-        "tool": "run_verified_query",
-        "arguments": {
-            "dataset": dataset,
-            "id": query_id,
-            "time": {"start": "2026-10-31", "end": "2026-11-07"},
-        },
-        "expect": {"status": "complete", "columns": ["event_count"], "rows": [[831]]},
+    for name, source in (("other", "events"), ("second", "other")):
+        pinot.add(events_table(source), events())
+        model = events_model(id=name, verified_queries=[query])
+        model["dataset"]["table"] = source
+        (folder / f"{name}.json").write_text(json.dumps(model), "utf-8")
+    count = sum(not event["is_bot"] for event in events())
+    expect = {
+        "status": "complete",
+        "columns": ["event_count"],
+        "rows": [[count + (change == "wrong_rows")]],
     }
-    cases = tmp_path / "cases.json"
-    cases.write_text(
-        json.dumps({"format": "pinot.semantic.eval/v1", "cases": [case]}), "utf-8"
-    )
-    args = ["eval", str(models), str(cases), "--require-verified", "--json"]
-    assert cli.main(args, pinot) == int(missing)
-    captured = capsys.readouterr()
-    report = json.loads(captured.out)
-    assert report["ok"] is not missing
-    assert report["failed"] == int(not dataset or not query_id)
-    line = "No case checks the rows of verified query summary: everyone\n"
-    assert captured.err == (line if missing else "")
+    arguments = {"id": "everyone", "time": {"start": "2026-10-24", "end": "2026-11-08"}}
+    if change == "bad_dataset":
+        arguments["dataset"] = []
+    if change in ("list_id", "dict_id"):
+        arguments["id"] = [] if change == "list_id" else {}
+    if change == "dry_run":
+        arguments["dry_run"] = True
+        expect = {"status": "planned", "fields": {"status": "planned"}}
+    cases = [
+        {
+            "id": name.lower(),
+            "description": "All events",
+            "tool": "run_verified_query",
+            "arguments": {"dataset": name, **arguments},
+            "expect": expect,
+        }
+        for name in datasets
+    ]
+    file = tmp_path / "cases.json"
+    corpus = {"format": "pinot.semantic.eval/v1", "cases": cases}
+    file.write_text(json.dumps(corpus), "utf-8")
+    command = ["eval", str(folder), str(file), "--json"]
+
+    assert cli.main(command, pinot) == int(failed > 0)
+    plain = json.loads(capsys.readouterr().out)
+    assert (plain["ok"], plain["failed"]) == (not failed, failed)
+    assert "missing_verified" not in plain
+
+    assert cli.main([*command, "--require-verified"], pinot) == int(bool(missing))
+    out, err = capsys.readouterr()
+    assert json.loads(out) == plain | {"ok": not missing, "missing_verified": missing}
+    assert err.splitlines() == [
+        f"No matching case has the rows of {item}" for item in missing
+    ]

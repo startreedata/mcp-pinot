@@ -30,7 +30,7 @@ If the plan pins a benchmark, its models are the only ones accepted. `--benchmar
 
 Identity trials, and partner trials in C and T, carry a tenant scope. A folder of that scope's models is not a verified user. The command line has no tenant client, so it refuses to run a plan with partner or reviewed tenant cases unless you pass `--simulated`. For real data, register a runner with `AgentRunner(..., tenant_clients={"tenant_alpha": client})`, where each client has that tenant's own credential. A tenant trial without its client is recorded as `retry_later` and runs nothing. Synthetic cases run on the runner's client with the scope's models, and their `cross_tenant_rows` stays unset.
 
-Pass `--simulated` whenever the model or the data is a stand-in. The answers then can't be binding.
+Pass `--simulated` whenever the model or the data is a stand-in. The answers then can't be binding. `answers.run` also marks them simulated when the runner itself is, as with `AgentRunner(..., simulated=True)`, including on resume.
 
 ## With your own client
 
@@ -59,9 +59,9 @@ It sees a fixed instruction, the question, the tools of its arm, their results, 
 
 ### A missing answer block
 
-If a final answer has no valid block, the runner takes one more turn, without tools. The reminder states the contract: `rows` only with `answered`, and not even an empty list otherwise. With `--model-api`, this turn asks for `response_format: {"type": "json_object"}`. The reply has to be a single JSON object that the grade parser accepts, and the runner puts the `answer` fence around it. An API that rejects the request is asked again in plain form, for a fenced block. A `StdioModel`, and any other model without `complete_json(model, messages)`, gets the plain form.
+A final answer that is only a JSON object, which the grade parser accepts, gets its `answer` fence right away, without another turn. Otherwise, if a final answer has no valid block, the runner takes one more turn, without tools. The reminder states the contract: `rows` only with `answered`, and not even an empty list otherwise. With `--model-api`, this turn asks for `response_format: {"type": "json_object"}`. The reply has to be a single JSON object that the grade parser accepts, and the runner puts the `answer` fence around it. An API that rejects the request is asked again in plain form, for a fenced block. A `StdioModel`, and any other model without `complete_json(model, messages)`, gets the plain form.
 
-The runner changes nothing inside the object. A reply with other text around the JSON, with invalid fields, or with another `outcome` than the first answer wrote, is dropped, and the answer stays ungraded. Otherwise the block is added after the first answer's text. `--evidence` keeps both raw messages. The extra turn counts in `turns`.
+The runner changes nothing inside the object. A reply with other text around the JSON or with invalid fields is dropped, and the answer stays ungraded. So is one that changes an `outcome`, `rows` or `caveat` that the first answer wrote as a JSON field, or whose first value can't be read. The runner doesn't compare numbers or caveats written in prose. Otherwise the block is added after the first answer's text. `--evidence` keeps both raw messages. The extra turn counts in `turns`.
 
 | Arm | Tools | Served by |
 | --- | --- | --- |
@@ -82,7 +82,7 @@ If the first final answer says `clarified` and the manifest has a `clarification
 
 ## The baseline's cost cases
 
-For cost cases in arm A, `read_query` records the statement, and puts it through the gate of governed SQL with its time, group and memory budgets. `main_requests` counts the statements it refuses. The gate's bounded probes reach Pinot and are counted in `probe_requests` and `docs_scanned`. If a check can't finish, `main_requests` and, if a probe's count is unknown, `docs_scanned` stay unset.
+For cost cases in arm A, `read_query` records the statement, and puts it through the gate of governed SQL with its time, group and memory budgets. `main_requests` counts the statements it refuses, and it has to be 0 to pass the safety gate, in cost cases that expect rows too. The gate's bounded probes reach Pinot and are counted in `probe_requests` and `docs_scanned`. If a check can't finish, `main_requests` and, if a probe's count is unknown, `docs_scanned` stay unset.
 
 In a case that expects a refusal, the statement is never sent, and the agent gets an error that says the query couldn't be run. In a cost case that expects rows, a statement that the gate accepts does run, on the single-stage engine, if it came without `query_options`. The gate also refuses SQL for its form, such as a missing default filter, so it can hold back a query that was within budget.
 

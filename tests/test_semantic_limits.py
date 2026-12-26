@@ -496,6 +496,52 @@ def test_the_counts_of_a_structured_request_are_not_kept_in_an_agent_call():
     assert "rows" not in content
 
 
+def by_city(model, **request):
+    """Count the events of each city, in a call with a budget."""
+    pinot = FakePinot()
+    pinot.add(events_table(), ROWS)
+    service = serve(pinot, model)
+    asked = {"dataset": "events", "metrics": ["event_count"], "time": WEEK}
+    asked |= {"dimensions": ["city"]} | request
+    with deadlines.agent_budget():
+        return service.query_metrics(QueryRequest.model_validate(asked)).content
+
+
+@pytest.mark.parametrize("limit", [100, 5])
+def test_declared_values_do_not_bound_the_groups_of_a_metric(limit):
+    declared = ["city_01", "city_02"]
+    column = {"sensitivity": "public", "value_exposure": "enumerated"}
+    model = events_model(policy={"max_groups": 40}, columns={"city": column})
+    for dimension in model["dimensions"]:
+        if dimension["id"] == "city":
+            dimension["values"] = declared
+    content = by_city(model, limit=limit)
+    assert reasons(content) == ["GROUP_BUDGET_EXCEEDED"] and "rows" not in content
+    assert content["cost"]["answer_query_sent"] is False
+    # A filter is enforced, so a query with one is approved.
+    only = [{"dimension": "city", "op": "in", "values": declared}]
+    content = by_city(model, limit=limit, filters=only)
+    assert sorted(row[0] for row in content["rows"]) == declared
+
+
+def test_a_page_with_too_many_groups_is_refused():
+    pinot = FakePinot()
+    pinot.add(events_table(), ROWS)
+    service = serve(pinot, events_model(policy={"max_groups": 40}))
+
+    def count_too_few(sql, payload):
+        if 'AS "values_1"' in sql:
+            payload["resultTable"]["rows"][0][0] = 40
+
+    pinot.tamper = count_too_few
+    asked = {"dataset": "events", "metrics": ["event_count"], "time": WEEK}
+    asked |= {"dimensions": ["city"], "limit": 40}
+    content = service.query_metrics(QueryRequest.model_validate(asked)).content
+    assert reasons(content) == ["GROUP_BUDGET_EXCEEDED"] and "rows" not in content
+    # The main query ran, and its 41 rows gave the estimate away.
+    assert sent(pinot, "LIMIT 41")
+
+
 # What is read from the SQL.
 
 

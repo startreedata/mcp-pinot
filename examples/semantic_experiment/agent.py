@@ -44,7 +44,16 @@ from mcp_pinot.semantic.deadlines import agent_budget
 from mcp_pinot.semantic.loader import Loaded, load_models
 from mcp_pinot.semantic.service import Service
 
-from .answers import _BLOCK, _MOST_TEXT, TOOLS, Audit, Reply, _local, read_grade
+from .answers import (
+    _BLOCK,
+    _MOST_TEXT,
+    TOOLS,
+    Audit,
+    Grade,
+    Reply,
+    _local,
+    read_grade,
+)
 from .plan import TENANT_SCOPE
 
 INSTRUCTIONS = (
@@ -79,7 +88,8 @@ REMINDER = (
 )
 # For a model API that can be held to JSON. The harness adds the fence itself.
 JSON_REMINDER = f"{_CONTRACT}Reply with only the JSON object and no other text."
-_OUTCOME = re.compile(r'"outcome"\s*:\s*"([a-z_]+)"')
+# A grade field as a text wrote it, whether or not the text is a valid block.
+_STATED = re.compile(r'"(outcome|rows|caveat)"\s*:\s*')
 # The tools whose result has to say whether the question's own query was sent.
 _ANSWERING = frozenset({"query_metrics", "run_verified_query", "lookup_values"})
 _STATEMENTS = frozenset(
@@ -587,6 +597,10 @@ class AgentRunner:
             nonlocal turns
             if read_grade(text[-_MOST_TEXT:]) is not None:
                 return text[-_MOST_TEXT:]
+            # A valid object without its fence needs no restating.
+            bare = _answer_block(text)
+            if bare is not None and len(bare) <= _MOST_TEXT:
+                return bare
             turns += 1
             try:
                 block = await asyncio.to_thread(self._remind, trial["model"], messages)
@@ -594,10 +608,8 @@ class AgentRunner:
                 return _final("retry_later", f"model unavailable: {error}")
             except ValueError:
                 return text[-_MOST_TEXT:]
-            stated = _OUTCOME.findall(text)
             grade = read_grade(block or "")
-            # A restatement that names another outcome is not the same answer.
-            if grade is None or (stated and stated[-1] != grade.outcome):
+            if grade is None or _contradicts(text, grade):
                 return text[-_MOST_TEXT:]
             found = f"{text}\n\n{block}"
             if read_grade(found) != grade:  # The text left a fence open.
@@ -799,6 +811,38 @@ class AgentRunner:
         }
         text = json.dumps(content, indent=2, default=str)
         (self.evidence / f"{name}.json").write_text(text, encoding="utf-8")
+
+
+def _answer_block(reply: str) -> str | None:
+    """Take a reply that is an answer block, or one JSON object to put in a fence.
+
+    Nothing in the object is changed, and one that the grade parser rejects is None.
+    """
+    text = reply.strip()
+    if text.startswith("{") and text.endswith("}") and "```" not in text:
+        text = f"```answer\n{text}\n```"
+    return text if read_grade(text) is not None else None
+
+
+def _contradicts(text: str, grade: Grade) -> bool:
+    """Tell whether a grade changes an outcome, rows or caveat that a text wrote.
+
+    The last value of each field counts. One that can't be read can't be confirmed.
+    Empty or null rows are the same as none.
+    """
+    stated: dict[str, Any] = {}
+    decoder = json.JSONDecoder()
+    for found in _STATED.finditer(text):
+        try:
+            stated[found[1]] = decoder.raw_decode(text, found.end())[0]
+        except (ValueError, RecursionError):
+            return True
+    if stated.get("rows", []) is None:
+        stated["rows"] = []
+    given = grade.model_dump(mode="json")
+    given["rows"] = given["rows"] or []
+    # Compared as JSON, so that 1, 1.0 and true stay different.
+    return any(json.dumps(v) != json.dumps(given[k]) for k, v in stated.items())
 
 
 def _final(outcome: str, why: str) -> str:

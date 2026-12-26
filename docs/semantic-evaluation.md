@@ -4,13 +4,15 @@ This page covers two things that are easy to mix up. The first is a replay: froz
 
 ## Replay
 
-`mcp_pinot.semantic.evaluation.evaluate(path, cases, pinot, *, as_json=False)` loads the approved models at `path`, sends the request of each case to its tool as the server does, and reports on stdout. A request that doesn't fit its tool is refused with `INVALID_REQUEST`, as the server refuses it, so a case can expect that. It returns:
+`mcp_pinot.semantic.evaluation.evaluate(path, cases, pinot, *, as_json=False, require_verified=False)` loads the approved models at `path`, sends the request of each case to its tool as the server does, and reports on stdout. A request that doesn't fit its tool is refused with `INVALID_REQUEST`, as the server refuses it, so a case can expect that. It returns:
 
-- 0 when every case matches.
-- 1 when a case doesn't, or a tool raised.
+- 0 when every case matches and any required coverage check passes.
+- 1 when a case fails, a tool raises, or required coverage is missing.
 - 2 when the case file is not valid. Nothing runs then.
 
 The report is text, or with `as_json` an object with `ok`, `total`, `passed`, `failed`, `failures` and `cases_sha256`. It names at most 25 failing cases with at most 8 problems each, cut to 160 characters, so a broken table can't flood a log. `cases_sha256` is the hash of the file, so a result can say which cases it ran.
+
+With `require_verified=True` (CLI `--require-verified`), the JSON report includes `missing_verified`. Each approved query needs a successful case with matching rows. The result identifies the model and query that actually ran, even if the request used a table alias. A nonempty list sets `ok` to false. See the [verified replay example](semantic-lifecycle.md#replay-verified-queries-on-a-schedule).
 
 To try the canonical example on the stock Pinot 1.5.1 batch QuickStart, which has 9746 rows in `airlineStats`, use `examples/semantic_models` and `examples/semantic_eval/airline_stats.json`. Run the following from the checkout.
 

@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [size estimates](docs/semantic-limits.md#sketch-size-estimates).
 
 ### Fixed
+- Grouped queries now check how many values are stored, even if a model
+  lists only a few. Queries over the group budget can now be refused.
 - Exact distinct counts stay in cost class C even with an indexed filter.
   Governed SQL checks group and aggregate memory budgets before dispatch.
 - Upsert coverage excludes replaced rows. The agent profile refuses grouping

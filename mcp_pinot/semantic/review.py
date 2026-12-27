@@ -8,21 +8,18 @@ table definitions only. ``review`` reads the files about replays and use.
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from .binding import Bound, bind, condition
 from .compiler import select, window_conditions
-from .engine import Pinot
 from .forecast import predict
 from .loader import Loaded, templates
-from .locks import LockError, read_lock
+from .locks import ComparedTable
 from .model import Metric, Model, VerifiedQuery
-from .physical import Table, read_table
+from .physical import Table
 from .replays import State, held_back, key_of
-from .service import UNREACHABLE
 from .templates import DEFAULT_FILTERS, LIMIT, TIME_RANGE
-from .timeline import DAY
+from .timeline import DAY, bucket_start, load_zone, shift
 from .usage import Usage, last_day
 from .windows import Window
 
@@ -33,34 +30,13 @@ _WORSE = {"A": 0, "B": 1, "C": 2}
 _WEEK = Window(20_000 * DAY, 20_007 * DAY, None, UTC, "UTC")
 
 
-def cost_signals(loaded: Loaded, lock: Path, pinot: Pinot) -> list[Signal]:
-    """List lost indexes and star-trees of approved models, and what got costlier.
-
-    A model that isn't the one in the lock is left out, and so is a table that can't be
-    read: the drift check reports both.
-    """
-    try:
-        locked = {
-            item["id"]: item for item in read_lock(lock) if item["status"] == "approved"
-        }
-    except LockError:
-        return []
+def cost_signals(compared: Sequence[ComparedTable]) -> list[Signal]:
+    """Forecast changes from the same lock and tables as the drift report."""
     found: list[Signal] = []
-    for model in sorted(loaded.models.values(), key=lambda item: item.id):
-        entry = locked.get(model.id)
-        if (
-            model.status != "approved"
-            or entry is None
-            or entry["fingerprint"] != model.hash
-            or not pinot.is_table_visible(model.dataset.table)
-        ):
-            continue
-        try:
-            payload = pinot.get_table_definition(model.dataset.table)
-        except UNREACHABLE:
-            continue
-        if table := read_table(model.dataset.table, payload):
-            found += _model_signals(model, table, entry["table"])
+    for item in compared:
+        model, entry = item.model, item.entry
+        if model.status == "approved" and entry["fingerprint"] == model.hash:
+            found += _model_signals(model, item.table, entry["table"])
     return found
 
 
@@ -142,7 +118,8 @@ def _statements(bound: Bound) -> Iterator[tuple[str, str, str]]:
     for query in model.verified_queries:
         if query.parameters or not bound.usable("verified_queries", query.id):
             continue
-        yield "verified_query", query.id, _verified(bound, query)
+        if sql := _verified(bound, query):
+            yield "verified_query", query.id, sql
 
 
 def _aggregate(
@@ -150,29 +127,46 @@ def _aggregate(
     metrics: Sequence[Metric],
     splits: Sequence[str],
     conditions: Sequence[str] = (),
+    window: Window = _WEEK,
 ) -> str:
     model = bound.model
     measures = [name for metric in metrics for name in model.measures_of(metric)]
     dimensions = [bound.dimensions[name] for name in splits]
-    window = _WEEK if bound.time else None
     return select(
         bound,
         list(dict.fromkeys(measures)),
         dimensions,
-        window,
+        window if bound.time else None,
         [*bound.default_conditions, *conditions],
         100,
     ).sql
 
 
-def _verified(bound: Bound, query: VerifiedQuery) -> str:
+def _verified(bound: Bound, query: VerifiedQuery) -> str | None:
     if (saved := query.request) is not None:
         metrics = [bound.model.metric[name] for name in saved.metrics]
+        if saved.exactness == "exact":
+            for index, metric in enumerate(metrics):
+                if exact := metric.exact_measure:
+                    if exact not in bound.measures:
+                        return None
+                    metrics[index] = metric.model_copy(update={"measure": exact})
+        window = _WEEK
+        if bound.time:
+            name = saved.time.zone or bound.time.spec.zone
+            zone = load_zone(name)
+            start = bucket_start(_WEEK.start, "day", zone)
+            grain = None if saved.time.grain == "total" else saved.time.grain
+            window = Window(start, shift(start, 7, "day", zone), grain, zone, name)
         filters = [
             condition(bound.dimensions[item.dimension], item).sql
             for item in saved.filters
         ]
-        return _aggregate(bound, metrics, saved.dimensions, filters)
+        try:
+            return _aggregate(bound, metrics, saved.dimensions, filters, window)
+        except ValueError:
+            # A coarse time column may not support the saved zone and grain.
+            return None
     times = window_conditions(bound.time, _WEEK if bound.time else None)
     return bound.templates[query.id].render(
         {

@@ -79,7 +79,7 @@ from mcp_pinot.semantic.evaluation import Case
 from mcp_pinot.semantic.findings import Findings
 from mcp_pinot.semantic.forecast import predict
 from mcp_pinot.semantic.loader import Loaded, ModelError, load_models
-from mcp_pinot.semantic.locks import Drift, check_drift_with_hash
+from mcp_pinot.semantic.locks import ComparedTable, Drift, check_drift_with_hash
 from mcp_pinot.semantic.replays import (
     Key,
     StateError,
@@ -179,6 +179,11 @@ def main(
             args.report,
             [
                 os.environ.get(STATE_VARIABLE, "").strip(),
+                *(
+                    Path(value).expanduser()
+                    for name in ("MCP_SEMANTIC_REPLAY_STATE", "MCP_SEMANTIC_USAGE")
+                    if (value := os.environ.get(name, "").strip())
+                ),
                 getattr(args, "state", None),
                 getattr(args, "usage", None),
             ],
@@ -466,7 +471,10 @@ def drift(
 ) -> dict[str, Any]:
     """Compare models with their lock, and with Pinot if there is a client."""
     loaded = _named(models, names)
-    found, digest = check_drift_with_hash(loaded, lock, pinot, drafts=not approved_only)
+    compared: list[ComparedTable] = []
+    found, digest = check_drift_with_hash(
+        loaded, lock, pinot, drafts=not approved_only, compared=compared
+    )
     if names:
         # The lock still has the models that were not named.
         found = [item for item in found if not _unnamed(item, names)]
@@ -482,7 +490,7 @@ def drift(
         # Only here, so that a check of files needs nothing of it.
         from mcp_pinot.semantic.review import cost_signals
 
-        signals = cost_signals(loaded, lock, pinot)
+        signals = cost_signals(compared)
     if drifted:
         status, code = "drift", FOUND
     elif unreached:

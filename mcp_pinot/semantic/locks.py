@@ -269,8 +269,22 @@ def check_drift(
     return check_drift_with_hash(path, lock, pinot, drafts=drafts)[0]
 
 
+@dataclass(frozen=True, slots=True)
+class ComparedTable:
+    """One model with the exact table and lock entry used for a drift report."""
+
+    model: Model
+    table: Table
+    entry: Mapping[str, Any]
+
+
 def check_drift_with_hash(
-    path: Path | Loaded, lock: Path, pinot: Pinot | None, *, drafts: bool = True
+    path: Path | Loaded,
+    lock: Path,
+    pinot: Pinot | None,
+    *,
+    drafts: bool = True,
+    compared: list[ComparedTable] | None = None,
 ) -> tuple[list[Drift], str | None]:
     """Return the drift and the SHA-256 of the exact lock bytes compared, if read."""
     digest = None
@@ -285,7 +299,7 @@ def check_drift_with_hash(
     except ModelError as error:
         return [Drift("models", line) for line in error.problems], digest
     definition = _definitions(pinot) if pinot is not None else None
-    return _compare(loaded, entries, definition, drafts), digest
+    return _compare(loaded, entries, definition, drafts, compared), digest
 
 
 def _compare(
@@ -293,6 +307,7 @@ def _compare(
     entries: Sequence[Mapping[str, Any]],
     definition: Callable[[str], dict[str, Any] | None] | None,
     drafts: bool,
+    compared: list[ComparedTable] | None = None,
 ) -> list[Drift]:
     """List the drift of models from the entries of a lock that was read already."""
     found = [
@@ -313,7 +328,7 @@ def _compare(
     for key in sorted(locked.keys() - models.keys()):
         found.append(Drift(_subject(*key), "is in the lock, but there is no model"))
     for key in sorted(models):
-        texts = _drift(models[key], locked.get(key), definition)
+        texts = _drift(models[key], locked.get(key), definition, compared)
         found += [Drift(_subject(*key), text) for text in texts]
     return found
 
@@ -444,6 +459,7 @@ def _drift(
     model: Model,
     entry: Mapping[str, Any] | None,
     definition: Callable[[str], dict[str, Any] | None] | None,
+    compared: list[ComparedTable] | None,
 ) -> Iterator[str]:
     if entry is None:
         yield "is not in the lock"
@@ -470,6 +486,8 @@ def _drift(
     if table is None:
         yield f"Pinot has no table {name}"
         return
+    if compared is not None:
+        compared.append(ComparedTable(model, table, entry))
     now = _facts(model, table, payload or {}, entry["table"])
     yield from _differences(entry["table"], now)
     yield from (f"doesn't fit its table: {it}" for it in _misfits(model, table))

@@ -146,14 +146,15 @@ What a replay does to the verdict on a query:
 | In this replay | Verdict |
 | --- | --- |
 | A case got a whole answer that isn't the expected one | Held back |
-| Every case of the query matched, also each one that was wrong before | Answers again |
+| At least as many cases ran as when the query failed, and all matched, including every previous failure | Answers again |
 | An outage, a refusal, an incomplete answer, drift, or a run that broke off | As before |
-| Every case matched, but a case that was wrong before was taken out or changed | As before; the replay ends with `still_held` and exit code 1 |
+| Every case matched, but fewer cases ran or a previous failure was removed or changed | As before; the replay ends with `still_held` and exit code 1 |
 
 - If the data was wrong, fix it and replay the same cases. If the model or the expected
   rows were wrong, correct them with the owner's approval, give the model a new version,
   `sync`, replay, and restart the servers with it. Correcting only the expected rows
   doesn't clear the old version. A case may get another id or description.
+- A replay that would grow the file past 4,000,000 bytes fails and preserves the last readable evidence. Its new verdicts are missing. Alert on failed writes and investigate before relying on the file.
 - Don't delete the file to clear a query. A running server keeps what it holds back even
   then, but one that restarts knows only what the file says. An older copy that is put
   back clears nothing in a running server either.

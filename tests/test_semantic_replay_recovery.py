@@ -216,3 +216,30 @@ def test_a_writer_that_would_not_wait_is_told_of_another(tmp_path: Path) -> None
                 pass
     with locked(file, wait=False):
         pass
+
+
+@pytest.mark.parametrize("slow_first", [False, True])
+def test_fewer_cases_cannot_clear_a_late_mismatch(site: Site, slow_first: bool) -> None:
+    [model] = load_models(site.models).models.values()
+    key = key_of(model, BAD)
+    a, b = "a" * 64, "b" * 64
+    create_state(site.state, SCOPE)
+    running = site.serve()
+    slow, fast = start_run(site.state, SCOPE), start_run(site.state, SCOPE)
+    runs = [
+        (slow, ReplayResult("mismatched", 2, frozenset({a}))),
+        (fast, ReplayResult("matched", 1, frozenset({a}))),
+    ]
+    for run, result in runs if slow_first else reversed(runs):
+        finish_run(site.state, SCOPE, run, {key: result})
+        status(running, BAD)
+    for service in (running, site.serve()):
+        assert status(service, BAD) == "STALE_MODEL"
+    [record] = read_state(site.state).records
+    assert (record.cases, record.unresolved) == (2, [a])
+
+    for signatures, expected in (({b}, "STALE_MODEL"), ({a, b}, "complete")):
+        later = start_run(site.state, SCOPE)
+        result = ReplayResult("matched", 2, frozenset(signatures))
+        finish_run(site.state, SCOPE, later, {key: result})
+        assert status(running, BAD) == expected

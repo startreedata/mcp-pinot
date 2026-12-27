@@ -221,18 +221,22 @@ def _next(old: Record | None, key: Key, found: Tested, run: Run) -> Record | Non
     if old and run.number <= old.run:
         if found.verdict != "mismatched":
             return None
-        # A slow run adds what it found wrong in cases that no newer run matched.
-        unproven = found.signatures.difference(old.covered)
+        # The newer run must meet the same case count in either finish order.
+        # Don't credit its signatures once a larger failing run is known.
+        covered = old.covered if old.cases >= found.cases else []
+        unproven = found.signatures.difference(covered)
         if found.signatures and not unproven:
             return None
         both = sorted(unproven.union(old.unresolved))
-        if wrong:
-            cases = max(found.cases, old.cases)
-            return old.model_copy(update={"unresolved": both, "cases": cases})
-        # The number stays that of the newer run, so that later runs stay in order.
-        update = {"verdict": "mismatched", "since": run.at}
+        # Keep the newer run number so that later runs stay in order.
         return old.model_copy(
-            update=update | {"unresolved": both, "cases": found.cases}
+            update={
+                "verdict": "mismatched",
+                "since": old.since if wrong else run.at,
+                "unresolved": both,
+                "covered": covered,
+                "cases": max(found.cases, old.cases) if wrong else found.cases,
+            }
         )
     is_cleared = old and wrong and found.verdict == "matched"
     # The case that failed may be the one that was taken out or changed.
@@ -407,7 +411,10 @@ def instant(seconds: float | None = None) -> str:
 
 
 def _text(state: State) -> str:
-    return json.dumps(state.model_dump(), indent=2, sort_keys=True) + "\n"
+    text = json.dumps(state.model_dump(), indent=2, sort_keys=True) + "\n"
+    if len(text.encode("utf-8")) > _MOST_BYTES:
+        raise StateError(f"writing replay evidence would exceed {_MOST_BYTES} bytes")
+    return text
 
 
 @contextmanager

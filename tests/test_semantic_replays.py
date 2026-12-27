@@ -393,7 +393,12 @@ def test_a_report_never_replaces_evidence_or_usage(
     # Also when the environment does not name the evidence.
     monkeypatch.delenv("SEMANTIC_REPLAY_STATE")
     refused(*review_, report, "--state", site.state)
-    refused(*review_, other_name(usage), "--usage", usage)
+    usage_report = other_name(usage)
+    refused(*review_, usage_report, "--usage", usage)
+    monkeypatch.setenv("MCP_SEMANTIC_REPLAY_STATE", str(site.state))
+    monkeypatch.setenv("MCP_SEMANTIC_USAGE", str(usage))
+    for destination in (report, usage_report):
+        refused("scheduled", "--offline", "--report", destination)
     assert (site.state.read_bytes(), usage.read_bytes()) == before
     assert status(running, BAD) == status(site.serve(), BAD) == "complete"
 
@@ -545,7 +550,14 @@ def test_a_lost_star_tree_is_a_new_cost_class_for_the_owner(
         item | ({"missing": "skip"} if item.get("column") == "duration_ms" else {})
         for item in events_model()["measures"]
     ]
-    site.approve(measures=measures, policy={"allowed_cost_classes": ["A", "B"]})
+    queries = model()["verified_queries"]
+    # The daily split needs DATETRUNC, so only the total can use the tree.
+    queries[1]["request"]["time"] = {"grain": "day"}
+    site.approve(
+        measures=measures,
+        verified_queries=queries,
+        policy={"allowed_cost_classes": ["A", "B"]},
+    )
 
     def drift() -> tuple[int, dict[str, Any]]:
         capsys.readouterr()
@@ -567,31 +579,54 @@ def test_a_lost_star_tree_is_a_new_cost_class_for_the_owner(
     assert (worse["event_count"]["was"], worse["event_count"]["now"]) == ("A", "C")
     assert worse["event_count"]["allowed"] is False
     assert BAD in worse
+    assert GOOD not in worse
     assert "active_users" not in worse  # It never had a tree.
     assert site.pinot.queries == []
 
 
+@pytest.mark.parametrize("restored", ["table", "lock"])
 def test_a_lost_filter_index_of_a_saved_filter_is_a_new_cost_class(
-    site: Site, capsys: Any
+    site: Site, capsys: Any, monkeypatch: pytest.MonkeyPatch, restored: str
 ) -> None:
     definition = copy.deepcopy(site.pinot.definitions["events"])
     definition["offline"]["tableIndexConfig"]["invertedIndexColumns"] = ["country"]
     site.pinot.definitions["events"] = definition
     queries = model()["verified_queries"]
     queries[0]["request"]["filters"] = [{"dimension": "country", "values": ["England"]}]
+    # An exact distinct count is always class C, even with the same filter.
+    queries[1]["request"] = {
+        "metrics": ["active_users"],
+        "exactness": "exact",
+        "filters": queries[0]["request"]["filters"],
+    }
     site.approve(verified_queries=queries)
     lost = copy.deepcopy(definition)
     del lost["offline"]["tableIndexConfig"]["invertedIndexColumns"]
     site.pinot.definitions["events"] = lost
+    # Both the lock and the table can change while the check runs.
+    reads = 0
+
+    def definition_at_check(name: str) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        if restored == "lock":
+            site.lock.unlink(missing_ok=True)
+        return lost if reads == 1 else definition
+
+    monkeypatch.setattr(site.pinot, "get_table_definition", definition_at_check)
     capsys.readouterr()
     words = ["drift", site.models, "--lock", site.lock, "--target", TARGET]
     main([*map(str, words), "--json"], connect=lambda: site.pinot)
+    report = json.loads(capsys.readouterr().out)
+    assert any("country" in item["text"] for item in report["differences"])
+    assert any(item["signal"] == "index_lost" for item in report["signals"])
     worse = {
         item["verified_query"]: (item["was"], item["now"])
-        for item in json.loads(capsys.readouterr().out)["signals"]
+        for item in report["signals"]
         if "verified_query" in item
     }
     assert worse == {BAD: ("B", "C")}
+    assert reads == 1
 
 
 def test_replay_of_another_build_does_not_hide_overdue_queries(
@@ -613,3 +648,29 @@ def test_replay_of_another_build_does_not_hide_overdue_queries(
         if s["signal"] == "replay_overdue"
     }
     assert late == {BAD, GOOD}
+
+
+def test_too_large_a_replay_keeps_the_last_readable_state(
+    site: Site, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    create_state(site.state, SCOPE)
+    monkeypatch.setattr(replays, "_MOST_BYTES", site.state.stat().st_size + 10)
+    site.pinot.tamper = scale_counts
+    assert site.replay() == REFUSED
+    assert "bytes" in capsys.readouterr().err
+    assert read_state(site.state, SCOPE).records == []
+    assert start_run(site.state, SCOPE).number == 2
+
+
+def test_too_large_a_usage_update_keeps_the_previous_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp_pinot.semantic import usage
+
+    path = tmp_path / "usage.json"
+    log = UsageLog(path)
+    log.note("events", GOOD)
+    before = read_usage(path)
+    monkeypatch.setattr(usage, "_MOST_BYTES", path.stat().st_size)
+    log.note("events", BAD)
+    assert read_usage(path) == before

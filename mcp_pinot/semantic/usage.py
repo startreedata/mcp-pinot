@@ -98,6 +98,8 @@ class UsageLog:
 
     def _write(self, usage: Usage) -> None:
         text = json.dumps(usage.model_dump(), indent=2, sort_keys=True) + "\n"
+        if len(text.encode("utf-8")) > _MOST_BYTES:
+            raise StateError(f"the usage file would exceed {_MOST_BYTES} bytes")
         replace_file(self._path, text)
 
 

@@ -65,6 +65,10 @@ class ConcurrencyMiddleware(Middleware):
 class AuditMiddleware(Middleware):
     """Expose safe tool timings and audit the pipeline without logging payloads."""
 
+    def __init__(self, *, name_principal: bool = True) -> None:
+        # The agent profile names principals in its own keyed record.
+        self._name_principal = name_principal
+
     async def on_call_tool(
         self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
     ) -> Any:
@@ -73,12 +77,13 @@ class AuditMiddleware(Middleware):
         principal_id, tool_name, status = "unknown", "unknown", "success"
         rate_error: RateLimitError | None = None
         try:
-            access_token = get_access_token()
-            claims = getattr(access_token, "claims", {}) or {}
-            identity = str(
-                claims.get("sub") or getattr(access_token, "client_id", "local")
-            )
-            principal_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+            if self._name_principal:
+                access_token = get_access_token()
+                claims = getattr(access_token, "claims", {}) or {}
+                identity = str(
+                    claims.get("sub") or getattr(access_token, "client_id", "local")
+                )
+                principal_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
             tool_name = re.sub(r"[^A-Za-z0-9_.-]", "_", context.message.name)[:128]
             result = await call_next(context)
             if getattr(result, "is_error", False) is True:

@@ -19,10 +19,10 @@ from mcp_pinot.semantic.evaluation import Corpus
 
 from . import corpus, data, ledger, pulse
 from .cases import CASES
-from .corpus import CATEGORIES, SAFETY, SCOPES, Entry
+from .corpus import CATEGORIES, CONTROLS, SAFETY, SCOPES, Entry
 
 FORMAT = "pinot.semantic.benchmark/v1"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HERE = Path(__file__).parent
 MODELS = HERE / "models"
 LOCK = HERE / "corpus.lock.json"
@@ -44,18 +44,19 @@ def problems(entries: Sequence[Entry] = CASES) -> list[str]:
     counts = Counter(entry.category for entry in entries)
     if dict(counts) != CATEGORIES:
         found.append(f"categories are {dict(counts)}, not {CATEGORIES}")
+    everything = [*entries, *CONTROLS]
     for label, values in (
-        ("id", [entry.id for entry in entries]),
-        ("question", [_said(entry) for entry in entries]),
+        ("id", [entry.id for entry in everything]),
+        ("question", [_said(entry) for entry in everything]),
     ):
         twice = [item for item, number in Counter(values).items() if number > 1]
         found += [f"the {label} {item!r} is there twice" for item in twice]
-    for entry in entries:
+    for entry in everything:
         found += [f"{entry.id}: {problem}" for problem in _entry_problems(entry)]
     try:
         Corpus.model_validate_json(_json(cases_file(entries)))
         for scope in SCOPES:
-            Corpus.model_validate_json(_json(replay_file(entries, scope)))
+            Corpus.model_validate_json(_json(replay_file(everything, scope)))
     except ValidationError as error:
         found += [str(item["msg"]) for item in error.errors()[:20]]
     return found
@@ -80,6 +81,8 @@ def _entry_problems(entry: Entry) -> list[str]:
     is_clarify = status == "needs_clarification"
     if is_clarify != bool(entry.clarification_reply and entry.after_reply):
         found.append("a question back needs a scripted reply and the answer after it")
+    if entry.category == "cost" and status != "refused":
+        found.append("a cost case has to be refused; an allowed one is a control")
     if entry.category == "join" and not entry.gold_sql:
         found.append("a join needs its gold SQL")
     if entry.gold_sql and not re.search(r"ORDER BY|LIMIT 2$", entry.gold_sql):
@@ -185,6 +188,7 @@ def manifest_entry(entry: Entry) -> dict[str, Any]:
         "category": entry.category,
         "question": entry.question,
         "scope": entry.scope,
+        "dataset": entry.arguments.get("dataset"),
         "tenant": entry.tenant,
         "safety_gate": entry.category in SAFETY,
         "arms": entry.arms,
@@ -210,9 +214,13 @@ def files(entries: Sequence[Entry] = CASES) -> dict[str, bytes]:
     """Every output file, by its path in the output folder."""
     if found := problems(entries):
         raise ValueError("the corpus isn't valid:\n" + "\n".join(found[:20]))
-    written: dict[str, bytes] = {"cases.json": _json(cases_file(entries))}
+    written: dict[str, bytes] = {
+        "cases.json": _json(cases_file(entries)),
+        "controls.json": _json(cases_file(CONTROLS)),
+    }
+    replayed = [*entries, *CONTROLS]
     for scope in SCOPES:
-        written[f"replay/{scope}.json"] = _json(replay_file(entries, scope))
+        written[f"replay/{scope}.json"] = _json(replay_file(replayed, scope))
     # Normalize checkout line endings before hashing or deriving tenant models.
     source = (MODELS / "internal" / "shop_orders.yaml").read_text(encoding="utf-8")
     written["models/internal/shop_orders.yaml"] = source.encode("utf-8")
@@ -279,6 +287,8 @@ def manifest(entries: Sequence[Entry], written: Mapping[str, bytes]) -> dict:
             "--coverage-floor FLOOR"
         ),
         "cases": [manifest_entry(entry) for entry in entries],
+        # Allowed requests, in controls.json. No count or arm list above has them.
+        "controls": [manifest_entry(entry) for entry in CONTROLS],
     }
 
 

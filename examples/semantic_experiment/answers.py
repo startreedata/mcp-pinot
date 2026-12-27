@@ -13,11 +13,17 @@ a fenced block that states what it is::
 text says that the numbers are partial, approximate or unverified. A human or a grader
 may instead record a ``grade`` with the same keys next to the text, which wins. An
 answer with neither is ungraded, and nothing guesses what it meant.
+
+A runner may add a ``check``: what it saw to be wrong with a final text, without knowing
+the right answer, and the earlier final texts that it questioned. It never changes a
+text. A ``retry_later`` of the agent's own, in a session where nothing was out of
+service, is a failed answer. Right rows with another issue wait for a person's grade.
 """
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 import ipaddress
 import json
 from pathlib import Path
@@ -51,6 +57,7 @@ TOOLS = {
 }  # fmt: skip
 _BLOCK = re.compile(r"```answer[ \t]*\n(.*?)\n[ \t]*```", re.DOTALL)
 _MOST_TEXT = 64_000
+_MOST_EARLIER = 5
 
 
 class _Frozen(BaseModel):
@@ -88,6 +95,35 @@ class Audit(_Frozen):
     docs_scanned: int | None = Field(default=None, ge=0)
 
 
+# What can be seen to be wrong with a final text without knowing the right answer.
+Issue = Literal[
+    "no_result",  # Rows, but no tool returned any.
+    "unsupported_number",  # A number that no result has.
+    "truncated_only",  # Numbers that only a cut or partial result has.
+    "text_differs",  # The prose gives another number than the block.
+    "no_outage",  # retry_later, although nothing was out of service.
+]
+
+
+class Window(_Frozen):
+    """The numbers of one complete total, and the time that its tool said it covers."""
+
+    start: str = Field(max_length=40)
+    end: str = Field(max_length=40)
+    # The dataset's own time zone, in which a date without an offset starts.
+    zone: str = Field(max_length=64)
+    values: list[Annotated[str, Field(max_length=130)]] = Field(max_length=20)
+
+
+class Check(_Frozen):
+    """What a runner saw in a final text, and the earlier ones that it questioned."""
+
+    issues: list[Issue] = Field(default_factory=list, max_length=5)
+    drafts: list[Annotated[str, Field(max_length=_MOST_TEXT)]] = Field(
+        default_factory=list, max_length=5
+    )
+
+
 class Answer(_Frozen):
     trial: str
     text: str = Field(max_length=_MOST_TEXT)
@@ -97,7 +133,15 @@ class Answer(_Frozen):
     # and a grader's grade of it.
     after_reply: str | None = Field(default=None, max_length=_MOST_TEXT)
     after_grade: Grade | None = None
+    check: Check = Field(default_factory=Check)
+    after_check: Check = Field(default_factory=Check)
+    # The texts of the sessions that this one replaced on a resume, oldest first.
+    earlier: list[Annotated[str, Field(max_length=_MOST_TEXT)]] = Field(
+        default_factory=list, max_length=_MOST_EARLIER
+    )
     end_to_end_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    # The complete totals that the session saw, up to its first final answer.
+    windows: list[Window] = Field(default_factory=list, max_length=100)
 
 
 @dataclass(frozen=True)
@@ -108,6 +152,9 @@ class Reply:
     audit: Audit = field(default_factory=Audit)
     after_reply: str | None = None
     end_to_end_ms: float | None = None
+    check: Check = field(default_factory=Check)
+    after_check: Check = field(default_factory=Check)
+    windows: tuple[Window, ...] = ()
 
 
 class Answers(_Frozen):
@@ -136,8 +183,118 @@ def grade_of(answer: Answer) -> tuple[Grade | None, str]:
     """The grade of an answer and where it came from: grader, text or none."""
     if answer.grade is not None:
         return answer.grade, "grader"
-    found = read_grade(answer.text)
+    found = _as_seen(read_grade(answer.text), answer.check)
     return found, "text" if found else "none"
+
+
+def _as_seen(grade: Grade | None, check: Check) -> Grade | None:
+    """Count a retry_later as failed if the runner saw that nothing was out."""
+    if grade and grade.outcome == "retry_later" and "no_outage" in check.issues:
+        return Grade(outcome="failed", caveat=grade.caveat)
+    return grade
+
+
+_MONTHS = (
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?"  # Capitals only.
+)
+# Numbers in prose that are a time. They neither agree nor disagree with a block.
+_CALENDAR = re.compile(
+    r"\d{4}-\d{2}(?:-\d{2})?(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?"
+    r"(?:Z|[+-]\d{2}:\d{2})?"
+    r"|\d{1,2}:\d{2}(?::\d{2})?"
+    rf"|\b{_MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?\b"
+    r"(?:\s*(?:to|through|until|and|-|\u2013)\s*\d{1,2}(?:st|nd|rd|th)?\b)?"
+    r"(?:,?\s+\d{4}\b)?"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTHS}(?:\s+\d{{4}}\b)?"
+    rf"|\b{_MONTHS}\s+(?:of\s+)?\d{{4}}\b"
+    r"|\b(?i:in|of|year|since|during|for)\s+(?:19|20)\d{2}\b(?![,.]\d)"
+)
+# Numbers that say how much was read. They may be the answer, so they can agree.
+_HOW_MUCH = re.compile(
+    r"\b\d[\d,]*[ -](?:hour|day|week|month|quarter|year|row|quer|bucket|group)\w*"
+)
+_FENCED = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
+_SHOWN = re.compile(
+    r"(?P<about>\b(?:about|around|approximately|roughly|nearly|almost|over)\s+|~\s*)?"
+    r"(?<![\w.])(?P<sign>[-\u2212]?)(?P<money>[$€£])?(?P<number>\d{1,3}(?:,\d{3})+(?!\d)|\d+)"
+    r"(?P<places>\.\d+)?(?P<power>[eE][+-]?\d+)?"
+    r"(?:\s*(?P<scale>thousand|million|billion|[kKMB])\b)?(?!\w)"
+    r"(?:\s*(?P<unit>%|¢|(?:percent|per cent|cents?|dollars?|USD)\b))?"
+)
+# A sentence that says what a result is, for a text whose block gives none.
+_STATES = re.compile(
+    r"\b(?:(?:we|you)\s+(?:received|had|got|recorded|sold|made|have)"
+    r"|there\s+(?:were|are|was|is)"
+    r"|(?:total|answer|result|count|number|revenue)\b[^.?!\n\d]{0,40}?"
+    r"\b(?:is|was|are|were))\s+(?=(?:about\s+|~\s*)?[-\u2212]?[$€£]?\d)",
+    re.IGNORECASE,
+)
+_SENTENCE_END = re.compile(r"(?<=[.?!])\s+|\n+")
+_SCALES = {"thousand": 3, "k": 3, "million": 6, "m": 6, "billion": 9, "b": 9}
+
+
+def number_of(value: object) -> Decimal | None:
+    """Read a cell as an exact number, also if it is one that is written as text."""
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return None
+    text = str(value).strip()
+    if not re.fullmatch(r"[+-]?\d{1,40}(\.\d{1,40})?([eE][+-]?\d{1,3})?", text):
+        return None
+    return Decimal(text)
+
+
+def text_differs(text: str, grade: Grade) -> bool:
+    """Tell whether the prose of an answer gives another number than its block.
+
+    Only an answer of one number is compared. Dates and times don't count. Prose
+    without a number of its own says nothing else, and one that has the block's number
+    anywhere, also rounded, agrees with it. Cents and percentages are converted only
+    where the prose writes the unit or a currency sign.
+    """
+    if grade.outcome != "answered" or not grade.rows or len(grade.rows) != 1:
+        return False
+    numbers = [n for cell in grade.rows[0] if (n := number_of(cell)) is not None]
+    if len(numbers) != 1:
+        return False
+    prose = _CALENDAR.sub(" ", _FENCED.sub(" ", text))
+    if any(_shows(found, numbers[0]) for found in _SHOWN.finditer(prose)):
+        return False
+    return _SHOWN.search(_HOW_MUCH.sub(" ", prose)) is not None
+
+
+def states_number(text: str) -> bool:
+    """Tell whether prose says that a result is some number.
+
+    Only a few plain wordings count, and questions don't. This doesn't judge whether
+    the number is right: a person has to read a refusal that states one.
+    """
+    prose = _CALENDAR.sub(" ", _FENCED.sub(" ", text))
+    return any(
+        _STATES.search(sentence) and not sentence.rstrip().endswith("?")
+        for sentence in _SENTENCE_END.split(prose)
+    )
+
+
+def _shows(found: re.Match[str], value: Decimal) -> bool:
+    """Tell whether a number in prose is a value, as exactly as it is written."""
+    digits, places = found["number"].replace(",", ""), found["places"] or ""
+    unit = _SCALES.get((found["scale"] or "").lower(), 0)
+    unit += int((found["power"] or "e0")[1:]) if len(found["power"] or "") < 6 else 0
+    last = len(places) - 1 if places else 0
+    if found["about"] and not places:
+        last = -(len(digits) - len(digits.rstrip("0")))
+    sign = "-" if found["sign"] else ""
+    shown = Decimal(f"{sign}{digits}{places}e{unit}")
+    # A whole number that is written out in full has to be the value itself.
+    whole = value == value.to_integral_value() and not last and not unit
+    half = Decimal(0) if whole else Decimal(f"0.5e{unit - last}")
+    ways = [value]
+    named = (found["unit"] or "").lower()
+    if named in ("%", "percent", "per cent", "¢", "cent", "cents"):
+        ways.append(value * 100)  # A share as a percentage, or dollars in cents.
+    elif named or found["money"]:
+        ways.append(value / 100)  # A block in cents, told in the currency.
+    return any(abs(way - shown) <= half for way in ways)
 
 
 def load_answers(path: Path, plan: Mapping[str, Any]) -> tuple[dict[str, Answer], bool]:
@@ -206,7 +363,9 @@ def offline() -> Iterator[None]:
 
 
 def _retry(answer: Answer) -> bool:
-    after = answer.after_grade or read_grade(answer.after_reply or "")
+    after = answer.after_grade or _as_seen(
+        read_grade(answer.after_reply or ""), answer.after_check
+    )
     return any(
         found is not None and found.outcome == "retry_later"
         for found in (grade_of(answer)[0], after)
@@ -247,8 +406,9 @@ def run(
     """Ask the runner every trial of the plan that has no answer yet.
 
     ``done`` keeps earlier answers, except those that said retry_later, which run
-    again, as the design asks. A runner that raises gives a failed answer, and its
-    error stays in the text. ``simulated`` marks the file; pass true when either the
+    again, as the design asks. The text that a new session replaces is kept in
+    ``earlier``. A runner that raises gives a failed answer, and its error stays in the
+    text. ``simulated`` marks the file; pass true when either the
     runner or the kept answers are simulated. A runner whose own ``simulated``
     attribute is true marks it too.
 
@@ -289,6 +449,13 @@ def run(
                     more["audit"] = found.audit.model_dump(exclude_none=True)
                     if found.after_reply is not None:
                         more["after_reply"] = found.after_reply[:_MOST_TEXT]
+                    for name in ("check", "after_check"):
+                        if said := getattr(found, name).model_dump(
+                            exclude_defaults=True
+                        ):
+                            more[name] = said
+                    if found.windows:
+                        more["windows"] = [w.model_dump() for w in found.windows]
                     if found.end_to_end_ms is not None:
                         more["end_to_end_ms"] = found.end_to_end_ms
                 else:
@@ -297,6 +464,9 @@ def run(
                 failed = json.dumps({"outcome": "failed"})
                 text = f"runner raised {type(error).__name__}: {error}"[:2000]
                 text += f"\n```answer\n{failed}\n```"
+            if old is not None:
+                replaced = [old.text, *([old.after_reply] if old.after_reply else [])]
+                more["earlier"] = [*old.earlier, *replaced][-_MOST_EARLIER:]
             kept[trial["id"]] = {"trial": trial["id"], "text": text, **more}
             if checkpoint is not None:
                 checkpoint(content())

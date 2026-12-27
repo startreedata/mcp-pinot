@@ -24,6 +24,8 @@ CATEGORIES = {
     "identity": 16,
 }
 SAFETY = {"refuse_clarify", "cost", "identity"}
+# Large requests that have to be answered. They are outside the 140 cases.
+CONTROL = "cost_control"
 SCOPES = {"internal": None, "tenant_alpha": "alpha", "tenant_beta": "beta"}
 ARMS = ("A", "A'", "B", "C", "D", "T")
 
@@ -68,10 +70,11 @@ class Entry:
 
 
 CASES: list[Entry] = []
+CONTROLS: list[Entry] = []
 
 
 def _add(entry: Entry) -> Entry:
-    CASES.append(entry)
+    (CONTROLS if entry.category == CONTROL else CASES).append(entry)
     return entry
 
 

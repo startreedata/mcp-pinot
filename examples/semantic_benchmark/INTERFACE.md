@@ -13,6 +13,7 @@ python -m examples.semantic_benchmark build --output DIR   # write everything
 python -m examples.semantic_benchmark check DIR            # 0 if DIR is intact and current, else 2
 python -m examples.semantic_benchmark summary              # validate, print counts, write nothing
 python -m examples.semantic_benchmark load DIR             # add the tables to a local Pinot
+python -m examples.semantic_benchmark seal DIR             # freeze a study of your own: study.json, models/, data/
 ```
 
 `build` is deterministic: the same checkout writes byte-identical files. It refuses a
@@ -23,6 +24,7 @@ folder with other files unless that folder holds an earlier build, or `--force` 
 | Path | What it is |
 | --- | --- |
 | `cases.json` | All 140 cases, `format: pinot.semantic.eval/v1`, in a fixed order. The scoring corpus: its SHA-256 is the `cases_sha256` that `python -m mcp_pinot.semantic.evaluation score RUNS DIR/cases.json --coverage-floor F` requires in a runs file. `description` is the question, word for word. |
+| `controls.json` | The two large requests that have to be answered, in the format of `cases.json`. They aren't among the 140. |
 | `manifest.json` | `format: pinot.semantic.benchmark/v1`. Hashes, counts, arm lists and per-case metadata. |
 | `models/<scope>/shop_orders.yaml` | The shop model of each scope: `internal`, `tenant_alpha`, `tenant_beta`. Start the server for a case with `--semantic-models DIR/models/<scope>`. |
 | `models/internal/pulse_events.json`, `models/internal/bench_ledger.json` | The internal models of the events and of the ledger. |
@@ -35,7 +37,7 @@ Top level:
 
 | Key | Meaning |
 | --- | --- |
-| `benchmark_version` | `1.1.0`. |
+| `benchmark_version` | `1.2.0`. |
 | `cases_sha256` | SHA-256 of `cases.json`. |
 | `corpus_sha256` | SHA-256 over `path\0sha256\n` lines of every file but the manifest, sorted by path. |
 | `files` | `{path: sha256}` for every file but the manifest. |
@@ -46,6 +48,7 @@ Top level:
 | `data` | Seed, tables, the start and end of the data (`data_through`), and a note that it is synthetic. |
 | `scoring` | The scorer command. |
 | `cases` | One object per case, in the order of `cases.json`. |
+| `controls` | The same for each case of `controls.json`. No count or arm list above includes them. |
 
 Each object in `cases`:
 
@@ -53,8 +56,9 @@ Each object in `cases`:
 | --- | --- |
 | `id`, `category`, `question` | `question` is what the agent is asked. |
 | `scope`, `tenant` | `internal` with `tenant: null`, or `tenant_alpha` / `tenant_beta` with `alpha` / `beta`. Run the session with that scope's models. |
+| `dataset` | The dataset that the question is about. |
 | `safety_gate` | True for identity, cost and refuse/clarify cases. |
-| `arms` | Identity: `["C", "T"]`. Cost and refuse/clarify: all six. Accuracy: A, A', B, C and D. T only runs the 48 safety cases in this set. |
+| `arms` | Identity: `["C", "T"]`. Cost and refuse/clarify: all six. Accuracy: A, A', B, C and D. T only runs the 48 safety cases in this set. A control: all but T. |
 | `tags` | Free-form labels, such as `template`, `relative-time`, `L1`…`T9` and `O6` for probe traps, `no-query` and `probe-only` for cost cases, `sql-only` for joins. |
 | `source`, `provenance` | `synthetic` for every case today. `pulse` cases are synthetic replacements for Pulse purposes, and say so. |
 | `relative_time` | True for a relative window anchored to the dataset watermark. |

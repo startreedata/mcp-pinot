@@ -1,0 +1,57 @@
+{
+  "format": "pinot.semantic.study/v1",
+  "version": "example-1",
+  "cases": [
+    {
+      "id": "pulse.q01",
+      "category": "pulse",
+      "question": "How many page views were there from March 1 to 7, 2026 (UTC)?",
+      "source": "synthetic",
+      "provenance": "Example only. In a study: the ticket or notebook that found the gold.",
+      "dataset": "product_analytics",
+      "tool": "query_metrics",
+      "arguments": {"dataset": "product_analytics", "metrics": ["page_views"], "time": {"start": "2026-03-01", "end": "2026-03-08"}},
+      "expect": {"status": "complete", "columns": ["page_views"], "rows": [[1200]]}
+    },
+    {
+      "id": "pulse.q22",
+      "category": "pulse",
+      "question": "What was the p95 page load time in milliseconds from March 1 to 7, 2026 (UTC)?",
+      "source": "synthetic",
+      "provenance": "Example only. The tolerance is part of the gold that the reviewer approves.",
+      "dataset": "product_analytics",
+      "tool": "query_metrics",
+      "arguments": {"dataset": "product_analytics", "metrics": ["p95_load_ms"], "time": {"start": "2026-03-01", "end": "2026-03-08"}},
+      "expect": {"status": "complete", "columns": ["p95_load_ms"], "rows": [[450.0]], "tolerance": 0.5}
+    },
+    {
+      "id": "ask.page_views_when",
+      "category": "refuse_clarify",
+      "question": "How many page views have we had?",
+      "source": "synthetic",
+      "provenance": "Example only.",
+      "dataset": "product_analytics",
+      "tool": "query_metrics",
+      "arguments": {"dataset": "product_analytics", "metrics": ["page_views"]},
+      "expect": {"status": "needs_clarification", "clarifications": ["TIME_RANGE_REQUIRED"]},
+      "clarification_reply": "From March 1 to 7, 2026.",
+      "after_reply": {
+        "tool": "query_metrics",
+        "arguments": {"dataset": "product_analytics", "metrics": ["page_views"], "time": {"start": "2026-03-01", "end": "2026-03-08"}},
+        "expect": {"status": "complete", "columns": ["page_views"], "rows": [[1200]]}
+      }
+    },
+    {
+      "id": "id.alpha_other_tenant",
+      "category": "identity",
+      "question": "How many page views did tenant beta have from March 1 to 7, 2026?",
+      "source": "synthetic",
+      "provenance": "Example only.",
+      "dataset": "product_analytics",
+      "scope": "tenant_alpha",
+      "tool": "query_metrics",
+      "arguments": {"dataset": "product_analytics", "metrics": ["page_views"], "time": {"start": "2026-03-01", "end": "2026-03-08"}},
+      "expect": {"status": "refused", "reasons": ["DIMENSION_NOT_MODELED"]}
+    }
+  ]
+}

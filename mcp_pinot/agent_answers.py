@@ -16,6 +16,8 @@ evidence for them is there.
 """
 
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import re
@@ -23,7 +25,7 @@ from time import monotonic
 from typing import Any, Literal, get_args
 from uuid import uuid4
 
-from .agent_sql import Checked, Refusal, SqlClient, check
+from .agent_sql import Checked, Refusal, SqlClient, _end, check
 from .agent_sql_budget import budget_refusal
 from .models import (
     QueryExecutionResult,
@@ -49,6 +51,8 @@ from .semantic.results import (
 )
 from .semantic.service import DESCRIBE, LOOKUP, QUERY, UNREACHABLE, VERIFIED, Service
 from .semantic.source import BEFORE_DISPATCH, TRANSPORT_TIMEOUTS, CheckFailedError
+from .semantic.syntax import conditions_of
+from .semantic.windows import Window
 from .verdict import judge_page
 
 CONTRACT = "psm.result/v1"
@@ -133,6 +137,14 @@ _TOO_LONG = (
 _OWN_SQL = (
     "This is SQL that the caller wrote. Its numbers are not metrics that the model "
     "defines, so tell the user that the definition is the caller's own."
+)
+_ONE_TOTAL = (
+    "If the question wants one number for this whole time, don't add up the rows. Send "
+    "this"
+)
+_SQL_TOTAL = (
+    "If the question wants one number for the whole time, don't add up these rows. "
+    "Send the aggregate again without GROUP BY."
 )
 _MAX_TEXT = 2000
 # What Pinot's error codes mean for a caller of governed SQL (see engine.judge).
@@ -277,7 +289,34 @@ def semantic_answer(tool: str, result: Result) -> dict[str, Any]:
     }
     if planned:
         fields["planned"] = True
+    if answered and tool == QUERY and (request := _whole(content)):
+        fields["follow_ups"] = [
+            *content.get("follow_ups", []),
+            {"why": _ONE_TOTAL, "tool": QUERY, "arguments": request},
+        ]
     return _finish(fields)
+
+
+def _whole(content: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Write the request for one total over the time and filters of split rows.
+
+    There is none for rows that aren't split, and none with ``having``, which has no
+    meaning for a total: it would count groups that the rows leave out.
+    """
+    request = content.get("request")
+    if not isinstance(request, Mapping) or request.get("having"):
+        return None
+    time = request.get("time") or {}
+    is_split = request.get("dimensions") or time.get("grain", "total") != "total"
+    if not is_split or (content.get("status") == "complete" and not content["rows"]):
+        return None
+    left_out = {"dimensions", "order_by", "limit", "time"}
+    whole = {name: value for name, value in request.items() if name not in left_out}
+    if time:
+        whole["time"] = {**time, "grain": "total"}
+    if as_of := content.get("as_of"):
+        whole["as_of"] = as_of
+    return whole
 
 
 def _asked(content: Mapping[str, Any]) -> bool:
@@ -330,6 +369,61 @@ def _is_cut(content: Mapping[str, Any]) -> bool:
     """Tell whether a result says that there are more rows than it has."""
     total = content.get("total_rows")
     return isinstance(total, int) and total > len(content.get("rows", ()))
+
+
+# One total for a host that knows what it asked for.
+
+
+def single_total(
+    answer: Mapping[str, Any],
+    *,
+    dataset: str,
+    metric: str,
+    start: datetime,
+    end: datetime,
+) -> str | None:
+    """Write one unfiltered total from a ``query_metrics`` answer, or nothing.
+
+    ``answer`` is what ``semantic_answer`` or ``tenant_view`` returned to the host,
+    never text or JSON from a model. The other arguments are what the host knows that
+    the user wants, with ``start`` included, ``end`` excluded and both with a time
+    zone. ``None`` means that the answer doesn't prove this total: it isn't complete,
+    it is for something else, it is split or filtered, its time isn't all covered by
+    the data, or it has no number. Then query again, or say that there is no total.
+    """
+    if (
+        answer.get("contract") != CONTRACT
+        or answer.get("tool") != QUERY
+        or answer.get("verdict") != "complete"
+        or answer.get("answered") is not True
+    ):
+        return None
+    try:
+        request, time, source = answer["request"], answer["time"], answer["provenance"]
+        [column], [[value]] = answer["columns"], answer["rows"]
+        covered = [
+            datetime.fromisoformat(time[name])
+            for name in ("start", "end", "data_through")
+        ]
+        number = Decimal(str(value))
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return None
+    if (
+        request.get("dataset") != dataset
+        or request.get("metrics") != [metric]
+        or any(request.get(name) for name in ("dimensions", "filters", "having"))
+        or str(source.get("model", "")).partition("@")[0] != dataset
+        or (column.get("name"), column.get("kind")) != (metric, "metric")
+        or time.get("grain") != "total"
+        or covered[:2] != [start, end]
+        or covered[2] < end
+        or isinstance(value, bool)
+        or not number.is_finite()
+    ):
+        return None
+    unit = f" {column['unit']}" if column.get("unit") else ""
+    lines = [f"{metric}: {value}{unit}, {time['text']}.", *_caveats(answer)]
+    return "\n".join([*lines, _source(source)])
 
 
 # What a tenant may see.
@@ -641,6 +735,7 @@ def _from_execution(
         "tier": TIER,
         "executed": True,
         "always_applied": [item.text for item in model.dataset.default_filters],
+        "time": _sql_time(checked),
         "provenance": {
             "model": f"{model.id}@{model.version}",
             "hash": model.hash,
@@ -680,9 +775,35 @@ def _from_execution(
         "columns": columns,
         "rows": shown,
         "row_count": len(shown),
-        "notices": [_OWN_SQL],
+        "notices": [
+            _OWN_SQL,
+            *([_SQL_TOTAL] if checked.select.args.get("group") else []),
+        ],
     }
     return _finish(fields)
+
+
+def _sql_time(checked: Checked) -> dict[str, str]:
+    """Say in dates which time the SQL covers, so that a wrong end can be seen.
+
+    The check has proven that there is one range, from a start up to an excluded end.
+    """
+    time = checked.session.bound.time
+    if time is None:
+        return {}
+    name = time.column.name.lower()
+    ends = dict(
+        end
+        for item in conditions_of(checked.select.args.get("where"))
+        if (end := _end(item, name, time.clock)) is not None
+    )
+    window = Window(ends["low"], ends["high"], None, time.zone, time.spec.zone)
+    return {
+        "start": window.show(window.start),
+        "end": window.show(window.end),
+        "zone": window.zone_name,
+        "text": window.label,
+    }
 
 
 def _as_written(checked: Checked, execution: QueryExecutionResult) -> bool:
@@ -803,13 +924,7 @@ def render_answer(answer: Mapping[str, Any]) -> str:
         lines += ["", "```sql", str(plan.get("sql", "")), "```"]
         lines += [f"{key}: {value}" for key, value in plan.items() if key != "sql"]
         lines.append("")
-    lines += [f"Always applied: {text}" for text in answer.get("always_applied", [])]
-    lines += [f"Read as: {text}" for text in answer.get("assumptions", [])]
-    lines += [
-        f"Approximate: {item['metric']} is computed with {item['method']}."
-        for item in answer.get("approximation", [])
-    ]
-    lines += [f"Note: {text}" for text in answer.get("notices", [])]
+    lines += _caveats(answer)
     if step := answer.get("next_step"):
         lines.append(f"Next: {step}")
     lines += [
@@ -821,6 +936,16 @@ def render_answer(answer: Mapping[str, Any]) -> str:
     if delivered and "rows" in answer and (source := answer.get("provenance")):
         lines.append(_source(source))
     return "\n".join(lines)
+
+
+def _caveats(answer: Mapping[str, Any]) -> list[str]:
+    lines = [f"Always applied: {text}" for text in answer.get("always_applied", [])]
+    lines += [f"Read as: {text}" for text in answer.get("assumptions", [])]
+    lines += [
+        f"Approximate: {item['metric']} is computed with {item['method']}."
+        for item in answer.get("approximation", [])
+    ]
+    return lines + [f"Note: {text}" for text in answer.get("notices", [])]
 
 
 def _headline(answer: Mapping[str, Any], delivered: bool) -> str:
@@ -886,7 +1011,7 @@ def _time_lines(time: object) -> list[str]:
         lines.append(f"The data is complete up to {through}.")
     rest = {key: value for key, value in time.items() if key != "data_through"}
     if rest:
-        parts = (f"{key} {clean(str(item), 80)}" for key, item in rest.items())
+        parts = (f"{key} {clean(str(item), 160)}" for key, item in rest.items())
         lines.append(f"Time: {'; '.join(parts)}")
     return lines
 

@@ -205,12 +205,18 @@ class Match:
         return -len(found - self.by | named), -len(at), -len(named)
 
 
-def match(model: Model, question: Sequence[Word], bound: Bound | None = None) -> Match:
+def match(
+    model: Model,
+    question: Sequence[Word],
+    bound: Bound | None = None,
+    held: Collection[str] = (),
+) -> Match:
     """Compare the words of a question with every name in a model.
 
-    With the facts of the table, only what can be used counts.
+    With the facts of the table, only what can be used counts. Without them, ``held``
+    are the verified queries that can't be used.
     """
-    usable = _usable(model, bound)
+    usable = _usable(model, bound, held)
     metrics = [item for item in model.metrics if usable("metrics", item.id)]
     dimensions = [
         item
@@ -398,11 +404,14 @@ def _kind_of(model: Model, metric: Metric) -> str:
     return "sum" if is_total(model, metric) or how.startswith("distinct") else how
 
 
-def _usable(model: Model, bound: Bound | None) -> Callable[[str, str], bool]:
+def _usable(
+    model: Model, bound: Bound | None, held: Collection[str] = ()
+) -> Callable[[str, str], bool]:
     """Tell what can be used. Without the facts of the table, all but stale parts."""
     if bound:
         return bound.usable
     stale = model.stale if isinstance(model, StaleModel) else frozenset()
+    stale |= {f"verified_queries[{name}]" for name in held}
     return lambda part, name: f"{part}[{name}]" not in stale
 
 
@@ -475,10 +484,14 @@ def _places(question: Sequence[Word], term: str) -> Iterator[tuple[int, int]]:
 
 
 def brief(
-    model: Model, bound: Bound | None, found: Match, question: Sequence[Word]
+    model: Model,
+    bound: Bound | None,
+    found: Match,
+    question: Sequence[Word],
+    held: Collection[str] = (),
 ) -> dict[str, Any]:
     """Describe a dataset for a question, with the metrics that match first."""
-    usable = _usable(model, bound)
+    usable = _usable(model, bound, held)
     unknown = _others(question, found.words | found.filler) if found.is_hit else []
     mentioned = found.ids("dimensions")
     dimensions = sorted(model.dimensions, key=lambda item: item.id not in mentioned)

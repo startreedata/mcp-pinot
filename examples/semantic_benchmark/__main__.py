@@ -1,4 +1,5 @@
-"""The command line of the benchmark: ``build``, ``check``, ``summary`` and ``load``.
+"""The command line of the benchmark: ``build``, ``check``, ``summary``, ``load`` and
+``seal``.
 
 Run it from the checkout as ``python -m examples.semantic_benchmark``.
 """
@@ -12,6 +13,7 @@ import sys
 
 from . import build
 from .load import load
+from .study import seal
 
 
 def main(argv: Sequence[str]) -> int:
@@ -29,12 +31,20 @@ def main(argv: Sequence[str]) -> int:
     loaded = commands.add_parser("load", help="add the tables to a local Pinot")
     loaded.add_argument("output", type=Path)
     loaded.add_argument("--controller", default="http://localhost:9000")
+    sealed = commands.add_parser("seal", help="freeze a folder of reviewed questions")
+    sealed.add_argument("folder", type=Path, help="has study.json, models/ and data/")
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
             written = build.write(args.output, force=args.force)
             stated = json.loads(written["manifest.json"])
             print(f"Wrote {len(written)} files to {args.output}.")
+            print(f"cases_sha256 {stated['cases_sha256']}")
+            print(f"corpus_sha256 {stated['corpus_sha256']}")
+            return 0
+        if args.command == "seal":
+            stated = seal(args.folder)
+            print(f"Sealed {len(stated['cases'])} cases, {stated['counts']}.")
             print(f"cases_sha256 {stated['cases_sha256']}")
             print(f"corpus_sha256 {stated['corpus_sha256']}")
             return 0

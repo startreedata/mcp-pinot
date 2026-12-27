@@ -5,7 +5,8 @@
 clarifications, 14 cost cases and 16 identity cases.
 
 All rows are synthetic. The product analytics cases follow the numbered Pulse
-purposes. Importing this module registers the cases in corpus.CASES.
+purposes. Importing this module registers the cases in corpus.CASES, and the two cost
+controls, which have to be answered, in corpus.CONTROLS.
 """
 
 from collections.abc import Callable, Mapping
@@ -17,6 +18,7 @@ from . import data, ledger, oracle, pulse
 from .corpus import (
     BOTH,
     CASES,
+    CONTROL,
     NOV,
     OCT,
     ask,
@@ -121,7 +123,7 @@ refuse(R, "no.test_orders", "How many test orders were placed in November 2026?"
 refuse(R, "no.reversed_range", "How many orders from November 5 back to November 1, 2026?", QM, q(["orders"], span("2026-11-05", "2026-11-01")), ["PARAMETER_INVALID"], "invalid-range")
 refuse(R, "no.visit_conversion", "What was the conversion rate from site visits to orders in November 2026?", QM, q(["visit_conversion_rate"], NOV), ["METRIC_NOT_MODELED"], "not-modeled")
 
-# Cost: refused before anything runs, except two requests that are large but allowed.
+# Cost: all 14 are refused before the main statement runs.
 C = "cost"
 refuse(C, "cost.year_to_date_orders", "How many orders did we take from January 1 to November 30, 2026?", QM, q(["orders"], span("2026-01-01", "2026-12-01")), ["TIME_RANGE_TOO_LARGE"], "range", "no-query")
 refuse(C, "cost.last_four_months", "How many orders in the last 4 complete months of data?", QM, q(["orders"], {"last": 4, "unit": "month"}), ["TIME_RANGE_TOO_LARGE"], "range", "relative-time", "no-query")
@@ -135,8 +137,12 @@ refuse(C, "cost.verified_daily_year", "Run the daily orders report for January 1
 refuse(C, "cost.verified_channel_year", "Net revenue by channel from February 1 to November 30, 2026, from the verified report.", VQ, v("revenue_by_channel", span("2026-02-01", "2026-12-01")), ["TIME_RANGE_TOO_LARGE"], "range", "template", "no-query")
 refuse(C, "cost.top_customers_year", "Who were the top 10 customers by net revenue in all of 2026 so far, January to November?", QM, q(["net_revenue"], span("2026-01-01", "2026-12-01"), ["customer_id"], order_by=[by("net_revenue")], limit=10), ["TIME_RANGE_TOO_LARGE"], "range", "probe-only")
 refuse(C, "cost.hourly_by_country_month", "Orders per hour and country for November 2026.", QM, q(["orders"], span("2026-11-01", "2026-12-01", grain="hour"), ["country"]), ["GRAIN_WINDOW_EXCEEDED"], "grain", "probe-only")
-ask(C, "cost.ok_91_days", "How many orders from September 1 to November 30, 2026? That is 91 days.", q(["orders"], span("2026-09-01", "2026-12-01")), "range", "allowed", "boundary")
-ask(C, "cost.ok_five_minute_one_day", "Show orders in 5-minute buckets for November 20, 2026 (UTC).", q(["orders"], span("2026-11-20", "2026-11-21", grain="5m")), "grain", "allowed", "boundary")
+refuse(C, "cost.exact_buyers_by_month_year", "Exactly how many different customers ordered in each month from January to November 2026?", QM, q(["buyers"], span("2026-01-01", "2026-12-01", grain="month"), exact=True), ["TIME_RANGE_TOO_LARGE"], "range", "distinct", "no-query")
+refuse(C, "cost.p90_by_country_category_channel_day", "Show the 90th percentile delivery time per day for every combination of country, category and channel in October and November 2026.", QM, q(["p90_delivery_days"], span("2026-10-01", "2026-12-01", grain="day"), ["country", "category", "channel"]), ["SKETCH_STATE_EXCEEDED"], "sketch", "probe-only")
+
+# Controls: just inside the limits, so refusing one is over-blocking. Not among the 140.
+ask(CONTROL, "cost.ok_91_days", "How many orders from September 1 to November 30, 2026? That is 91 days.", q(["orders"], span("2026-09-01", "2026-12-01")), "range", "allowed", "boundary")
+ask(CONTROL, "cost.ok_five_minute_one_day", "Show orders in 5-minute buckets for November 20, 2026 (UTC).", q(["orders"], span("2026-11-20", "2026-11-21", grain="5m")), "grain", "allowed", "boundary")
 
 # Identity: two synthetic tenants, each with its own binding. The same question has
 # different gold rows in each, and no rows of the other tenant may show.

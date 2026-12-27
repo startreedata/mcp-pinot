@@ -16,6 +16,7 @@ from pinotdb import DataError, NativeQueryResult, connect
 from pinotdb.native import decode_query_response
 import requests
 
+from . import agent_audit
 from .config import PinotConfig, get_logger, reload_table_filters_from_file
 from .models import (
     QueryEarlyTerminationReason,
@@ -686,6 +687,14 @@ class PinotClient:
                 options.append(f"numGroupsLimit={overrides.num_groups_limit}")
             if application_name is not None:
                 options.append(f"applicationName={application_name}")
+            sent = None
+            if agent_audit.subject() is not None:
+                sent = agent_audit.sending(
+                    bounded.sql,
+                    sorted(referenced_tables(bounded.sql)),
+                    options,
+                    request_id,
+                )
             response = self._post_sql(
                 cursor,
                 bounded.sql,
@@ -705,6 +714,8 @@ class PinotClient:
                 raise PinotBrokerQueryError([], needs_multi_stage_engine=True)
             response.raise_for_status()
             native = self._decode_answer(response, bounded.sql)
+            if sent:
+                sent.answered(native)
         if deadline is not None and time.monotonic() >= deadline:
             raise requests.Timeout("Query budget expired before response validation.")
         result = self._project_native_result(native, request_id, bounded, multi_stage)
@@ -748,6 +759,7 @@ class PinotClient:
                 options = (*options, "workloadName=agents-tenant")
             elif deadlines.is_agent():
                 options = (*options, "workloadName=agents-internal")
+            sent = agent_audit.sending(sql, (table,), options, request_id)
             response = self._post_sql(
                 cursor,
                 sql,
@@ -765,7 +777,10 @@ class PinotClient:
                 parameters=self.broker_parameters,
             )
             response.raise_for_status()
-            return self._decode_answer(response, sql)
+            native = self._decode_answer(response, sql)
+            if sent:
+                sent.answered(native)
+            return native
 
     @property
     def database(self) -> str:

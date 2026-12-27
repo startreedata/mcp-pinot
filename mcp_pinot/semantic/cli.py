@@ -1,8 +1,9 @@
 """The commands for whoever writes models: draft, check, lock, compile and try them."""
 
 import argparse
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from io import TextIOWrapper
+from itertools import chain
 import json
 import logging
 from pathlib import Path
@@ -19,7 +20,7 @@ from .loader import Loaded, ModelError, load_models
 from .locks import check_drift, lock_text, write_lock
 from .model import Model
 from .patterns import MAX_BYTES, read_patterns
-from .request import TOOLS, misfits
+from .request import TOOLS, TimeRange, misfits
 from .service import QUERY, UNREACHABLE, VERIFIED, Service
 from .terms import closest
 
@@ -40,7 +41,18 @@ def main(argv: Sequence[str], pinot: Pinot) -> int:
         if args.command == "init":
             return _init(args.table, args.output, pinot, args.queries)
         if args.command == "validate":
-            return _validate(args.path, pinot, args.offline, args.strict, args.lock)
+            if not args.star_tree:
+                if args.start or args.end:
+                    raise ValueError("--start and --end go with --star-tree")
+                return _validate(args.path, pinot, args.offline, args.strict, args.lock)
+            return _validate(
+                args.path,
+                pinot,
+                args.offline,
+                args.strict,
+                args.lock,
+                (_window(args.start, args.end, args.offline),),
+            )
         if args.command == "sync":
             return _sync(args.path, args.lock, pinot, args.segment_stats)
         if args.command == "drift":
@@ -97,6 +109,15 @@ def _parser() -> argparse.ArgumentParser:
     validate.add_argument(
         "--lock", type=Path, help="lock file to compare the models and tables with"
     )
+    validate.add_argument(
+        "--star-tree",
+        action="store_true",
+        help="also prove that star-trees serve every metric of cost class A",
+    )
+    validate.add_argument(
+        "--start", help="with --star-tree: where to prove it (default: the last day)"
+    )
+    validate.add_argument("--end", help="with --start: the excluded end")
     sync = commands.add_parser(
         "sync", help="write a lock file with the facts of the tables that models use"
     )
@@ -163,9 +184,25 @@ def _init(
     return 0
 
 
+def _window(start: str | None, end: str | None, offline: bool) -> TimeRange | None:
+    if offline:
+        raise ValueError("--star-tree asks Pinot, so it doesn't go with --offline")
+    if start is None and end is None:
+        return None
+    if not start or not end:
+        raise ValueError("--start and --end go together")
+    return TimeRange(start=start, end=end)
+
+
 def _validate(
-    path: Path, pinot: Pinot, offline: bool, strict: bool, lock: Path | None = None
+    path: Path,
+    pinot: Pinot,
+    offline: bool,
+    strict: bool,
+    lock: Path | None = None,
+    star_tree: tuple[TimeRange | None] | None = None,
 ) -> int:
+    """Check models. ``star_tree`` has the window to prove class A in, or None."""
     loaded = load_models(path)
     errors = warnings = 0
     for name, problems in loaded.problems.items():
@@ -177,18 +214,23 @@ def _validate(
         print(f"{name}: {model.id} {model.version}, {model.status}")
         # A service has one model for an id, and a draft can have that of another file.
         service = Service(Loaded({name: model}, {}), pinot, drafts=True)
-        for finding in unfinished(model) if offline else _found(service, model):
+        found: Iterable[Finding] = (
+            unfinished(model) if offline else _found(service, model)
+        )
+        if star_tree is not None:
+            found = chain(found, _covered(service, model, star_tree[0]))
+        for finding in found:
             kind = "error" if finding.is_error else "warning"
             print(f"  {kind}: {finding.place}: {finding.text}")
             errors += finding.is_error
             warnings += not finding.is_error
     if lock is not None:
         # Offline, only the models are compared with the lock, and not their tables.
-        found = check_drift(loaded, lock, None if offline else pinot)
-        print(f"{lock}: {'drift' if found else 'no drift'}")
-        for item in found:
+        drifted = check_drift(loaded, lock, None if offline else pinot)
+        print(f"{lock}: {'drift' if drifted else 'no drift'}")
+        for item in drifted:
             print(f"  error: {item}")
-        errors += len(found)
+        errors += len(drifted)
     print(f"{_count(errors, 'error')}, {_count(warnings, 'warning')}")
     return int(errors > 0 or (strict and warnings > 0))
 
@@ -246,6 +288,44 @@ def _found(service: Service, model: Model) -> Iterator[Finding]:
     except Exception as error:
         logger.warning("The check of %s broke off", model.id, exc_info=True)
         yield Finding("dataset", f"the check broke off with {error!r}")
+
+
+def _covered(
+    service: Service, model: Model, window: TimeRange | None
+) -> Iterator[Finding]:
+    """Print what is proven about star-trees, and find what isn't."""
+    # Only this option needs it.
+    from .coverage import prove
+
+    if not service.source.pinot.is_table_visible(model.dataset.table):
+        return
+    proven = 0
+    try:
+        for proof in prove(service, model, window):
+            place = f"metrics[{proof.metric}]"
+            if proof.problem:
+                yield Finding(
+                    place, f"star-tree coverage isn't proven: {proof.problem}"
+                )
+            elif proof.kind == "A":
+                proven += 1
+                by = f", grouped by {proof.grouped_by}" if proof.grouped_by else ""
+                print(
+                    f"  star-tree: {place}: all {proof.segments} segments with rows to "
+                    f"read used it, and the rows are the same without it{by}"
+                )
+            else:
+                print(f"  star-tree: {place}: not claimed (class {proof.kind})")
+    except UNREACHABLE as error:
+        yield Finding("dataset", trouble(error))
+        return
+    except Exception as error:
+        logger.warning("The proof for %s broke off", model.id, exc_info=True)
+        yield Finding("dataset", f"the star-tree proof broke off with {error!r}")
+        return
+    if not proven:
+        text = "no metric has a proven star-tree"
+        yield Finding("dataset", text, is_error=False)
 
 
 def _count(number: int, name: str) -> str:

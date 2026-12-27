@@ -162,58 +162,84 @@ A tenant has the model's list, narrowed by the optional `allowed_cost_classes` o
 
 ## Audit
 
-Each call logs one `agent_audit` line besides the usual `mcp_audit` line. It has:
+Each call through the profile logs one `agent_audit` line besides the usual `mcp_audit`
+line, including a call that is denied or that the rate limit refuses. It has:
 
 | Field | Value |
 |---|---|
 | `request_id` | joins the `mcp_audit` line |
-| `principal_id`, `via` | the principal as a hash (see below), and `local` or `token` |
+| `principal_id`, `via` | the keyed name of the principal (see below), and `local` or `token` |
+| `client_hmac`, `hmac_key_id` | the keyed name of the token's OAuth client id, and the id of the key |
 | `tool`, `decision`, `outcome` | `allow` or `deny:` with the reason, and for example `complete` or `refused` |
-| `hmac_key_id` | the id of the audit key, or `-` without a tenant file |
 | `model` | `id@version` of the approved model |
 | `metrics`, `verified_query` | ids that the approved model defines |
 | `cost_class` | the predicted class A, B or C, or D for a request over a group, sketch or time budget |
 | `as_of` | the time anchor that the server computed, never the `as_of` handle |
+| `tables`, `engine` | what the statements read, and `single_stage`, `multi_stage` or `broker_default` |
+| `sql_digests` | keyed digests of the statements' text with every literal left out |
+| `broker_statements` | how many statements the call sent to a broker |
+| `client_query_ids`, `broker_request_ids` | the `clientQueryId` of each statement, and the `requestId` that Pinot answered with |
+| `docs_scanned`, `broker_ms`, `segments_queried`, `segments_processed`, `servers_queried`, `servers_responded` | sums of what the broker reported |
 | `latency_ms`, `result_bytes` | the call's time in the server and the size of its structured answer |
 
-`-` stands for what isn't known. A denied call has no model. `read_query` has one only
-once its statement has reached the cost check, and it never has metrics. A name that a
-caller wrote and the model doesn't define is left out, not logged. The record holds no
-query text, argument values, rows or tokens. [Tenant mode](tenant-mode.md#audit) adds
-its own fields.
+`-` stands for what isn't known. A call that sent nothing, such as a denied one or one
+answered from a cache, has no statement fields. The statement fields cover every
+statement that the call itself sent, probes and checks included, not controller reads or
+background work. Lists hold up to 32 distinct values and aren't paired by position. A
+statement that got no readable answer has no broker id or numbers, so a sum can be
+lower than what the cluster did. A name that a caller wrote and the model doesn't define
+is left out. The record holds no query text, argument values, rows, tokens or names.
+[Tenant mode](tenant-mode.md#audit) adds its own fields. Its `client_query_ids`,
+`docs_scanned` and `broker_ms` come from the tenant statements.
 
 ### Identity
 
-The following keying applies to `agent_audit`. The separate `mcp_audit` line keeps
-its unkeyed principal hash even in tenant mode and shares the request ID.
+The `principal_id` of `agent_audit` is HMAC-SHA-256 of the principal, cut to 32 hex
+digits. The key is, in this order:
 
-Without a tenant file, `principal_id` is the first 16 hex digits of an unkeyed SHA-256
-of the principal. It hides the name from a casual reader only: anyone who can guess a
-name can check it. Treat these logs as identifying. With a tenant file, every principal,
-internal ones too, is HMAC-SHA-256 under the `audit` key, cut to 32 hex digits, and
-`hmac_key_id` names the key. Keep the key in your secret store, never in the tenant file
-or in the repository. To rotate it, set a new key and `key_id` and restart. Keep each old
-key, under the same access control, for as long as you keep records that used it.
+1. With a tenant file, its `audit` key.
+2. Otherwise `MCP_AGENT_AUDIT_KEY`, 32 bytes or more, with its id in
+   `MCP_AGENT_AUDIT_KEY_ID`. Have your secret manager inject the key; don't put it in
+   the repository. The server refuses to start with only one of the two, or a short key.
+3. Otherwise a random key for this process, with `hmac_key_id=ephemeral-...`, and a
+   warning at startup. Nobody can match its ids to a name, also not you during an
+   investigation, or to the lines of another process or an earlier run.
 
-### Retention and operator controls
+To rotate a configured key, set a new key and id and restart every replica. Keep each
+old key, under access control, for as long as you keep records that used it. Ids and
+digests can only be compared under the same key.
+
+The separate `mcp_audit` line of the agent profile names no principal: it always has
+`principal_id=unknown`. To see who made a call, join it to its `agent_audit` line by
+`request_id`. The keyed names still identify principals to anyone who has the key, so
+treat the whole log as identifying.
+
+### Retention and log delivery
 
 The server writes `agent_audit` and `agent_audit_full` lines to stderr at every
 `MCP_LOG_LEVEL`, in the usual format under the logger name `mcp-pinot.audit`. It doesn't
-store, rotate or expire them. Before production use:
+store, rotate or expire them, and it can't tell whether they arrived anywhere. A failed
+write is reported by Python's logging on stderr at most, and the call still runs. The 64
+audit slots of tenant mode bound calls in flight, not delivery. Before production use:
 
 - Name an owner for the records, and ship the lines to a log store that the server's
   own account can't edit.
 - Keep them for 12 months, and delete them after that unless a legal hold applies.
-  Limit who can read them.
+  Limit who can read them. Set log rotation so that nothing is dropped before it ships.
+- Test delivery: make one `whoami` call on a schedule and alert if its line isn't in the
+  log store within your limit. Check again after changes to the runtime or log pipeline.
+- Reconcile now and then: each `client_query_ids` value of a sample of records should be
+  in the broker's query log, and each agent query there should have a record.
+- Alert on `agent_audit_full` and on logging errors on stderr.
 - Leave `MCP_LOG_LEVEL` at `INFO` or `DEBUG` if you also need the `mcp_audit` lines. A
   higher level drops those, but never the `agent_audit` lines.
 - If your own code adds log handlers, their levels still count. One at `WARNING` gets
   `agent_audit_full` but no `agent_audit` lines.
-- Alert when the lines stop, and on `agent_audit_full`.
 - Set `sqlRedaction=LITERAL_VALUES` on brokers that serve agents, since the broker log
   otherwise holds the SQL with its values.
 - Set workload budgets in Pinot for `agents-internal` and `agents-tenant` separately,
-  and check that each one is enforced. The server only sends the workload name.
+  and check that each one is enforced, for example with a test query over a low budget.
+  The server only sends the workload name.
 
 ## Tenants
 
@@ -239,4 +265,6 @@ static token, can never be a tenant.
 - One server serves one policy, read at startup. Change it by restarting.
 - Cost classes of a grant don't apply to tenants; the tenant file has its own.
 - `as_of` tokens don't survive a restart and don't work across replicas.
-- The rate limits count per client id of a token, as in the usual server.
+- The rate limits count per principal, so users of one OAuth client don't share a
+  bucket. They are kept in each process, and an evicted bucket starts full again. The
+  concurrency limit is shared by all callers. The usual server's limits are unchanged.

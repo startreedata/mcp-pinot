@@ -1,6 +1,6 @@
 """Read-only operational checks of semantic models, for operators and scheduled CI.
 
-All commands are opt-in and read-only:
+All commands are opt-in, and only read Pinot:
 
 ``drift``
     Compare named models with their lock file, and, against an explicit target, with
@@ -16,6 +16,12 @@ All commands are opt-in and read-only:
     Replay the verified cases of $SEMANTIC_VERIFIED_CASES on the configured target,
     once ``drift`` against it is clean and every approved verified query has a case
     with expected rows. It prints only a status; ``--report`` adds counts and hashes.
+    With $SEMANTIC_REPLAY_STATE, it also writes the verdict on each verified query to
+    that file, by which running servers hold back those that were wrong.
+
+``review``
+    List what the owners of the models should look at, from the files that replays and
+    servers write: wrong answers, overdue replays and unused verified queries.
 
 ``distributed``
     For each case of a cases file, plan the SQL of one fixed time window with the
@@ -24,8 +30,9 @@ All commands are opt-in and read-only:
     several times in each arm. It compares the rows by their column types, keeps
     Pinot's counters, and tells whether more than one server answered and which
     segment types took part, when the broker shows that. Star-tree use is only taken
-    from the plans. It reports client latency p50 and p95. It is for data that the
-    operator owns and that belongs to no tenant.
+    from the plans, and a case of class A only passes if these show that every segment
+    and subplan with something to read used a star-tree. It reports client latency p50
+    and p95. It is for data that the operator owns and that belongs to no tenant.
 
 No command prints rows, SQL text, plan operators or Pinot's error messages, only
 counts, hashes, codes and the semantic layer's own reasons. Addresses and tokens are
@@ -34,17 +41,16 @@ masked in what is printed.
 Exit codes: 0 when the checks pass, 1 when drift or a mismatch is found, 2 when a
 command is refused, used wrongly or configured incompletely, and 3 when the result is
 inconclusive: Pinot couldn't be reached, an answer was incomplete, rows couldn't be
-compared, the control didn't apply, a configured environment names no target, or
-there is no approved model or verified query that a target check could cover.
+compared, the control didn't apply, a class A case has no full star-tree coverage, a
+configured environment names no target, or there is no approved model or verified query
+that a target check could cover.
 """
 
 import argparse
-from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
 import hashlib
 import io
 import json
@@ -57,16 +63,36 @@ import sys
 import time
 from typing import Any
 
-from pinotdb import NativeQueryResult
-import sqlglot
-from sqlglot.errors import SqlglotError
-
+from mcp_pinot.semantic.coverage import (
+    NO_TREE,
+    VERBOSE,
+    Plan,
+    read_plan,
+    shortfall,
+)
+from mcp_pinot.semantic.coverage import Recorder as _Recorder
+from mcp_pinot.semantic.coverage import is_ordered as _is_ordered
 from mcp_pinot.semantic.deadlines import agent_budget
 from mcp_pinot.semantic.engine import Pinot, run
+from mcp_pinot.semantic.evaluation import Case
 from mcp_pinot.semantic.findings import Findings
+from mcp_pinot.semantic.forecast import predict
 from mcp_pinot.semantic.loader import Loaded, ModelError, load_models
 from mcp_pinot.semantic.locks import Drift, check_drift_with_hash
+from mcp_pinot.semantic.replays import (
+    Key,
+    StateError,
+    Tested,
+    Verdict,
+    create_state,
+    finish_run,
+    key_of,
+    read_state,
+    scope_of,
+    start_run,
+)
 from mcp_pinot.semantic.request import TOOLS, VerifiedRequest
+from mcp_pinot.semantic.rows import AMBIGUOUS, DIFFERENT, compare
 from mcp_pinot.semantic.service import QUERY, UNREACHABLE, VERIFIED, Service
 
 PASSED, FOUND, REFUSED, INCONCLUSIVE = 0, 1, 2, 3
@@ -80,14 +106,10 @@ ENVIRONMENT_VARIABLE = "SEMANTIC_DRIFT_ENVIRONMENT"
 APPROVED_VARIABLE = "SEMANTIC_APPROVED_ONLY"
 # The cases that replay the verified queries. Unset means no replay.
 CASES_VARIABLE = "SEMANTIC_VERIFIED_CASES"
+# The evidence file for running servers. Unset means that none is written.
+STATE_VARIABLE = "SEMANTIC_REPLAY_STATE"
 # Match the operator name, never a column or value in the plan's predicate.
 _TREE_MARKER = re.compile(r"^\s*(?:[A-Z0-9]+_)*STAR_?TREE(?:_|\b)", re.IGNORECASE)
-# Of row comparisons: equal, different, or impossible to tell apart.
-SAME, DIFFERENT, AMBIGUOUS = "same", "different", "ambiguous"
-_TOLERANT = {"FLOAT", "DOUBLE"}
-# A float holds every whole number up to here, and not all of those above it.
-_EXACT_FLOAT = 2**53
-_UNSURE = object()
 # Without these in the environment itself, the client would fall back to localhost.
 _CONNECTION_VARIABLES = (
     ("PINOT_CONTROLLER_URL",),
@@ -154,7 +176,11 @@ def main(
         if args.command == "replay":
             evidence: dict[str, Any] = {}
             status, code = replay(
-                os.environ, within=args.within, connect=connect, evidence=evidence
+                os.environ,
+                within=args.within,
+                connect=connect,
+                evidence=evidence,
+                init_state=args.init_state,
             )
             if args.report is not None:
                 _write(
@@ -174,6 +200,8 @@ def main(
                 os.environ, offline=args.offline, within=args.within, connect=connect
             )
             return _emit(report, target, args)
+        if args.command == "review":
+            return _emit(review(args), None, args)
         _inside(
             args.within,
             [
@@ -297,7 +325,28 @@ def _parser() -> argparse.ArgumentParser:
     replayed.add_argument(
         "--report", type=Path, help="write status, counts and hashes here as JSON"
     )
-    for command in (drift_, checks, planned):
+    replayed.add_argument(
+        "--init-state",
+        action="store_true",
+        help=f"start the new evidence file that ${STATE_VARIABLE} names",
+    )
+    reviewed = commands.add_parser(
+        "review",
+        help="list what owners should look at, from the evidence and usage files",
+    )
+    reviewed.add_argument("models", type=Path, help="model file, or a folder of them")
+    reviewed.add_argument("--state", type=Path, help="evidence file of the replays")
+    reviewed.add_argument("--usage", type=Path, help="usage file of the servers")
+    reviewed.add_argument(
+        "--inactive-days", type=int, default=90, help="unused for so long (default 90)"
+    )
+    reviewed.add_argument(
+        "--overdue-hours",
+        type=int,
+        default=36,
+        help="a replay is overdue after this (default 36)",
+    )
+    for command in (drift_, checks, planned, reviewed):
         command.add_argument(
             "--within",
             type=Path,
@@ -399,6 +448,12 @@ def drift(
         for model in loaded.models.values()
         if not approved_only or model.status == "approved"
     ]
+    signals: list[dict[str, Any]] = []
+    if drifted and pinot is not None:
+        # Only here, so that a check of files needs nothing of it.
+        from mcp_pinot.semantic.review import cost_signals
+
+        signals = cost_signals(loaded, lock, pinot)
     if drifted:
         status, code = "drift", FOUND
     elif unreached:
@@ -422,6 +477,7 @@ def drift(
         "checked_at": _checked_at(),
         "differences": [_drift_line(item) for item in drifted],
         "unreachable": [_drift_line(item) for item in unreached],
+        "signals": signals,
         "note": (
             "No target was named, so only the model files were compared with the "
             "lock and Pinot was not asked."
@@ -504,6 +560,7 @@ def replay(
     within: Path,
     connect: Connect | None = None,
     evidence: dict[str, Any] | None = None,
+    init_state: bool = False,
 ) -> tuple[str, int]:
     """Replay the verified cases on the configured target, and tell only how it went.
 
@@ -512,6 +569,10 @@ def replay(
     expected rows. All that the replay writes and logs is dropped, because it holds
     rows. Returns a fixed status and the exit code. ``evidence`` is filled with counts
     and hashes only.
+
+    With $SEMANTIC_REPLAY_STATE, the verdicts also go to that file. It has to be there,
+    so that a disk that isn't mounted can't pass for a new start, unless ``init_state``
+    asks for a new one.
     """
     names = (*PATH_VARIABLES, ENVIRONMENT_VARIABLE, TARGET_VARIABLE, CASES_VARIABLE)
     values = [environ.get(name, "").strip() for name in names]
@@ -526,6 +587,11 @@ def replay(
     target = _target(named)
     evidence = {} if evidence is None else evidence
     evidence |= {"target": target, "checked_at": _checked_at()}
+    file = environ.get(STATE_VARIABLE, "").strip()
+    if init_state and not file:
+        raise Refusal(f"--init-state needs {STATE_VARIABLE}")
+    if file and Path(file).resolve().is_relative_to(Path(models).resolve()):
+        raise Refusal(f"{STATE_VARIABLE} must be outside the folder of the models")
     disabled = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
@@ -533,9 +599,39 @@ def replay(
             pinot = _client(target, connect)
             if pinot is None:  # Not for a named target.
                 return "not_validated", INCONCLUSIVE
-            return _replay(Path(models), Path(lock), Path(cases), pinot, evidence)
+            if not file:
+                return _replay(Path(models), Path(lock), Path(cases), pinot, evidence)
+            state, scope = Path(file), scope_of(target or "", pinot.database)
+            if init_state:
+                create_state(state, scope)
+            started = start_run(state, scope)
+            tested: dict[Key, Tested] = {}
+            status, code = _replay(
+                Path(models), Path(lock), Path(cases), pinot, evidence, tested
+            )
+            records = {
+                item.key: item
+                for item in finish_run(state, scope, started, tested).records
+            }
+            held = sum(
+                key in records and records[key].verdict == "mismatched"
+                for key in tested
+            )
+            evidence["state"] = {
+                "run": started.number,
+                "held_back": held,
+                "inconclusive": sum(
+                    item.verdict == "inconclusive" for item in tested.values()
+                ),
+            }
+            if status == "passed" and held:
+                # Everything matched, but not all of the cases that once didn't.
+                return "still_held", FOUND
+            return status, code
     except Refusal:
         raise
+    except StateError as error:
+        raise Refusal(str(error)) from None
     except Exception:  # A message or a traceback can hold values.
         return "error", INCONCLUSIVE
     finally:
@@ -543,7 +639,12 @@ def replay(
 
 
 def _replay(
-    models: Path, lock: Path, cases: Path, pinot: Pinot, evidence: dict[str, Any]
+    models: Path,
+    lock: Path,
+    cases: Path,
+    pinot: Pinot,
+    evidence: dict[str, Any],
+    tested: dict[Key, Tested] | None = None,
 ) -> tuple[str, int]:
     # The cases must run against the same models that passed the lock check.
     loaded = _named(models, ())
@@ -581,8 +682,15 @@ def _replay(
         return "incomplete_coverage", FOUND
     # Filled from the provenance of the answers whose rows match.
     matched: set[tuple[str, str]] = set()
-    failures = check(service, corpus.model_copy(update={"cases": proving}), matched)
-    failures += check(service, corpus.model_copy(update={"cases": others}))
+    wrong: set[str] = set()
+    failures = check(
+        service, corpus.model_copy(update={"cases": proving}), matched, wrong
+    )
+    failures += check(service, corpus.model_copy(update={"cases": others}), wrong=wrong)
+    if tested is not None:
+        tested |= _tested(
+            service, corpus.cases, {item["id"] for item in failures}, wrong, matched
+        )
     total = len(corpus.cases)
     evidence |= {
         "covered_verified_queries": len(wanted & matched),
@@ -595,6 +703,112 @@ def _replay(
     if wanted - matched:
         return "incomplete_coverage", FOUND
     return "passed", PASSED
+
+
+def _tested(
+    service: Service,
+    cases: Iterable[Case],
+    failed: set[str],
+    wrong: set[str],
+    matched: set[tuple[str, str]],
+) -> dict[Key, Tested]:
+    """Sum up what the cases of each approved verified query showed.
+
+    One wrong answer is enough for a mismatch. A match needs every case of the query.
+    With the verdict go the signatures of the cases that led to it.
+    """
+    asked: dict[tuple[str, str], list[Case]] = {}
+    for case in cases:
+        if pair := _asked(service, case.tool, case.arguments):
+            asked.setdefault(pair, []).append(case)
+    found: dict[Key, Tested] = {}
+    for entry in service.entries.values():
+        model = entry.model
+        for query in model.verified_queries:
+            pair = (f"{model.id}@{model.version}", query.id)
+            own = asked.get(pair, [])
+            verdict: Verdict = "inconclusive"
+            if any(case.id in wrong for case in own):
+                verdict = "mismatched"
+            elif pair in matched and not any(case.id in failed for case in own):
+                verdict = "matched"
+            count = sum(bool(case.expect.rows) for case in own)
+            signed = frozenset(
+                _signature(case)
+                for case in own
+                if verdict == "matched" or case.id in wrong
+            )
+            found[key_of(model, query.id)] = Tested(verdict, count, signed)
+    return found
+
+
+def _signature(case: Case) -> str:
+    """Name what a case asks and expects, however it is called or described.
+
+    Only the hash is kept, because a request and its rows hold values.
+    """
+    asked = TOOLS[case.tool].model_validate(case.arguments)
+    content = [
+        case.tool,
+        asked.model_dump(mode="json"),
+        case.expect.model_dump(mode="json", exclude_defaults=True),
+    ]
+    text = json.dumps(content, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def review(args: argparse.Namespace) -> dict[str, Any]:
+    """List what owners should look at, without asking Pinot anything."""
+    from mcp_pinot.semantic import review as reviews
+    from mcp_pinot.semantic.usage import read_usage
+
+    _inside(args.within, [args.models])
+    if args.state is None and args.usage is None:
+        raise Refusal("review needs --state, --usage or both")
+    if args.inactive_days < 1 or args.overdue_hours < 1:
+        raise Refusal("--inactive-days and --overdue-hours must be at least 1")
+    loaded = _named(args.models, ())
+    if loaded.problems:
+        raise Refusal("a model file can't be used; run validate")
+    try:
+        state = read_state(args.state) if args.state else None
+        usage = read_usage(args.usage) if args.usage else None
+    except StateError as error:
+        raise Refusal(str(error)) from None
+    signals = reviews.review(
+        loaded,
+        state,
+        usage,
+        datetime.now(UTC),
+        inactive_days=args.inactive_days,
+        overdue_hours=args.overdue_hours,
+    )
+    kinds = {item["signal"] for item in signals}
+    if "answer_mismatch" in kinds:
+        status, code = "wrong_answers", FOUND
+    elif kinds & {"replay_overdue", "not_replayed"}:
+        status, code = "not_proven", INCONCLUSIVE
+    else:
+        # An unused query is for its owner to decide on, and no failure.
+        status, code = "to_review" if signals else "nothing_to_review", PASSED
+    return {
+        "check": "review",
+        "status": status,
+        "exit_code": code,
+        "evidence_target": state.scope.target if state else None,
+        "checked_at": _checked_at(),
+        "signals": signals,
+        "note": "Only files were read, and Pinot was not asked.",
+    }
+
+
+def _signal_line(item: Mapping[str, Any]) -> str:
+    facts = ", ".join(
+        f"{name} {value}"
+        for name, value in item.items()
+        if name not in ("signal", "action") and value is not None
+    )
+    return f"  {item['signal']}: {safe(facts)}. {item['action']}"
 
 
 def _asked(
@@ -626,43 +840,6 @@ def _drift_line(item: Drift) -> dict[str, str]:
 
 
 # Distributed validation.
-
-
-@dataclass
-class _Recorder:
-    """Hand queries to Pinot, and keep the last native answer for its counters."""
-
-    pinot: Pinot
-    last: NativeQueryResult | None = None
-
-    @property
-    def database(self) -> str:
-        return self.pinot.database
-
-    def run_generated_query(
-        self,
-        sql: str,
-        *,
-        table: str,
-        options: Sequence[str],
-        timeout_ms: int,
-        request_id: str,
-    ) -> NativeQueryResult:
-        self.last = None
-        self.last = self.pinot.run_generated_query(
-            sql,
-            table=table,
-            options=options,
-            timeout_ms=timeout_ms,
-            request_id=request_id,
-        )
-        return self.last
-
-    def get_table_definition(self, table_name: str) -> dict[str, Any] | None:
-        return self.pinot.get_table_definition(table_name)
-
-    def is_table_visible(self, table_name: str) -> bool:
-        return self.pinot.is_table_visible(table_name)
 
 
 @dataclass
@@ -812,6 +989,8 @@ def _case(
     table = entry.model.dataset.table
     try:
         sql, options = _plan(service, request)
+        bound = service.session(entry.model.id).bound
+        predicted = predict(sql, bound.table)["class"]
     except UNREACHABLE as error:
         return result | {"status": "failed", "reason": _failure(error)}
     except _NotPlanned as error:
@@ -820,19 +999,20 @@ def _case(
     result["sql_sha256"] = hashlib.sha256(sql.encode()).hexdigest()
     result["ordered"] = ordered = _is_ordered(sql)
     arms: dict[str, list[_Call]] = {"star_tree": [], "no_star_tree": []}
-    controls = {"star_tree": [], "no_star_tree": ["useStarTree=false"]}
+    controls = {"star_tree": [], "no_star_tree": [NO_TREE]}
     # The plans come first, so that none of them runs between or inside timed runs.
-    plans = {
+    explained = {
         arm: _explain(
             recorder,
             sql,
             table=table,
-            options=[*options, *controls[arm]],
+            options=[*options, VERBOSE, *controls[arm]],
             timeout_ms=timeout_ms,
             request_id=f"semantic-ops-{name}-{arm}-plan",
         )
         for arm in arms
     }
+    plans = {arm: shown for arm, (shown, _) in explained.items()}
     for index in range(runs):
         # The order changes from run to run, so that neither always warms the cache.
         order = list(arms) if index % 2 == 0 else list(reversed(arms))
@@ -855,6 +1035,24 @@ def _case(
     ):
         # Then the two arms were not star-tree on and off.
         result["status"] = "control_not_applied"
+    plan, control = explained["star_tree"][1], explained["no_star_tree"][1]
+    counters = [
+        call.counters
+        for calls in arms.values()
+        for call in calls
+        if call.rows is not None
+    ]
+    lacks = shortfall(plan, control, counters)
+    if result["status"] == "match" and predicted == "A" and lacks:
+        # Class A says that a star-tree serves all of it, and that isn't shown.
+        result["status"] = "not_covered"
+    tree["coverage"] = {
+        "predicted_class": predicted,
+        "proven": result["status"] == "match" and lacks is None,
+        "lacks": lacks,
+        "reason": plan.reason or control.reason,
+        "segments": dict(plan.segments),
+    }
     result["arms"] = {
         arm: {
             "latency_ms": _latency(calls),
@@ -867,14 +1065,6 @@ def _case(
     return result
 
 
-def _is_ordered(sql: str) -> bool:
-    """Tell whether the SQL promises an order. SQL that can't be read is held to one."""
-    try:
-        return sqlglot.parse_one(sql).args.get("order") is not None
-    except SqlglotError:
-        return True
-
-
 def _explain(
     recorder: _Recorder,
     sql: str,
@@ -883,19 +1073,19 @@ def _explain(
     options: Sequence[str],
     timeout_ms: int,
     request_id: str,
-) -> dict[str, Any]:
-    """Ask for the plan of one arm, and keep only whether it reads a star-tree.
+) -> tuple[dict[str, Any], Plan]:
+    """Ask for the plan of one arm, and keep only how it reads the segments.
 
     The operators can hold the values of filters, so none of them is kept.
     """
 
-    def unavailable(reason: str) -> dict[str, Any]:
+    def unavailable(reason: str) -> tuple[dict[str, Any], Plan]:
         return {
             "status": "unavailable",
             "reason": reason,
             "operators": None,
             "star_tree_operators": None,
-        }
+        }, Plan(reason)
 
     try:
         answer = run(
@@ -922,7 +1112,7 @@ def _explain(
         "reason": None,
         "operators": len(steps),
         "star_tree_operators": sum(bool(_TREE_MARKER.search(s)) for s in steps),
-    }
+    }, read_plan(answer, recorder.statistics)
 
 
 class _NotPlanned(Exception):
@@ -1035,123 +1225,6 @@ def _verdict(arms: Mapping[str, Sequence[_Call]], ordered: bool) -> str:
     ):
         return "incomplete"
     return "match"
-
-
-def compare(one: _Call, other: _Call, ordered: bool) -> str:
-    """Compare the rows of two complete answers by the types of their columns.
-
-    Whole numbers, texts and decimals must be equal. FLOAT and DOUBLE may differ in
-    their last bits, since a star-tree adds up stored partial sums. Rows are compared
-    in order if the SQL promises one; if they only differ in order, that can be a tie
-    or not, so it is ambiguous. Answers whose columns or types differ can't be
-    compared, and neither can rows that can't be paired up.
-    """
-    if one.rows is None or other.rows is None:
-        return AMBIGUOUS
-    shapes = [(list(it.columns), list(it.types)) for it in (one, other)]
-    if shapes[0] != shapes[1]:
-        return AMBIGUOUS
-    if len(one.types) != len(one.columns):
-        return AMBIGUOUS
-    kinds = [str(kind).upper() for kind in one.types]
-    if not ordered:
-        return _any_order(one.rows, other.rows, kinds)
-    found = _in_order(one.rows, other.rows, kinds)
-    if found == DIFFERENT and _any_order(one.rows, other.rows, kinds) == SAME:
-        return AMBIGUOUS
-    return found
-
-
-def _worse(one: str, other: str) -> str:
-    order = (SAME, AMBIGUOUS, DIFFERENT)
-    return max(one, other, key=order.index)
-
-
-def _in_order(
-    left: Sequence[Sequence[Any]], right: Sequence[Sequence[Any]], kinds: list[str]
-) -> str:
-    if len(left) != len(right):
-        return DIFFERENT
-    found = SAME
-    for one, other in zip(left, right, strict=True):
-        if len(one) != len(kinds) or len(other) != len(kinds):
-            return AMBIGUOUS
-        for a, b, kind in zip(one, other, kinds, strict=True):
-            found = _worse(found, _cell(a, b, kind))
-    return found
-
-
-def _any_order(
-    left: Sequence[Sequence[Any]], right: Sequence[Sequence[Any]], kinds: list[str]
-) -> str:
-    if len(left) != len(right):
-        return DIFFERENT
-    if any(len(row) != len(kinds) for row in [*left, *right]):
-        return AMBIGUOUS
-    tolerant = [index for index, kind in enumerate(kinds) if kind in _TOLERANT]
-
-    def key(row: Sequence[Any]) -> tuple[Any, ...]:
-        return tuple(
-            _exact(value, kinds[index])
-            for index, value in enumerate(row)
-            if index not in tolerant
-        )
-
-    keys, others = [key(row) for row in left], [key(row) for row in right]
-    if any(value is _UNSURE for found in [*keys, *others] for value in found):
-        return AMBIGUOUS
-    if Counter(keys) != Counter(others):
-        return DIFFERENT
-    if not tolerant:
-        return SAME
-    if len(set(keys)) < len(keys):
-        # Rows with the same exact values can't be paired by their other values.
-        return AMBIGUOUS
-    paired = dict(zip(others, right, strict=True))
-    found = SAME
-    for found_key, row in zip(keys, left, strict=True):
-        for index in tolerant:
-            cell = _cell(row[index], paired[found_key][index], kinds[index])
-            found = _worse(found, cell)
-    return found
-
-
-def _cell(a: Any, b: Any, kind: str) -> str:
-    if kind in _TOLERANT and _is_number(a) and _is_number(b):
-        if math.isnan(a) or math.isnan(b):
-            return SAME if math.isnan(a) and math.isnan(b) else DIFFERENT
-        return SAME if math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9) else DIFFERENT
-    if kind in _TOLERANT:
-        return SAME if a == b else DIFFERENT
-    one, other = _exact(a, kind), _exact(b, kind)
-    if one is _UNSURE or other is _UNSURE:
-        return AMBIGUOUS
-    return SAME if one == other else DIFFERENT
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
-
-
-def _exact(value: Any, kind: str) -> Any:
-    """Return a value as it must be equal, or _UNSURE if a float hides its digits."""
-    if isinstance(value, bool):
-        return ("bool", value)
-    if isinstance(value, float):
-        if math.isfinite(value) and value.is_integer() and abs(value) <= _EXACT_FLOAT:
-            return ("number", int(value))
-        # Outside FLOAT and DOUBLE, a fraction or a big float can't be held exactly.
-        return _UNSURE
-    if isinstance(value, int):
-        return ("number", value)
-    if kind == "BIG_DECIMAL" and isinstance(value, str):
-        try:
-            return ("number", Decimal(value))
-        except InvalidOperation:
-            return ("text", value)
-    if isinstance(value, list | dict):
-        return ("json", json.dumps(value, sort_keys=True))
-    return (type(value).__name__, value)
 
 
 def _latency(calls: Sequence[_Call]) -> dict[str, Any]:
@@ -1268,6 +1341,8 @@ def _lines(report: Mapping[str, Any]) -> list[str]:
             lines.append(f"  drift: {item['subject']}: {item['text']}")
         for item in report["unreachable"]:
             lines.append(f"  unreachable: {item['subject']}: {item['text']}")
+    if report["check"] in ("drift", "review"):
+        lines += [_signal_line(item) for item in report.get("signals", ())]
     else:
         for case in report["cases"]:
             lines.append(f"  {case['id']}: {case['status']}")
@@ -1282,6 +1357,12 @@ def _lines(report: Mapping[str, Any]) -> list[str]:
                 f"{evidence['most_servers_responded']}; segment types: "
                 f"{', '.join(evidence['segment_types']) or 'not shown'}; star-tree "
                 f"by plan: {tree['finding']}"
+            )
+            coverage = tree["coverage"]
+            lines.append(
+                f"    predicted class {coverage['predicted_class']}, full coverage "
+                + ("proven" if coverage["proven"] else "not proven")
+                + (f" ({coverage['lacks']})" if coverage["lacks"] else "")
             )
             for arm, plan in tree["plans"].items():
                 lines.append(

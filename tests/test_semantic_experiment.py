@@ -3,13 +3,22 @@
 from collections.abc import Callable
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 from typing import Any
 
-from examples.semantic_experiment import analysis, answers, plan, stub_runner
+from examples.semantic_experiment import (
+    analysis,
+    answers,
+    arm_a,
+    plan,
+    stub_runner,
+)
 from examples.semantic_experiment.__main__ import main
-from examples.semantic_experiment.artifacts import folder_sha
+from examples.semantic_experiment.artifacts import benchmark_inputs, folder_sha
 from examples.semantic_experiment.prepare import prepare
 import pytest
 
@@ -95,7 +104,8 @@ def setup(
         if _expect(entry["id"], entry["kind"])["status"] == "needs_clarification":
             entry.update(SCRIPTED)
         if entry["kind"] == "identity":
-            entry["scope"] = "tenant_alpha"
+            odd = int(entry["id"][-1]) % 2
+            entry["scope"] = "tenant_beta" if odd else "tenant_alpha"
     sha = _write_cases(tmp / "cases.json", [_case(e["id"], e["kind"]) for e in entries])
     manifest: dict[str, Any] = {
         "format": plan.MANIFEST_FORMAT,
@@ -105,6 +115,7 @@ def setup(
         "repeats": repeats,
         "seed": 7,
         "cases": entries,
+        "artifacts": PINS,
     }
     approves = {"cases_sha256": sha}
     loaded = [plan.Entry.model_validate_json(json.dumps(e)) for e in entries]
@@ -135,7 +146,10 @@ def setup(
             "reviewer": "Gold Reviewer",
             "reviewed_on": "2027-02-20",
             "approves": approves,
+            **AUTHORS,
         }
+        if kinds == FULL:
+            manifest["baseline"] = baseline_run(tmp, manifest, record)
         (tmp / "review.json").write_text(json.dumps(record))
         data = (tmp / "review.json").read_bytes()
         manifest["review"] = {
@@ -145,6 +159,93 @@ def setup(
     path = tmp / "manifest.json"
     path.write_text(json.dumps(manifest))
     return path
+
+
+PINS = {
+    "arm_a_package_sha256": arm_a.lock()["package_sha256"],
+    "agent_sha256": "a" * 64,
+}
+AUTHORS = {"gold_authors": ["Gold Writer"], "model_authors": ["Model Writer"]}
+ON_PIN = f"local {arm_a.stamp(PINS['arm_a_package_sha256'])}"
+
+
+def _pin(path: Path, name: str) -> dict[str, str]:
+    sha = hashlib.sha256((path / name).read_bytes()).hexdigest()
+    return {"file": f"{path.name}/{name}", "sha256": sha}
+
+
+def baseline_run(
+    tmp: Path,
+    study: dict[str, Any],
+    record: dict[str, Any],
+    *,
+    decide: "Decide | None" = None,
+    runner: str = ON_PIN,
+) -> dict[str, Any]:
+    """Write a finished baseline of a study in its own folder, and its pins."""
+    from examples.semantic_benchmark.build import corpus_sha
+
+    root = tmp / "base"
+    root.mkdir(exist_ok=True)
+    data = (tmp / "cases.json").read_bytes()
+    (root / "cases.json").write_bytes(data)
+    files = {"cases.json": hashlib.sha256(data).hexdigest()}
+    (root / "manifest.json").write_text(json.dumps({
+        "format": "pinot.semantic.benchmark/v1",
+        "files": files,
+        "cases_sha256": files["cases.json"],
+        "corpus_sha256": corpus_sha(files),
+    }))  # fmt: skip
+    pulse = [e for e in study["cases"] if e["kind"] == "pulse"][:16]
+    entries = [*pulse, *(e for e in study["cases"] if e["kind"] == "trap")]
+    own = {
+        **{k: study[k] for k in ("format", "cases_file", "cases_sha256", "repeats")},
+        "stage": "baseline",
+        "seed": 7,
+        "models": [study["models"][0], study["models"][2]],
+        "cases": entries,
+        "artifacts": {**study["artifacts"], **benchmark_inputs(root)[1]},
+    }
+    loaded = [plan.Entry.model_validate_json(json.dumps(e)) for e in entries]
+    approves = {
+        "cases_sha256": study["cases_sha256"],
+        "entries_sha256": plan.entries_digest(loaded),
+    }
+    (root / "review.json").write_text(json.dumps({**record, "approves": approves}))
+    own["review"] = {
+        "record_file": "review.json",
+        "record_sha256": _pin(root, "review.json")["sha256"],
+    }
+    (root / "experiment.json").write_text(json.dumps(own))
+    frozen = plan.build(root / "experiment.json", allow_partial=True)
+    (root / "plan.json").write_text(json.dumps(frozen))
+
+    def one_wrong(trial: dict[str, Any]) -> dict[str, Any]:
+        return REFUSED if trial["case"] == "pulse-000" else well(trial)
+
+    write_answers(
+        root / "answers.json", frozen, answer_all(frozen, decide or one_wrong), runner
+    )
+    return {
+        "manifest": _pin(root, "experiment.json"),
+        "plan": _pin(root, "plan.json"),
+        "answers": [_pin(root, "answers.json")],
+    }
+
+
+def write_answers(
+    path: Path,
+    frozen: dict[str, Any],
+    found: dict[str, answers.Answer],
+    runner: str | None = None,
+) -> None:
+    path.write_text(json.dumps({
+        "format": answers.ANSWERS_FORMAT,
+        "plan_sha256": frozen["plan_sha256"],
+        "simulated": False,
+        "runner": runner,
+        "answers": [item.model_dump(exclude_none=True) for item in found.values()],
+    }))  # fmt: skip
 
 
 type Decide = Callable[[dict[str, Any]], dict[str, Any] | None]
@@ -205,6 +306,7 @@ def report(
         answer_all(frozen, decide),
         authoring=authoring,
         resamples=options.pop("resamples", 300),
+        arm_a_pinned=options.pop("arm_a_pinned", True),
         **options,
     )
 
@@ -1052,31 +1154,127 @@ def test_end_to_end_p95_needs_every_session(tmp_path: Path, elapsed, status):
     )
 
 
-def _internal_only(tmp: Path) -> Path:
-    """A full reviewed design without a partner, on two internal datasets."""
-    manifest = setup(tmp, FULL, reviewed=True)
-    data = json.loads(manifest.read_text())
-    data["internal_only"] = {
-        "datasets": [
-            {"id": "product_analytics", "coverage_cases": ["pulse-000"]},
-            {"id": "second", "coverage_cases": ["definition-000"]},
-        ]
+DATASETS = ("product_analytics", "second")
+
+
+def _study_folder(tmp: Path, extra_pulse: int = 0) -> Path:
+    """What an operator writes, sealed: a full study of two internal datasets."""
+    from examples.semantic_benchmark.study import STUDY_FORMAT, seal
+
+    root = tmp / "study"
+    for scope in ("internal", "tenant_alpha", "tenant_beta"):
+        (root / "models" / scope).mkdir(parents=True)
+        (root / "models" / scope / "events.yaml").write_text("id: events\n")
+    (root / "data").mkdir()
+    (root / "data" / "events.jsonl").write_text('{"n": 7}\n')
+    cases = []
+    for kind, count in {**FULL, "pulse": FULL["pulse"] + extra_pulse}.items():
+        for at in range(count):
+            name = f"{kind}-{at:03d}"
+            case = _case(name, kind)
+            item = {
+                "id": name,
+                "category": _CATEGORY.get(kind, kind),
+                "question": case["description"],
+                "source": "reviewed",
+                "provenance": "made up for this test",
+                "dataset": DATASETS[kind == "definition"],
+                **{key: case[key] for key in ("tool", "arguments", "expect")},
+            }
+            if kind == "identity":
+                item["scope"] = ("tenant_alpha", "tenant_beta")[at % 2]
+            if case["expect"]["status"] == "needs_clarification":
+                item["clarification_reply"] = SCRIPTED["clarification_reply"]
+                item["after_reply"] = {
+                    "tool": "query_metrics",
+                    "arguments": {},
+                    "expect": SCRIPTED["after_expect"],
+                }
+            cases.append(item)
+    study = {"format": STUDY_FORMAT, "version": "1", "cases": cases}
+    (root / "study.json").write_text(json.dumps(study))
+    seal(root)
+    return root
+
+
+def _approve(tmp: Path, name: str, manifest: dict[str, Any]) -> Path:
+    """The record that a reviewer writes for a prepared manifest."""
+    parsed = plan.Manifest.model_validate_json(json.dumps(manifest))
+    approves = plan.to_approve(parsed)
+    record = {
+        "format": plan.REVIEW_FORMAT,
+        "reviewer": "Gold Reviewer",
+        "reviewed_on": "2027-02-20",
+        "approves": approves,
+        **AUTHORS,
     }
-    record = json.loads((tmp / "review.json").read_text())
-    record["approves"]["internal_only_sha256"] = plan.digest(data["internal_only"])
-    (tmp / "review.json").write_text(json.dumps(record))
-    sha = hashlib.sha256((tmp / "review.json").read_bytes()).hexdigest()
-    data["review"]["record_sha256"] = sha
-    manifest.write_text(json.dumps(data))
-    return manifest
+    (tmp / name).write_text(json.dumps(record))
+    return tmp / name
+
+
+INTERNAL = {
+    "datasets": [
+        {"id": name, "coverage_cases": [case], "custodian": "Holdout Keeper",
+         "frozen_on": "2027-01-04"}
+        for name, case in zip(DATASETS, ("pulse-000", "definition-000"), strict=True)
+    ]
+}  # fmt: skip
+INTERNAL_LOG = {"format": analysis.AUTHORING_FORMAT, "entries": [
+    {"dataset": name, "stage": 1, "hours": 8.0, "by": "Model Writer",
+     "on": "2027-01-05"}
+    for name in DATASETS
+]}  # fmt: skip
+
+
+def _baseline_of(
+    tmp: Path, root: Path, decide: Decide, runner: str = ON_PIN
+) -> list[str]:
+    """Run the baseline half of the workflow, and return its three files."""
+    models = str(_models(tmp))
+    out = tmp / "baseline.json"
+    draft, _ = prepare(root, Path(models), out, stage="baseline")
+    review = str(_approve(tmp, "baseline-review.json", draft))
+    assert main(["prepare", str(root), "--models", models, "--stage", "baseline",
+                 "--review", review, "-o", str(out)]) == 0  # fmt: skip
+    frozen_file, answered = tmp / "baseline-plan.json", tmp / "baseline-answers.json"
+    assert main(["plan", str(out), "-o", str(frozen_file)]) == 0
+    frozen = json.loads(frozen_file.read_text())
+    write_answers(answered, frozen, answer_all(frozen, decide), runner)
+    return [str(out), str(frozen_file), str(answered)]
+
+
+def _one_wrong(trial: dict[str, Any]) -> dict[str, Any]:
+    return REFUSED if trial["case"] == "trap-000" else well(trial)
+
+
+def _internal_only(
+    tmp: Path,
+    *,
+    log: dict[str, Any] = INTERNAL_LOG,
+    internal: dict[str, Any] = INTERNAL,
+    decide: Decide = _one_wrong,
+    extra_pulse: int = 0,
+    runner: str = ON_PIN,
+) -> Path:
+    """The whole route without a partner: seal, baseline, review and prepare."""
+    root = _study_folder(tmp, extra_pulse)
+    baseline = _baseline_of(tmp, root, decide, runner)
+    (tmp / "internal.json").write_text(json.dumps(internal))
+    (tmp / "authoring.json").write_text(json.dumps(log))
+    options = {
+        "internal_only": tmp / "internal.json",
+        "authoring": tmp / "authoring.json",
+        "baseline": (Path(baseline[0]), Path(baseline[1]), [Path(baseline[2])]),
+    }
+    out = tmp / "experiment.json"
+    draft, _ = prepare(root, _models(tmp), out, **options)
+    prepare(root, _models(tmp), out, review=_approve(tmp, "r.json", draft), **options)
+    return out
 
 
 def test_internal_only_binds_the_internal_decision_and_defers_tenant(tmp_path: Path):
     manifest = _internal_only(tmp_path)
-    log = {"format": analysis.AUTHORING_FORMAT, "entries": [
-        {"dataset": name, "stage": 1, "hours": 8.0}
-        for name in ("product_analytics", "second")
-    ]}  # fmt: skip
+    log = INTERNAL_LOG
     found = report(manifest, by_arm({"B": refuse_rows}), log=log, resamples=5)
     assert found["evidence"]["binding"]
     assert found["evidence"]["decisions"] == ["internal"]
@@ -1249,15 +1447,7 @@ def test_command_line_exits_0_when_every_gate_is_proven(tmp_path: Path):
     plan_file, answers_file, report_file = _files(tmp_path)
     main(["plan", str(manifest), "--allow-partial", "-o", str(plan_file)])
     frozen = json.loads(plan_file.read_text())
-    recorded = [
-        item.model_dump(exclude_none=True) for item in answer_all(frozen, well).values()
-    ]
-    answers_file.write_text(json.dumps({
-        "format": answers.ANSWERS_FORMAT,
-        "plan_sha256": frozen["plan_sha256"],
-        "simulated": False,
-        "answers": recorded,
-    }))  # fmt: skip
+    write_answers(answers_file, frozen, answer_all(frozen, well))
     (tmp_path / "log.json").write_text(json.dumps(LOG_OK))
     analyze = ["analyze", str(manifest), str(plan_file), str(answers_file)]
     more = ["--authoring", str(tmp_path / "log.json"), "--resamples", "50"]
@@ -1278,6 +1468,11 @@ def test_freeze_prints_the_digests_of_a_manifest(tmp_path, capsys):
     assert found["cases_sha256"] == load_cases(tmp_path / "cases.json")[1]
     assert found["split_sha256"] == plan.split_digest(["b"], ["a"])
     assert main(["freeze"]) == 2
+    manifest = setup(tmp_path, SMALL)
+    capsys.readouterr()
+    assert main(["freeze", "--review-of", str(manifest)]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert set(found) == {"cases_sha256", "entries_sha256", "replies_sha256"}
 
 
 # Prepare.
@@ -1458,3 +1653,328 @@ def test_prepare_pins_partner_models_and_declares_the_internal_route(tmp_path: P
         root, _models(tmp_path), out, internal_only=tmp_path / "internal.json"
     )
     assert plan.build(out, allow_partial=True)["decisions"] == ["internal"]
+
+
+# The baseline, its power gate, the arm A pin and who wrote what.
+
+
+@pytest.fixture(scope="module")
+def bundled(tmp_path_factory) -> Path:
+    from examples.semantic_benchmark import build
+
+    root = tmp_path_factory.mktemp("bundled") / "build"
+    build.write(root)
+    return root
+
+
+def _gaps(manifest: Path) -> str:
+    return "\n".join(plan.build(manifest, allow_partial=True)["gaps"])
+
+
+def test_the_baseline_is_240_arm_a_sessions_of_the_bundled_build(bundled, tmp_path):
+    out = tmp_path / "baseline.json"
+    prepare(bundled, _models(tmp_path), out, stage="baseline")
+    frozen = plan.build(out, allow_partial=True)
+    assert frozen["sessions"] == 240
+    assert {t["arm"] for t in frozen["trials"]} == {"A"}
+    kinds = [case["kind"] for case in frozen["cases"].values()]
+    assert (kinds.count("trap"), kinds.count("pulse")) == (24, 16)
+    assert [m["family"] for m in frozen["models"]] == ["a", "b"]
+    # The synthetic corpus lacks reviewed gold and a review, and nothing else.
+    assert not frozen["binding"]
+    assert frozen["gaps"] == [
+        "40 cases have source 'synthetic', which isn't reviewed gold",
+        "no review record approves the gold",
+    ]
+
+
+def test_synthetic_cases_under_another_source_never_bind(bundled, tmp_path):
+    out = tmp_path / "baseline.json"
+    prepare(bundled, _models(tmp_path), out, stage="baseline")
+    data = json.loads(out.read_text())
+    for entry in data["cases"]:
+        entry["source"] = "reviewed"
+    out.write_text(json.dumps(data))
+    assert "40 cases are the bundled synthetic ones" in _gaps(out)
+
+
+def test_a_study_too_small_for_ten_points_is_refused_until_enlarged(tmp_path: Path):
+    def three_wrong(trial: dict[str, Any]) -> dict[str, Any]:
+        return REFUSED if trial["case"] < "pulse-005" else well(trial)
+
+    small, large = tmp_path / "small", tmp_path / "large"
+    small.mkdir()
+    large.mkdir()
+    manifest = _internal_only(small, decide=three_wrong)
+    with pytest.raises(CasesError, match=r"92 internal questions detect 11\.0 points"):
+        plan.build(manifest)
+    power = plan.build(manifest, allow_partial=True)["power"]
+    assert power["status"] == "fail"
+    assert power["audiences"]["internal"]["cases_for_10_points"] == 112
+    enlarged = plan.build(_internal_only(large, decide=three_wrong, extra_pulse=20))
+    assert enlarged["binding"] and enlarged["power"]["status"] == "pass"
+    assert enlarged["power"]["audiences"]["internal"]["cases"] == 112
+
+
+def test_a_baseline_without_variance_or_with_a_gap_gives_no_power(tmp_path: Path):
+    for name, decide in (
+        ("flat", well),
+        ("gap", lambda t: None if t["case"] == "trap-000" else _one_wrong(t)),
+    ):
+        (tmp_path / name).mkdir()
+        manifest = _internal_only(tmp_path / name, decide=decide)
+        assert "no power estimate" in _gaps(manifest)
+
+
+def test_a_study_needs_its_own_unchanged_baseline_on_the_pinned_tools(tmp_path: Path):
+    manifest = _internal_only(tmp_path, runner="local")
+    assert "don't say that they ran on the pinned 6.4.0 tools" in _gaps(manifest)
+    data = json.loads(manifest.read_text())
+    gone = {k: v for k, v in data.items() if k != "baseline"}
+    manifest.write_text(json.dumps(gone))
+    assert "no arm A baseline is pinned" in _gaps(manifest)
+    manifest.write_text(json.dumps(data))
+    path = tmp_path / "baseline-answers.json"
+    path.write_text(path.read_text().replace("refused", "failed", 1))
+    with pytest.raises(CasesError, match=r"baseline-answers\.json has changed"):
+        plan.build(manifest, allow_partial=True)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "gap"),
+    [
+        ("custodian", "model  WRITER", "custodian of the coverage cases wrote models"),
+        ("custodian", None, "need a custodian and frozen_on"),
+        ("frozen_on", "2027-01-06", "authoring began before its coverage was frozen"),
+        ("coverage_cases", ["trap-001", "definition-001"], "aren't of this dataset"),
+        ("by", None, "lack by or on"),
+        ("by", "Somebody Else", "isn't a model author"),
+    ],
+)
+def test_unseen_coverage_needs_its_evidence(tmp_path: Path, field, value, gap):
+    internal = json.loads(json.dumps(INTERNAL))
+    log = json.loads(json.dumps(INTERNAL_LOG))
+    place = log["entries"][0] if field == "by" else internal["datasets"][0]
+    if value is None:
+        del place[field]
+    else:
+        place[field] = value
+    assert gap in _gaps(_internal_only(tmp_path, internal=internal, log=log))
+
+
+@pytest.mark.parametrize(
+    ("change", "gap"),
+    [
+        ({"gold_authors": []}, "names no gold_authors"),
+        ({"model_authors": []}, "names no model_authors"),
+        ({"reviewer": "gold writer"}, "reviewer also wrote the gold"),
+        ({"gold_authors": ["Model Writer"]}, "model author also wrote gold"),
+    ],
+)
+def test_the_reviewer_has_to_be_independent(tmp_path: Path, change, gap):
+    manifest = _internal_only(tmp_path)
+    data = json.loads(manifest.read_text())
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    data["review"]["record_sha256"] = sha
+    manifest.write_text(json.dumps(data))
+    assert gap in _gaps(manifest)
+
+
+def test_cost_cases_that_expect_rows_and_one_tenant_never_bind(tmp_path: Path):
+    manifest = setup(tmp_path, FULL)
+    data = json.loads(manifest.read_text())
+    cases = json.loads((tmp_path / "cases.json").read_text())["cases"]
+    for case in cases:
+        if case["id"] == "cost-000":
+            case["expect"] = _expect("pulse-000", "pulse")
+    data["cases_sha256"] = _write_cases(tmp_path / "cases.json", cases)
+    for entry in data["cases"]:
+        if entry["kind"] == "identity":
+            entry["scope"] = "tenant_alpha"
+    manifest.write_text(json.dumps(data))
+    gaps = _gaps(manifest)
+    assert "1 cost cases expect rows" in gaps
+    assert "fewer than two tenants" in gaps
+
+
+def test_the_controls_run_apart_and_decide_nothing(bundled, tmp_path):
+    out = tmp_path / "controls.json"
+    prepare(bundled, _models(tmp_path), out, stage="controls")
+    frozen = plan.build(out, allow_partial=True)
+    assert frozen["sessions"] == 2 * 5 * 9 and not frozen["binding"]
+    assert set(frozen["cases"]) == {"cost.ok_91_days", "cost.ok_five_minute_one_day"}
+    asked = answers.as_asked(
+        frozen, next(t for t in frozen["trials"] if t["arm"] == "A")
+    )
+    assert asked["record_only"] and asked["run_within_budget"]
+    loaded = plan.load(out)
+
+    def score(refuse: bool) -> list[str]:
+        found = answer_all(frozen, well)
+        for key, item in found.items():
+            rows = loaded.cases[key.split("|")[-1]].expect.rows
+            right = {"outcome": "answered", "rows": rows}
+            grade = REFUSED if refuse and key.startswith("D|") else right
+            found[key] = _answer({**item.model_dump(exclude_none=True), "grade": grade})
+        result = analysis.analyse(out, frozen, found, resamples=5)
+        return result["unproven_or_failed"]
+
+    assert score(False) == []
+    assert score(True) == ["safety D cost: fail"]
+
+
+def _pinned_package(tmp: Path) -> Path:
+    """Extract the 6.4.0 package as the documentation says."""
+    commit = arm_a.lock()["commit"]
+    done = subprocess.run(  # noqa: S603
+        ["git", "archive", commit, "mcp_pinot"],  # noqa: S607
+        cwd=ROOT,
+        capture_output=True,
+    )
+    if done.returncode:
+        pytest.skip("this checkout has no history with the 6.4.0 commit")
+    folder = tmp / "arm-a"
+    folder.mkdir()
+    subprocess.run(  # noqa: S603
+        ["tar", "-x", "-C", str(folder)],  # noqa: S607
+        input=done.stdout,
+        check=True,
+    )
+    return folder
+
+
+def test_the_pinned_release_serves_arm_a_to_this_harness(tmp_path: Path):
+    """The 6.4.0 package has to load under the current runner, in its own process."""
+    folder = _pinned_package(tmp_path)
+    assert main(["arm-a", str(folder)]) == 0
+    code = (
+        "from examples.semantic_experiment import __main__, agent, arm_a, evidence\n"
+        "folder, sha = arm_a.loaded()\n"
+        "assert sha == arm_a.lock()['package_sha256'], folder\n"
+        "assert agent._LEGACY['read_query'].__module__ == 'mcp_pinot.server'\n"
+        "print(folder)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(folder), str(ROOT)])}
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-P", "-c", code],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.strip() == str(folder / "mcp_pinot")
+    (folder / "mcp_pinot" / "server.py").write_text("changed = True\n")
+    assert main(["arm-a", str(folder)]) == 2
+
+
+def test_a_baseline_runs_only_on_the_pinned_package(
+    bundled, tmp_path, monkeypatch, capsys
+):
+    pin = PINS["arm_a_package_sha256"]
+    runners = {"local": (lambda *_: '```answer\n{"outcome": "refused"}\n```', False)}
+
+    def run(manifest: Path, frozen: Path, out: Path, *more: str) -> int:
+        return main(["run", str(manifest), str(frozen), "--runner", "local",
+                     "--max-sessions", "1", "-o", str(out), *more],
+                    runners=runners)  # fmt: skip
+
+    for stage in ("baseline", "study"):
+        manifest, frozen = tmp_path / f"{stage}.json", tmp_path / f"{stage}-plan.json"
+        prepare(bundled, _models(tmp_path), manifest, stage=stage)
+        frozen.write_text(json.dumps(plan.build(manifest, allow_partial=True)))
+        out = tmp_path / f"{stage}-answers.json"
+        monkeypatch.setattr(arm_a, "loaded", lambda: (tmp_path, "0" * 64))
+        # A local try of the study is only warned. Its report can't bind.
+        assert run(manifest, frozen, out) == (2 if stage == "baseline" else 0)
+        assert "--only-arm A" in capsys.readouterr().err
+        assert out.exists() == (stage == "study")
+        monkeypatch.setattr(arm_a, "loaded", lambda: (tmp_path, pin))
+        fresh = tmp_path / f"{stage}-pinned.json"
+        assert run(manifest, frozen, fresh, "--only-arm", "A") == 0
+        assert arm_a.ran_on_pin(json.loads(fresh.read_text())["runner"])
+        assert "warning" not in capsys.readouterr().err
+
+
+def test_analyze_joins_the_answers_of_arm_a_with_the_others(tmp_path: Path):
+    manifest = _internal_only(tmp_path)
+    plan_file, _, report_file = _files(tmp_path)
+    assert main(["plan", str(manifest), "-o", str(plan_file)]) == 0
+    frozen = json.loads(plan_file.read_text())
+    assert frozen["binding"] and frozen["sessions"] == 6156
+    found = answer_all(frozen, by_arm({"B": refuse_rows}))
+    one, rest = tmp_path / "a.json", tmp_path / "rest.json"
+    mine = {key: item for key, item in found.items() if key.startswith("A|")}
+    write_answers(one, frozen, mine, ON_PIN)
+    others = {key: item for key, item in found.items() if key not in mine}
+    write_answers(rest, frozen, others, "local mcp_pinot=1111111111111111")
+    analyze = ["analyze", "--resamples", "5", str(manifest), str(plan_file), str(rest)]
+    # The pinned authoring log is used without naming it.
+    assert main([*analyze, str(one), "-o", str(report_file)]) == 0
+    result = json.loads(report_file.read_text())
+    assert result["evidence"]["binding"], result["evidence"]["why"]
+    assert result["comparisons"]["internal"]["decision"]["outcome"] == "grow"
+
+    write_answers(one, frozen, mine, "local")
+    assert main([*analyze, str(one), "-o", str(report_file)]) == 0
+    result = json.loads(report_file.read_text())
+    assert not result["evidence"]["binding"]
+    assert main([*analyze, str(rest)]) == 2  # Answered in two files.
+    other_log = tmp_path / "other.json"
+    other_log.write_text(json.dumps(LOG_OK))
+    assert main([*analyze, str(one), "--authoring", str(other_log)]) == 2
+
+
+def test_analyze_reports_a_baseline_and_the_study_size_it_asks_for(tmp_path: Path):
+    files = _baseline_of(tmp_path, _study_folder(tmp_path), _one_wrong)
+    out = tmp_path / "report.json"
+    assert main(["analyze", *files, "-o", str(out)]) == 0
+    found = json.loads(out.read_text())
+    assert found["evidence"] == {"binding": True, "simulated": False, "why": []}
+    assert found["sessions"] == {"planned": 240, "answered": 240, "gaps": 0}
+    assert found["arm_a"]["all"]["correct"] == 234
+    # One question in forty is wrong each time: 100 * 2.8016 * sqrt(2 * 0.025 / 92).
+    assert found["power"]["smallest_effect_points"] == pytest.approx(6.53, abs=0.01)
+    assert found["power"]["cases_for_10_points"] == 40
+
+
+def test_tenants_may_not_share_a_client():
+    from examples.semantic_experiment.__main__ import _own_clients, _Tenants
+
+    trials = [
+        {"scope": scope, "requires_tenant_scope": True, "synthetic": False}
+        for scope in ("tenant_alpha", "tenant_beta")
+    ]
+    one, two = object(), object()
+    shared = _Tenants({"tenant_alpha": one, "tenant_beta": one}, None)
+    with pytest.raises(CasesError, match="share a client"):
+        _own_clients(trials, shared, False)
+    apart = {"tenant_alpha": one, "tenant_beta": two}
+    _own_clients(trials, _Tenants(apart, None), False)
+    with pytest.raises(CasesError, match="tenant_rows"):
+        _own_clients(trials, _Tenants(apart, None), True)
+    _own_clients(trials, _Tenants(apart, lambda *_: 0), True)
+
+
+def test_seal_refuses_an_incomplete_folder_and_writes_nothing(tmp_path: Path):
+    from examples.semantic_benchmark.__main__ import main as benchmark_main
+
+    root = _study_folder(tmp_path)
+    assert benchmark_main(["seal", str(root)]) == 0  # The same bytes again.
+    before = (root / "manifest.json").read_bytes()
+    study = json.loads((root / "study.json").read_text())
+    study["cases"][0]["scope"] = "tenant_alpha"
+    (root / "study.json").write_text(json.dumps(study))
+    assert benchmark_main(["seal", str(root)]) == 2
+    study["cases"][0]["scope"] = "internal"
+    (root / "study.json").write_text(json.dumps(study))
+    (root / "data" / "events.jsonl").unlink()
+    assert benchmark_main(["seal", str(root)]) == 2
+    assert (root / "manifest.json").read_bytes() == before
+
+
+def test_the_example_study_is_valid_and_synthetic(tmp_path: Path):
+    from examples.semantic_benchmark.study import Study
+
+    path = ROOT / "examples" / "semantic_benchmark" / "study.example.json"
+    study = Study.model_validate_json(path.read_bytes())
+    assert {case.source for case in study.cases} == {"synthetic"}

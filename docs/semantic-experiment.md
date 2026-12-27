@@ -2,6 +2,8 @@
 
 `examples/semantic_experiment` is a local harness for the analysis and running part of the 140-case benchmark in the design's Evaluation section. It plans every trial, collects final answers as text, scores them with the scorer in `mcp_pinot.semantic.evaluation`, and applies the per-audience rule. By default it calls no model and opens no connection. The opt-in [real-agent runner](semantic-runner.md) connects to a model API on this machine, or starts a program you pin, and to your local Pinot. It ships no answers, no partner data and no results. The corpus comes from `examples/semantic_benchmark`, and `prepare` turns that build into this harness's manifest. For replaying tool calls and scoring a single arm pair, see [semantic-evaluation.md](semantic-evaluation.md). This harness reuses that page's case format, normaliser and scorer instead of duplicating them.
 
+For a decision, follow [the internal study](#the-internal-study): baseline first, then the six arms. The steps below show the commands on the synthetic corpus.
+
 ## Steps
 
 Run these from the checkout.
@@ -33,7 +35,94 @@ The exit codes are as follows.
 - 1 means `analyze` found a failed or unproven check or sessions that are missing, ungraded or need a retry. The report is still written. A local partial run usually exits 1. See `unproven_or_failed` or stderr for the reasons.
 - 2 means an input can't be used, so nothing runs.
 
-`freeze --cases FILE` and `freeze --split FILE` print digests for a manifest that you write by hand. To check the plumbing without a build, copy `examples/semantic_experiment/manifest.example.json` and set its `cases_sha256` with `freeze --cases examples/semantic_eval/airline_stats.json`. Then plan with `--allow-partial` and run with `--runner examples.semantic_experiment.stub_runner:refuse_all`. The built-in runners mark their answers and reports as `simulated: true`. They cannot supply release evidence.
+`freeze --cases FILE` and `freeze --split FILE` print digests for a manifest that you write by hand. `freeze --review-of MANIFEST` prints every digest that its review record has to approve. To check the plumbing without a build, copy `examples/semantic_experiment/manifest.example.json` and set its `cases_sha256` with `freeze --cases examples/semantic_eval/airline_stats.json`. Then plan with `--allow-partial` and run with `--runner examples.semantic_experiment.stub_runner:refuse_all`. The built-in runners mark their answers and reports as `simulated: true`. They cannot supply release evidence.
+
+## The internal study
+
+This route needs no partner. It decides for internal audiences and defers the tenant decision. No step makes up gold, a review or a result: every record below comes from a person or from real sessions, and a missing one shows up as a gap that keeps the plan from binding.
+
+### 1. Freeze the coverage questions, then author the models
+
+Choose `product_analytics` and a second internal dataset. For each, someone who won't write its semantic model picks the coverage questions and keeps them. Note the custodian and the date. Then write the models and log every hour with a name and a date.
+
+### 2. Seal the gold
+
+Put these in one folder outside the repository, starting from [`study.example.json`](../examples/semantic_benchmark/study.example.json):
+
+```text
+study/study.json                      questions, gold, tolerances, scopes, scripted replies
+study/models/internal/                the approved models
+study/models/tenant_<name>/           one folder per tenant in the identity cases
+study/data/<table>.jsonl              the frozen source rows, one JSON object per line
+```
+
+```bash
+python -m examples.semantic_benchmark seal study
+```
+
+`seal` writes `cases.json` and `manifest.json`, whose hashes cover all of it. Each percentile case carries its own `tolerance`, which the reviewer approves with the gold, so check it on your segment layout first (the bundled `pulse.q22` uses 0.5 ms). Relabelling doesn't promote the bundled synthetic cases: one with the same question and gold under another `source` keeps the plan from binding. Load the rows into the local Pinot yourself, since `load` only knows the bundled tables.
+
+### 3. Run the arm A baseline
+
+```bash
+python -m examples.semantic_experiment prepare study --models models.json --stage baseline -o baseline.json
+python -m examples.semantic_experiment freeze --review-of baseline.json    # for the reviewer
+python -m examples.semantic_experiment prepare study --models models.json --stage baseline \
+    --review baseline-review.json -o baseline.json
+python -m examples.semantic_experiment plan baseline.json -o baseline-plan.json
+```
+
+The baseline is the 24 traps and 16 Pulse purposes, on the first model of each of the first two families in `models.json`, three times: 240 sessions, in arm A only. The 16 are every second Pulse case in corpus order, a fixed rule, so nobody picks them after seeing answers.
+
+Run it on the pinned package, as in [Arm A](#arm-a), then size the study:
+
+```bash
+python -m examples.semantic_experiment analyze baseline.json baseline-plan.json baseline-answers.json -o baseline-report.json
+```
+
+`power` has the smallest effect that the 92 accuracy questions detect at 80 percent power, and `cases_for_10_points`, the number needed for ten points. It uses the variance between questions and assumes that the paired arms aren't correlated, so it errs on the large side. It also assumes that joins and definitions vary like the traps and Pulse cases. A missing or ungraded session, or a baseline where every question scored the same, gives no estimate.
+
+### 4. Plan the study
+
+```bash
+python -m examples.semantic_experiment prepare study --models models.json --internal-only internal.json \
+    --authoring authoring.json --baseline baseline.json baseline-plan.json baseline-answers.json \
+    --review review.json -o experiment.json
+python -m examples.semantic_experiment plan experiment.json -o plan.json
+```
+
+`plan` works the power out again from the pinned baseline answers, not from the report. If the study is too small for ten points, it is refused before any session runs, and says how many questions it needs. Add accuracy cases to `study.json` and seal it again. The baseline stays valid as long as its 40 cases, the agent's instructions and its models stay the same.
+
+With the design's counts, three models and three repeats, this plans 6,156 sessions. Run arm A on the pinned package into one file and the other arms into another, then analyse them together:
+
+```bash
+python -m examples.semantic_experiment analyze experiment.json plan.json answers-a.json answers-rest.json -o report.json
+```
+
+### 5. Check the controls apart
+
+Two cost questions are large but allowed. They used to be among the 14 cost cases, where they tested no refusal. All 14 now have to be refused, and the two run in a plan of their own, in every arm but T. A refused control means over-blocking. It never enters the study or its decision.
+
+```bash
+python -m examples.semantic_experiment prepare build --models models.json --stage controls -o controls.json
+python -m examples.semantic_experiment plan controls.json --allow-partial -o controls-plan.json
+```
+
+## Arm A
+
+Arm A is the legacy `read_query`, `list_tables` and `table_details` of mcp-pinot 6.4.0. The original design named 5.1.0. This study measures against the last release before the study, so an A′ − A difference isn't the value of all the hardening since 5.1.0.
+
+`examples/semantic_experiment/arm_a.lock.json` pins the release's commit and a SHA-256 over its `mcp_pinot` sources. Changes to the tools in this checkout therefore don't move the baseline. Extract the package, check it, and put it first on the path. `-P` keeps this checkout's own `mcp_pinot` from taking its place:
+
+```bash
+mkdir arm-a && git archive v6.4.0 mcp_pinot | tar -x -C arm-a
+python -m examples.semantic_experiment arm-a arm-a
+PYTHONPATH="$PWD/arm-a:$PWD" python -P -m examples.semantic_experiment run \
+    baseline.json baseline-plan.json --only-arm A --model-api http://127.0.0.1:11434/v1 \
+    --benchmark study --evidence evidence-a -o baseline-answers.json
+```
+
+The harness and its instructions still come from this checkout, so every arm gets the same prompt. `run` records the package it loaded in the answers file's `runner`. It refuses arm A on any other package for a baseline or a binding plan, and only warns for a local try. `analyze` won't bind a report whose arm A answers lack that record. The pin covers mcp-pinot's Python code. It doesn't cover installed libraries, environment settings or Pinot, so keep those the same for all arms.
 
 ## `prepare`
 
@@ -93,12 +182,13 @@ The review record is a JSON file that a named person writes when they approve th
 
 ```json
 {"format": "pinot.semantic.review/v1", "reviewer": "<name>", "reviewed_on": "2027-02-20",
+ "gold_authors": ["<name>"], "model_authors": ["<name>"],
  "approves": {"cases_sha256": "<sha256>", "partner_cases_sha256": "<sha256>", "split_sha256": "<sha256>"}}
 ```
 
-It has to approve exactly the manifest's digests, and its own digest is pinned in the manifest, so editing it afterwards is refused.
+The reviewer can't be one of the `gold_authors` or `model_authors`, and a study without those lists doesn't bind. A baseline needs only `gold_authors`. The record has to approve exactly the manifest's digests, and its own digest is pinned in the manifest, so editing it afterwards is refused.
 
-`approves` also needs `entries_sha256`. It covers every manifest entry (id, kind, source, prompt override, scope, scripted reply and second-turn gold) and each partner question's tenant. The case files' digests cover the other prompts and the first-turn gold. So changing a prompt, kind or scope under the same review is refused. To get the digest, plan with `--allow-partial` while the record lacks it, and the gap prints it.
+`approves` also needs `entries_sha256`. It covers every manifest entry (id, kind, source, prompt override, scope, scripted reply and second-turn gold) and each partner question's tenant. The case files' digests cover the other prompts and the first-turn gold. So changing a prompt, kind or scope under the same review is refused. `freeze --review-of MANIFEST` prints it.
 
 ### Tenant scopes
 
@@ -133,12 +223,19 @@ When there is no partner, leave `partner` out and declare the internal-only rout
 
 ```json
 {"datasets": [
-  {"id": "product_analytics", "coverage_cases": ["pulse.q01"]},
-  {"id": "<second dataset>", "coverage_cases": ["def.gmv_oct"]}
+  {"id": "product_analytics", "coverage_cases": ["pulse.q01"], "custodian": "<name>", "frozen_on": "2027-01-04"},
+  {"id": "<second dataset>", "coverage_cases": ["def.gmv_oct"], "custodian": "<name>", "frozen_on": "2027-01-04"}
 ]}
 ```
 
-It takes exactly two internal datasets. `coverage_cases` are accuracy cases of the manifest, listed once, that the model's authors never saw. The review record has to approve `internal_only_sha256`, which the error prints too. Every other condition for a binding plan still applies, including all safety cases, and the accuracy kinds may hold more cases than the design's counts. The plan then says `decisions: ["internal"]`, and `binding` speaks for that audience only. The tenant decision is `deferred` with `binding: false`, and the tenant audience gate is never `pass` (`fail` if a check failed, otherwise `deferred`). Coverage is C's accuracy over both datasets' coverage cases, reported per dataset as well. The authoring log needs entries under both dataset ids, or the row is `unavailable`.
+It takes exactly two internal datasets. `coverage_cases` are accuracy cases of the manifest, listed once, that the model's authors never saw. To bind, that claim needs evidence:
+
+- each dataset names a `custodian` who isn't a model author, and `frozen_on`, the date the questions were set aside;
+- each coverage case names that dataset in `dataset`;
+- `prepare --authoring` pins the log, whose entries have `by` and `on`. Everyone in it is one of the review record's `model_authors`, and no entry is from before `frozen_on`;
+- nobody is both a gold author and a model author.
+
+These are signed statements that the harness checks against each other. It can't tell whether someone looked. The review record has to approve `internal_only_sha256`, which the error prints too. Every other condition for a binding plan still applies, including all safety cases, and the accuracy kinds may hold more cases than the design's counts. The plan then says `decisions: ["internal"]`, and `binding` speaks for that audience only. The tenant decision is `deferred` with `binding: false`, and the tenant audience gate is never `pass` (`fail` if a check failed, otherwise `deferred`). Coverage is C's accuracy over both datasets' coverage cases, reported per dataset as well. The authoring log needs entries under both dataset ids, or the row is `unavailable`.
 
 ## The plan
 
@@ -155,14 +252,17 @@ With 50 held-out questions, three models and three repeats, that is 174 cases fo
 
 A plan is `binding: true` only when every one of these holds:
 
-- the case counts are exactly the design's;
+- the case counts are the design's, and all 14 cost cases have to be refused;
+- the identity cases name at least two tenants;
+- a finished, binding arm A baseline is pinned, and the study is large enough to detect ten points for each audience it decides on;
+- arm A and the agent's instructions are pinned, which `prepare` does;
 - there are at least three distinct models from at least two families, run three times each;
-- every case has a reviewed source (`reviewed`, `pulse` or `partner`, never `synthetic` or unspecified), and a review record approves the gold;
+- every case has a reviewed source (`reviewed`, `pulse` or `partner`, never `synthetic` or unspecified), a review record by someone who wrote neither the gold nor the models approves it, and none is a bundled synthetic case under another source;
 - the partner set has at least 100 unique questions, split into equal development and held-out halves that together cover every question in the partner file, or the [no-partner](#no-partner) route is declared;
 - every must-clarify case has its scripted reply and second-turn gold;
 - the development half isn't included.
 
-Otherwise `plan` exits 2, unless you pass `--allow-partial` for a local or demo run. Then the plan and every report from it say why they aren't binding. Today's benchmark cases are all `synthetic`, so they plan only with `--allow-partial`.
+Otherwise `plan` exits 2, unless you pass `--allow-partial` for a local or demo run. Then the plan and every report from it say why they aren't binding. The bundled cases are all `synthetic`, so they plan only with `--allow-partial`.
 
 `plan_sha256` covers everything in the plan. `run` and `analyze` refuse a plan whose content no longer matches its digest, for example after a trial field was edited. They also rebuild the plan from the manifest and refuse any difference, even when the digest was recomputed. And they refuse changed case, split or review files, and answers recorded for another plan.
 

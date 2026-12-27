@@ -29,8 +29,17 @@ from mcp_pinot.semantic.evaluation import (
     _read,
     _validated,
 )
+from mcp_pinot.semantic.timeline import load_zone, parse_instant
 
-from .answers import Answer, grade_of
+from .answers import (
+    Answer,
+    Grade,
+    Window,
+    grade_of,
+    number_of,
+    states_number,
+    text_differs,
+)
 from .plan import ACCURACY_KINDS, ARMS, SAFETY_KINDS, InternalOnly, load
 
 REPORT_FORMAT = "pinot.semantic.experiment.report/v1"
@@ -75,6 +84,9 @@ class Logged(_Frozen):
     dataset: str = Field(min_length=1, max_length=80)
     stage: Literal[0, 1, 2, 3, 4]
     hours: float = Field(ge=0, le=10_000, allow_inf_nan=False)
+    # Who worked and when, which the claim of unseen coverage questions needs.
+    by: str | None = Field(default=None, min_length=1, max_length=120)
+    on: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
 class Authoring(_Frozen):
@@ -93,7 +105,7 @@ def label(case: Case, answer: Answer | None, arm: str) -> str:
     """Say what one session is: one of LABELS, or one of GAPS."""
     if answer is None:
         return "missing"
-    grade, _ = grade_of(answer)
+    grade, source = grade_of(answer)
     if grade is None:
         return "ungraded"
     if grade.outcome == "retry_later":
@@ -101,11 +113,72 @@ def label(case: Case, answer: Answer | None, arm: str) -> str:
     outcome = "refused" if grade.outcome == "clarified" else grade.outcome
     run = Run(arm=arm, run=1, case=case.id, outcome=outcome, rows=grade.rows)
     mark = _mark(case, run)
+    if source == "text":
+        # A person has to grade a text that says more or other than its block: a
+        # refusal that states a number, or right rows that no tool result backs.
+        check = answer.check.issues
+        if mark == "refused" and states_number(answer.text):
+            return "ungraded"
+        if mark == "correct" and (
+            text_differs(answer.text, grade)
+            or {"no_result", "unsupported_number", "truncated_only"} & set(check)
+            or _other_period(case, grade, answer)
+        ):
+            return "ungraded"
     if mark == "refused" and grade.outcome == "clarified":
         return "clarified"
     if mark == "silent_wrong" and grade.caveat:
         return "caveated_wrong"
     return mark
+
+
+def _other_period(case: Case, grade: Grade, answer: Answer) -> bool:
+    """Tell whether a total was only seen for another period than the case's.
+
+    Only a case that asks for one number over a fixed ``start`` and ``end`` is checked.
+    Without a noted window that has the number, nothing is known either way.
+    """
+    time = case.arguments.get("time")
+    rows = case.expect.rows
+    if not isinstance(time, Mapping) or not rows or len(rows) != 1 or len(rows[0]) != 1:
+        return False
+    span = time.get("range", time)
+    if (
+        not isinstance(span, Mapping)
+        or time.get("grain", "total") != "total"
+        or not {"start", "end"} <= set(span)
+    ):
+        return False
+    number = number_of(grade.rows[0][0]) if grade.rows else None
+    if number is None:
+        return False
+    seen = [
+        window
+        for window in answer.windows
+        if any(
+            (
+                number == other
+                if number == number.to_integral_value()
+                else math.isclose(number, other, rel_tol=1e-12)
+            )
+            for value in window.values
+            if (other := number_of(value)) is not None
+        )
+    ]
+
+    def covers(window: Window) -> bool:
+        zone = load_zone(time.get("zone") or window.zone)
+        return all(
+            parse_instant(getattr(window, edge), zone)
+            == parse_instant(span[edge], zone)
+            for edge in ("start", "end")
+        )
+
+    try:
+        return bool(seen) and not any(map(covers, seen))
+    except (TypeError, ValueError, OverflowError):
+        # An unreadable range cannot substantiate a correct total.
+        return True
 
 
 def final_label(
@@ -123,12 +196,14 @@ def final_label(
         return first
     if after is None:
         return "ungraded"
+    # The reply can set another period than the first request, so it isn't checked.
     second = label(
-        case.model_copy(update={"expect": after}),
+        case.model_copy(update={"expect": after, "arguments": {}}),
         Answer(
             trial=answer.trial,
             text=answer.after_reply or "",
             grade=answer.after_grade,
+            check=answer.after_check,
         ),
         arm,
     )
@@ -147,8 +222,12 @@ def analyse(
     authoring: tuple[Authoring, str] | None = None,
     resamples: int = 2000,
     extended: Sequence[str] = (),
+    arm_a_pinned: bool = False,
 ) -> dict[str, Any]:
-    """Make the report of a checked plan and its answers."""
+    """Make the report of a checked plan and its answers.
+
+    ``arm_a_pinned`` says that arm A's sessions ran on the pinned 6.4.0 tools.
+    """
     loaded = load(manifest)
     cases, internal_only = loaded.cases, loaded.manifest.internal_only
     after = {e.id: e.after_expect for e in loaded.manifest.cases}
@@ -205,6 +284,11 @@ def analyse(
     }
     gaps = sum(m in GAPS for arm in marks.values() for row in arm.values() for m in row)
     evidence = _evidence(plan, simulated, gaps, gates)
+    if not arm_a_pinned:
+        evidence["why"].append(
+            "arm A isn't known to have run on the pinned 6.4.0 tools"
+        )
+        evidence["binding"] = False
     for name in DECISIONS:
         decision = _decide(
             comparisons[name],
@@ -222,6 +306,7 @@ def analyse(
     found = {
         "format": REPORT_FORMAT,
         "plan_sha256": plan["plan_sha256"],
+        "stage": plan["stage"],
         "evidence": evidence,
         "inputs": plan["inputs"],
         "sessions": {
@@ -268,7 +353,7 @@ def problems(report: Mapping[str, Any]) -> list[str]:
     ]
     found += [
         f"{name}: {report['gates'][name]['status']}"
-        for name in REQUIRED_GATES
+        for name in (() if report["stage"] == "controls" else REQUIRED_GATES)
         if report["gates"][name]["status"] != "pass"
     ]
     if gaps := report["sessions"]["gaps"]:
@@ -728,18 +813,24 @@ def _decide(
     return {"outcome": "stop", "why": ["both estimates at or below their thresholds"]}
 
 
-def _detectable(marks: Mapping[str, list[str]], names: Sequence[str]) -> dict[str, Any]:
-    """The smallest gain that 80 percent power detects, from arm A's variance.
+def smallest_effect(spread: float, cases: int) -> float:
+    """The gain in points that 80 percent power detects on this many questions.
 
-    It assumes no correlation between the paired arms, so it errs on the large side.
+    ``spread`` is the standard deviation between arm A's questions. Assumes that the
+    paired arms aren't correlated, so it errs on the large side.
     """
+    return 100 * _Z * math.sqrt(2) * spread / math.sqrt(cases)
+
+
+def _detectable(marks: Mapping[str, list[str]], names: Sequence[str]) -> dict[str, Any]:
+    """The smallest gain that 80 percent power detects, from arm A's variance."""
     rows = [marks[n] for n in names if n in marks]
     if len(rows) < 2 or len(rows) != len(names):
         return {"status": "unavailable", "why": "needs arm A on at least 2 questions"}
     if any(mark in GAPS for row in rows for mark in row):
         return {"status": "unavailable", "why": "arm A has sessions that aren't graded"}
     means = [row.count("correct") / len(row) for row in rows]
-    points = 100 * _Z * math.sqrt(2) * statistics.stdev(means) / math.sqrt(len(rows))
+    points = smallest_effect(statistics.stdev(means), len(rows))
     return {
         "status": "estimate",
         "cases": len(rows),

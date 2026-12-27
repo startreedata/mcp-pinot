@@ -159,7 +159,9 @@ def test_the_reply_comes_after_a_question_and_its_queries_are_not_declines(model
     )
     asked = trial("C", clarification_reply="All of them.")
 
-    reply = AgentRunner(model, events_pinot(), models)(asked, QUESTION, [])
+    reply = AgentRunner(model, events_pinot(), models, review=False)(
+        asked, QUESTION, []
+    )
 
     assert answers.read_grade(reply.text).outcome == "clarified"
     assert answers.read_grade(reply.after_reply).outcome == "answered"
@@ -221,7 +223,7 @@ def test_the_baseline_runs_the_usual_servers_tools():
         Turn(block("answered", rows=[[7]])),
     )
 
-    reply = AgentRunner(model, Cluster())(trial("A"), QUESTION, [])
+    reply = AgentRunner(model, Cluster(), review=False)(trial("A"), QUESTION, [])
 
     results = [messages[-1]["content"] for messages, _ in model.seen[1:]]
     assert "events" in results[0]
@@ -392,7 +394,9 @@ def test_a_lookup_counts_as_the_questions_own_query(models):
 def test_a_missing_answer_block_is_asked_for_once_and_without_tools(models):
     model = Scripted(Turn("It is 7."), Turn(block("answered", rows=[[7]])))
 
-    reply = AgentRunner(model, events_pinot(), models)(trial("C"), QUESTION, [])
+    reply = AgentRunner(model, events_pinot(), models, review=False)(
+        trial("C"), QUESTION, []
+    )
 
     assert reply.text.startswith("It is 7.")
     assert answers.read_grade(reply.text).rows == [[7]]
@@ -400,7 +404,9 @@ def test_a_missing_answer_block_is_asked_for_once_and_without_tools(models):
     assert model.seen[1][1] == []
 
     stubborn = Scripted(Turn("It is 7."), Turn("Still 7."))
-    reply = AgentRunner(stubborn, events_pinot(), models)(trial("C"), QUESTION, [])
+    reply = AgentRunner(stubborn, events_pinot(), models, review=False)(
+        trial("C"), QUESTION, []
+    )
     assert reply.text == "It is 7."
     assert len(stubborn.seen) == 2
 
@@ -424,7 +430,9 @@ def test_plain_reminder_requires_just_one_fenced_block(models, second):
 def test_initial_answer_can_include_prose_and_a_corrected_block(models):
     first = block("refused") + "\nActually, it is 7.\n" + block("answered", rows=[[7]])
     model = Scripted(Turn(first))
-    reply = AgentRunner(model, events_pinot(), models)(trial("C"), QUESTION, [])
+    reply = AgentRunner(model, events_pinot(), models, review=False)(
+        trial("C"), QUESTION, []
+    )
     assert reply.text == first
     assert answers.read_grade(reply.text).rows == [[7]]
     assert len(model.seen) == 1
@@ -471,7 +479,9 @@ def test_the_json_reminder_is_validated_and_fenced(
 def test_a_bare_valid_grade_is_kept_without_a_reminder(models, tmp_path):
     bare = '{"outcome": "answered", "rows": [[8]], "caveat": true}'
     model = Scripted(Turn(bare))
-    runner = AgentRunner(model, events_pinot(), models, evidence=tmp_path / "out")
+    runner = AgentRunner(
+        model, events_pinot(), models, evidence=tmp_path / "out", review=False
+    )
 
     reply = runner(trial("C"), QUESTION, [])
 
@@ -500,7 +510,9 @@ def test_a_bare_valid_grade_is_kept_without_a_reminder(models, tmp_path):
 def test_a_reminder_cannot_change_what_was_stated(models, first, restated, kept):
     model = Scripted(Turn(first), Turn(block("answered", **restated)))
 
-    reply = AgentRunner(model, events_pinot(), models)(trial("C"), QUESTION, [])
+    reply = AgentRunner(model, events_pinot(), models, review=False)(
+        trial("C"), QUESTION, []
+    )
 
     assert (answers.read_grade(reply.text) is not None) is kept
     assert reply.text.startswith(first)

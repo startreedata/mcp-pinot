@@ -105,6 +105,102 @@ variable unset to turn this off.
   query that couldn't reach Pinot.
 - GitHub can delay or drop scheduled runs, so a night can be missed.
 
+### Stop wrong answers in running servers
+
+By default a failed replay only fails its job. With an evidence file, it also makes
+running servers answer `STALE_MODEL` for each verified query whose answer was wrong,
+without a restart. `find_metrics` and `describe_dataset` list that query under
+`unavailable` and no longer suggest it. The other verified queries, metrics, value
+lookups and SQL go on as before. This is off unless you set it up, and works in both
+server profiles.
+
+The replay and the servers must see the same file, for example on one host or on a
+shared volume that supports file locks. The replay needs to write to its folder, and
+the servers only read it. GitHub-hosted runners have no such disk, so the bundled
+workflow doesn't write evidence. Schedule this command where the volume is mounted
+instead, such as in a Kubernetes CronJob:
+
+```bash
+export SEMANTIC_MODELS_PATH=models SEMANTIC_LOCK_PATH=models.lock
+export SEMANTIC_VERIFIED_CASES=cases.json
+export SEMANTIC_DRIFT_ENVIRONMENT=production SEMANTIC_OPS_TARGET=prod-pinot
+export SEMANTIC_REPLAY_STATE=/evidence/replay-state.json   # outside the models folder
+python scripts/semantic_ops.py replay --within . --init-state   # only the first time
+python scripts/semantic_ops.py replay --within .                # then on a schedule
+```
+
+Then start each server with the same target name:
+
+```bash
+MCP_SEMANTIC_REPLAY_STATE=/evidence/replay-state.json \
+MCP_SEMANTIC_REPLAY_TARGET=prod-pinot \
+  mcp-pinot --semantic-models models/ --semantic-lock models.lock
+```
+
+A server looks at the file when it is asked, at most once a second. It doesn't start if
+the file is missing, broken, or of another target or database. The target is a name that
+you give, so check that both sides mean the same cluster.
+
+What a replay does to the verdict on a query:
+
+| In this replay | Verdict |
+| --- | --- |
+| A case got a whole answer that isn't the expected one | Held back |
+| Every case of the query matched, also each one that was wrong before | Answers again |
+| An outage, a refusal, an incomplete answer, drift, or a run that broke off | As before |
+| Every case matched, but a case that was wrong before was taken out or changed | As before; the replay ends with `still_held` and exit code 1 |
+
+- If the data was wrong, fix it and replay the same cases. If the model or the expected
+  rows were wrong, correct them with the owner's approval, give the model a new version,
+  `sync`, replay, and restart the servers with it. Correcting only the expected rows
+  doesn't clear the old version. A case may get another id or description.
+- Don't delete the file to clear a query. A running server keeps what it holds back even
+  then, but one that restarts knows only what the file says. An older copy that is put
+  back clears nothing in a running server either.
+- A verdict belongs to one version and hash of a model. If the newest verdict on another
+  build of the query is a mismatch, a new build is held back until its own replay.
+- Runs are ordered by when they started, so a slow one can't undo a newer one.
+- A query that no replay has checked still answers, and so does one whose last match is
+  old. `review` below reports both.
+- The file has ids of models and queries, versions, hashes, counts and times. It has no
+  rows, parameters, SQL or case ids. For a case that was wrong, it has a hash of the
+  request and the expected rows, by which somebody could check a guess of them. Whoever
+  can write the file can hold back or release a query. So limit who can read and write it.
+- Writing it needs a POSIX system.
+- The replay runs with the operator's identity. It holds a query back for tenants, too,
+  but doesn't prove the numbers of any one tenant.
+
+To try it out, use test data and an evidence file of its own. Replay once, start the
+server, then change the data so that one case no longer matches, and replay. The query is
+refused within about a second. Restore the data, replay, and it answers again.
+
+### What owners should look at
+
+```bash
+MCP_SEMANTIC_USAGE=/usage/usage.json mcp-pinot --semantic-models models/
+python scripts/semantic_ops.py review models/ --state /evidence/replay-state.json \
+  --usage /usage/usage.json --json
+```
+
+`review` reads only files. Each signal names the model, its owner and what to do:
+
+| Signal | Meaning | Exit |
+| --- | --- | --- |
+| `answer_mismatch` | A verified query is held back | 1 |
+| `replay_overdue` | No replay reached a verdict on every query in 36 hours (`--overdue-hours`) | 3 |
+| `not_replayed` | No replay has a verdict on this build of the query | 3 |
+| `inactive` | The query gave no answer for 90 days (`--inactive-days`) | 0 |
+
+Nothing is sent to anyone and no query is retired. Run it on a schedule, and let your
+scheduler notify the owner when it fails. An unused query doesn't fail it, so read the
+report for those.
+
+`MCP_SEMANTIC_USAGE` is optional. The server notes there on which day each verified
+query last gave an answer, and never who asked. It needs write access to that folder.
+A query that never answered counts from the day the file was started, so the first
+`inactive` signal comes after 90 days. If the file can't be written, answers go on and
+the log says so.
+
 ## Lock the tables
 
 The server reads column types from Pinot. A table can change after a model is approved. A lock file records what the tables were like when the models were approved,
@@ -210,6 +306,14 @@ events (approved): doesn't fit its table: dimensions[city]: the table events has
 4 differences from models.lock
 ```
 
+Against a target, `scripts/semantic_ops.py drift` and `scheduled` also list `signals`
+for the owner. `index_lost` names an index or a star-tree that the lock has and the
+table doesn't. `cost_class_worse` names each metric, and each verified query without
+parameters, whose predicted [cost class](semantic-limits.md) got worse, and whether the
+model still allows it. The forecast is for whole days, with a metric not split by
+anything. It is made from the table config, and isn't a measurement. A running server
+forecasts each request from the table as it is now, so it needs no new lock for that.
+
 A drift is also a lock that can't be read or has another format, a model file that
 can't be read, a model that changed since the lock was written, a model that isn't in
 the lock, a lock entry without a model, and a table that is missing, hidden by the table
@@ -259,8 +363,35 @@ for item in check_drift(models, lock, pinot_client, drafts=False):
 Start the server with `mcp-pinot --semantic-models models/ --semantic-lock models.lock`
 to require a matching lock. This works with either server profile. Startup checks
 the approved models against the live tables and serves that same snapshot.
-Any difference stops startup. Without this option the server loads models as usual.
-For changes after startup, schedule `semantic drift` separately.
+Any difference stops startup. Without this option the server loads models as usual,
+and compares nothing with a lock.
+
+### Changes while the server runs
+
+A server with a lock, selective or not, also compares each table definition that it
+reads again, which it does about every 10 minutes while the table is in use. It uses
+the lock as it was read at startup, so editing the file changes nothing until a
+restart. An exact distinct count in SQL also reads the definition on each call.
+When one model observes a change, other models on that table using the same Pinot
+client refresh their cached definitions on demand. This includes scoped views.
+Separate tenant clients observe changes independently. A call already in progress
+can finish before a change takes effect.
+
+What is held back follows the table under
+[Serve the unaffected parts](#serve-the-unaffected-parts), and a held part is refused
+as `STALE_MODEL`, with these differences from startup:
+
+- A running server never stops. It can hold back every model.
+- An index or a star-tree that was lost or added holds nothing. Each request forecasts
+  its cost from the table as it is now, so the model's `allowed_cost_classes` and the
+  caller's grant still apply.
+- SQL is closed for the table also with `policy.read_query: allow`, and in tenant mode.
+- A part comes back when a later definition matches again. What was held at startup
+  stays held until a restart.
+
+If the definition can't be read, the last comparison stands. If that comparison
+showed that the cached indexes changed, queries that need a new forecast wait for a
+successful refresh or return an error.
 
 ### Serve the unaffected parts
 
@@ -315,8 +446,15 @@ below if a verified query reuses a physical column name as an alias.
 
 #### Limits
 
-- The check runs at startup only. Nothing is reloaded: a part comes back, or becomes
-  stale, at the next restart. Keep running `drift` on a schedule.
+- A change is seen at the next read of the definition, so compiled answers and SQL can
+  use the older facts for up to about 10 minutes. Verified queries, metrics and SQL on
+  a table that no request has read since a change are compared at their first read.
+- If no definition was read since startup and Pinot's controller doesn't answer,
+  `read_query` still runs SQL with a warning in the log, as without a lock.
+- Routing that a table didn't have when it was locked isn't in the lock, so adding it
+  isn't seen, at startup or later.
+- Neither the models nor the lock are reloaded. Keep running `drift` on a schedule to
+  tell the owner.
 - Dependencies are those of columns that the lock records. If verified SQL has an output
   column with the name of a table column, that name can mean either. In `WHERE`, also in
   that of a `FILTER`, and inside an aggregate, as in `ORDER BY MAX("x")`, it is always

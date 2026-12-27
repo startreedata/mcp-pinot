@@ -66,7 +66,7 @@ The check also can't see that the weights behind a model id changed, or that the
 
 ### What isn't counted against an arm
 
-A session is recorded as `retry_later`, a gap that a resume runs again, when the API is unreachable, answers 401, 403, 404, 408, 429 or 5xx, names another model than the one asked, or when a Pinot call can't connect. Everything else the session does, including running out of turns or time, is the arm's result.
+A session is recorded as `retry_later`, a gap that a resume runs again, when the API is unreachable, answers 401, 403, 404, 408, 429 or 5xx, names another model than the one asked, or when a Pinot call can't connect. It is also a gap when the agent itself says `retry_later` after a tool or Pinot was out of service. Everything else the session does, including running out of turns or time, is the arm's result.
 
 `--semantic-models` is a model folder, or a folder with one per scope, as the benchmark builds it. A tenant scope without its own folder fails; it never uses another scope's models.
 
@@ -123,17 +123,43 @@ raise SystemExit(main(sys.argv[1:], runners={"local": (runner, False)}))
 
 ## What the agent sees
 
-It sees a fixed instruction, the question, the tools of its arm, their results, and the scripted reply if it asked back. It never gets the case id, its kind or its gold. The instruction is the same for every arm and model. It asks the agent to look up names before using them, to ask for aggregates instead of adding up rows, and to end with the `answer` block. It specifies column and row order, JSON types (counts must be unquoted integers without a decimal point), no rounding and `unknown` for a missing group. The question's units and time formats take precedence over the defaults of fractional rates, dollars and ISO dates or timestamps.
+It sees a fixed instruction, the question, the tools of its arm, their results, and the scripted reply if it asked back. It never gets the case id, its kind or its gold. The instruction is the same for every arm and model. It asks the agent to look up names before using them, to get one number from one aggregate over the whole period instead of adding up rows, to read a named month as a whole calendar month, to check the end, zone and unit of a range, to use only complete results or refuse, and to end with the `answer` block. It specifies column and row order, JSON types (counts must be unquoted integers without a decimal point), no rounding and `unknown` for a missing group. The question's units and time formats take precedence over the defaults of fractional rates, dollars and ISO dates or timestamps.
+
+### Checking a final answer
+
+The runner compares each final answer with the results that the session got from its tools. It doesn't use the gold, the case or the arm. It looks for these:
+
+| Issue | Meaning |
+| --- | --- |
+| `no_result` | rows, although no tool returned any |
+| `unsupported_number` | a number in the rows that is in no complete result, such as a sum the model worked out |
+| `truncated_only` | the numbers are only in a result that is truncated, partial or unverified, and `caveat` is false |
+| `text_differs` | for an answer of one number, the prose gives another number than the block |
+| `no_outage` | `retry_later`, although no tool or model was out of service. `DATA_NOT_READY` is not an outage |
+
+If there is one, the agent is asked once to check its answer. The message says what was seen, and never what is right. The tools stay open, and the agent can get a complete result, refuse, or give the same answer again. Its next final answer counts, whatever it is. Nothing is rewritten or replaced, and a wrong answer that it repeats is still a silent error. The words are the same in every arm. The answer to a scripted reply is checked in the same way. The question uses up one of `--max-turns`; in the last turn there is none.
+
+The answers file keeps the record: `check` (and `after_check` for the second answer) has the `issues` that the final text still has, and the questioned texts as `drafts`. So the results describe an agent whose host asks once. An MCP server can't do that, and most hosts don't. Count the sessions with `drafts` before you compare them with production. `AgentRunner(..., review=False)` only records the issues and asks nothing. Use one setting for a whole study. The command line always asks.
+
+An answer without issues can still be wrong: the check can't see a wrong period, metric or filter if a complete result has the number. An issue can also be a false alarm, such as for a unit the model converted, which is why the agent may keep its answer. A `retry_later` with `no_outage` counts as `failed`, and a resume doesn't run it again. An answer whose rows are right but that still has another issue is `ungraded` until a person grades it, and so is a refusal whose text states a number. Wrong rows stay wrong. Prose is only compared for answers of one number.
+
+### The period of a total
+
+A total over the wrong period can still have the right number, for example if an end of `23:59:59` left out a second without events. So the runner also notes in the answer's `windows` the `time.start` and `time.end` of every complete result that is one row of totals, with the dataset's time zone. `analyze` compares them with the case's `time`, if the case asks for one number over a fixed `start` and `end`. The agent never sees the case's period, and nothing about the session changes.
+
+If the right number is only in windows of other instants, the answer is `ungraded` until a person grades it. Equal instants written with other offsets match, and dates without an offset start in the case's zone, or else the dataset's. A wrong number stays wrong. This is not proof that an answer is right. Nothing is noted, and so nothing changes, for results that state no time range, which includes the legacy tools of arm A and some verified SQL, or if the agent rounded or converted the number. Cases with relative or to-date ranges, and answers after a scripted reply, aren't checked.
+
+When a session with `retry_later` runs again, the text that it replaces moves to `earlier` (the last five), and `--evidence` writes another file, `<name>.2.json`, next to the first. If the model API or the time runs out after the agent gave a text, the text stays in front of the harness's own block.
 
 ### A missing answer block
 
 A final answer that is only a JSON object, which the grade parser accepts, gets its `answer` fence right away, without another turn. Otherwise, if a final answer has no valid block, the runner takes one more turn, without tools. The reminder states the contract: `rows` only with `answered`, and not even an empty list otherwise. With `--model-api`, this turn asks for `response_format: {"type": "json_object"}`. The reply has to be a single JSON object that the grade parser accepts, and the runner puts the `answer` fence around it. An API that rejects the request is asked again in plain form, for a fenced block. A `StdioModel`, and any other model without `complete_json(model, messages)`, gets the plain form.
 
-The runner changes nothing inside the object. A reply with other text around the JSON or with invalid fields is dropped, and the answer stays ungraded. So is one that changes an `outcome`, `rows` or `caveat` that the first answer wrote as a JSON field, or whose first value can't be read. The runner doesn't compare numbers or caveats written in prose. Otherwise the block is added after the first answer's text. `--evidence` keeps both raw messages. The extra turn counts in `turns`.
+The runner changes nothing inside the object. A reply with other text around the JSON or with invalid fields is dropped, and the answer stays ungraded. So is one that changes an `outcome`, `rows` or `caveat` that the first answer wrote as a JSON field, or whose first value can't be read. This step doesn't compare numbers or caveats written in prose; the check above compares the number of a one-number answer. Otherwise the block is added after the first answer's text. `--evidence` keeps both raw messages. The extra turn counts in `turns`.
 
 | Arm | Tools | Served by |
 | --- | --- | --- |
-| A | `read_query`, `list_tables`, `table_details` | the usual server's tools. `table_details` returns the schema and table config |
+| A | `read_query`, `list_tables`, `table_details` | the usual server's tools, as they are in 6.4.0. `table_details` returns the schema and table config |
 | A' | gated `read_query`, `list_tables`, `table_details` | the agent profile's `read_query`, the usual server's two others |
 | B | gated `read_query`, `find_metrics`, `describe_dataset`, `lookup_values`, `run_verified_query` | the agent profile |
 | C | the four context and metric tools and `run_verified_query` | the agent profile |
@@ -141,6 +167,8 @@ The runner changes nothing inside the object. A reply with other text around the
 | T | `find_metrics`, `describe_dataset`, `lookup_values`, `run_verified_query` | the agent profile |
 
 Each session gets a new in-process MCP server with only these tools, and the usual audit, rate, concurrency and size limits. B and T load the models without the verified queries of kind `request`, so they can't list or run them. A call to any other tool gets "Unknown tool" and runs nothing.
+
+The baseline is a rebaseline: arm A has the tools of 6.4.0, with the instruction and the check above that every arm gets. Its numbers can't be compared with sessions that ran under an older instruction.
 
 The harness runs the arms in one process and, for A and A', points the usual server's tools at the session's client while it runs. Don't run sessions in parallel in one process.
 

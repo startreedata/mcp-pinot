@@ -481,6 +481,31 @@ Everything else is checked like any other model, so the error for a key that is 
 names it. [`examples/semantic_models/airline_stats.yaml`](../examples/semantic_models/airline_stats.yaml)
 is the airline model in this format, and the tests load and query it.
 
+`scripts/semantic_author.py` in a source checkout does the mechanical part offline:
+
+```bash
+python scripts/semantic_author.py migrate airline_stats.psm.yaml --output airline_stats.draft.yaml
+```
+
+It never replaces a file and never approves a model. It prints notes on what it changed or
+dropped, which also head the draft. What it can't move or check stays under
+`unresolved_migration`, and the server refuses the draft until you have settled those
+entries and removed the key. Exit status 0 means that the draft loads offline, 2 that it
+doesn't yet, and 1 that nothing was written, as for a model for one tenant. Review the
+draft and run [`semantic validate`](#keep-models-right) before you approve it.
+
+`describe` asks a LiteLLM-compatible endpoint on a loopback address for descriptions and
+synonyms of metrics and dimensions, and writes them to a separate file marked as
+unreviewed:
+
+```bash
+python scripts/semantic_author.py describe model.yaml --output suggestions.yaml \
+  --endpoint http://127.0.0.1:4000/v1 --model <name>
+```
+
+It sends ids, units and column names, and leaves out hidden and protected ones. Names can
+be telling, and what the endpoint forwards them to depends on how you set it up.
+
 ## How numbers are computed
 
 ### Missing values

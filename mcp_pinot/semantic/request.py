@@ -251,10 +251,14 @@ class TimeRange(_Part):
     )
     unit: Annotated[Unit, BeforeValidator(_word)] = _optional("Unit of last.")
     to_date: Annotated[Literal["day", "week", "month"], BeforeValidator(_word)] = (
-        _optional("The current day, week or month so far. Use it alone.")
+        _optional(
+            "The current day, week or month so far, never a named one. Use it alone."
+        )
     )
     start: str = _optional(
-        "With end: an ISO date or time. The start is included.", max_length=40
+        "With end, for named dates or months: an ISO date or time. The start is "
+        "included.",
+        max_length=40,
     )
     end: str = _optional(
         "ISO date or time. The end is excluded, so January ends at 2026-02-01.",

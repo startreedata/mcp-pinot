@@ -8,24 +8,153 @@ measures, metrics and verified queries. Every other change, and one in the time 
 filter that the model always applies, holds back the whole model, which then isn't
 loaded at all. Either way, SQL that a caller wrote is closed for the table until a
 restart finds it sound.
+
+With a lock, selective or not, ``LiveLock`` makes the same comparison whenever a
+running server reads a table definition again.
 """
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import replace
 import logging
 from pathlib import Path
+from threading import Lock
+from typing import Any
 
 from .engine import Pinot
 from .findings import Findings
 from .guard import is_table, parse
 from .loader import Loaded, StaleModel, templates
-from .locks import LockError, dependency_drift
+from .locks import LockError, dependency_drift, live_columns, read_lock
 from .model import Model, VerifiedQuery
+from .physical import read_table
 from .resolver import shown
 from .service import Entry, Service
+from .source import Hold, Verdict, cost_digest
 from .templates import Template
 from .terms import words
 
 logger = logging.getLogger("mcp-pinot.semantic")
+
+
+class LiveLock:
+    """Compare a table definition with what was locked for the models on it.
+
+    One instance serves every source. What a definition says is kept for each target,
+    the client that read it, so models on one table and copies of them learn of a change
+    together. Only verdicts are shared, and never between two targets.
+    """
+
+    def __init__(
+        self,
+        loaded: Loaded,
+        entries: Sequence[Mapping[str, Any]],
+        database: str,
+    ) -> None:
+        """Keep the approved models as loaded, and their entries of the lock."""
+        facts = {
+            entry["id"]: entry["table"]
+            for entry in entries
+            if entry["status"] == "approved"
+        }
+        # Narrower copies of a model are judged as the whole model that was locked.
+        self._models = {
+            model.id: (model, templates(model), facts[model.id])
+            for model in loaded.models.values()
+            if model.status == "approved" and model.id in facts
+        }
+        self._database = database
+        self._verdicts: dict[tuple[int, str], Verdict] = {}
+        self._reads = 0
+        self._mutex = Lock()
+
+    def begin(self) -> int:
+        """Number a read, before its definition is asked for."""
+        with self._mutex:
+            self._reads += 1
+            return self._reads
+
+    def verdict(self, target: object, model_id: str) -> Verdict | None:
+        """Give what the newest read through a target says about a model."""
+        with self._mutex:
+            return self._verdicts.get((id(target), model_id))
+
+    def observe(
+        self,
+        target: object,
+        read: int,
+        model_id: str,
+        definition: Mapping[str, Any] | None,
+    ) -> Verdict | None:
+        """Compare a definition for every model on its table, and keep the verdicts.
+
+        A read that began before the one that is kept changes nothing. The answer is
+        the verdict that is kept for ``model_id``, or None if it isn't locked.
+        """
+        found = self._compare(model_id, definition)
+        costs = ""
+        if model_id in self._models:
+            # _compare logs a definition that can't be read, and holds the table.
+            with suppress(Exception):
+                name = self._models[model_id][0].dataset.table
+                costs = cost_digest(read_table(name, definition))
+        with self._mutex:
+            for name, (hold, state) in found.items():
+                key = id(target), name
+                last = self._verdicts.get(key)
+                said = hold, state, costs
+                same = last and (last.hold, last.state, last.costs) == said
+                if last and last.read > read:
+                    # A newer read may have reconfirmed the old version. Don't
+                    # attach that verdict to a different, slower definition.
+                    if name == model_id and not same:
+                        return replace(last, superseded=True)
+                    continue
+                version = last.version if last and same else read
+                self._verdicts[key] = Verdict(hold, state, version, read, costs)
+            return self._verdicts.get((id(target), model_id))
+
+    def _compare(
+        self, model_id: str, definition: Mapping[str, Any] | None
+    ) -> dict[str, tuple[Hold | None, object]]:
+        """Say for each model on a table what to hold back, and what was found."""
+        if model_id not in self._models:
+            return {}
+        own = self._models[model_id][0].dataset.table
+        try:
+            found = {
+                name: self._stale(model, prepared, old, definition)
+                for name, (model, prepared, old) in self._models.items()
+                if _on(model, [own], self._database)
+            }
+        except Exception:
+            logger.exception("The table %s can't be compared with its lock", own)
+            siblings = [
+                name
+                for name, (model, _, _) in self._models.items()
+                if _on(model, [own], self._database)
+            ]
+            return {name: (Hold(None), None) for name in siblings}
+        if all(stale == (False, frozenset()) for stale in found.values()):
+            return {name: (None, stale) for name, stale in found.items()}
+        # A model that is held as a whole can have rules that the others lack.
+        if any(parts is None for _, parts in found.values()):
+            return {name: (Hold(None), stale) for name, stale in found.items()}
+        return {name: (Hold(stale[1]), stale) for name, stale in found.items()}
+
+    @staticmethod
+    def _stale(
+        model: Model,
+        prepared: Mapping[str, Template],
+        old: Mapping[str, Any],
+        definition: Mapping[str, Any] | None,
+    ) -> tuple[bool, frozenset[str] | None]:
+        """Tell whether a table changed, and which parts of one model that affects."""
+        table = read_table(model.dataset.table, definition)
+        columns = live_columns(model, prepared, old, table, definition or {})
+        if columns is None:
+            return True, None
+        return bool(columns), _stale_parts(model, prepared, columns)
 
 
 class SelectiveService(Service):
@@ -108,7 +237,8 @@ def load_selectively(
     lack the rules of that one. Raises LockError for a drift that isn't in a table, and
     if no approved model is left.
     """
-    drifted = dependency_drift(loaded, lock, pinot)
+    entries = read_lock(lock)
+    drifted = dependency_drift(loaded, entries, pinot)
     approved = [m for m in loaded.models.values() if m.status == "approved"]
     broken: list[str] = []
     changed: list[str] = []
@@ -147,7 +277,9 @@ def load_selectively(
         for name, model in loaded.models.items()
         if model.id not in held
     }
-    return SelectiveService(Loaded(kept, {}), pinot, held, call_id)
+    service = SelectiveService(Loaded(kept, {}), pinot, held, call_id)
+    service.source.lock = LiveLock(loaded, entries, database)
+    return service
 
 
 def _on(model: Model, tables: Iterable[str], database: str) -> bool:

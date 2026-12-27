@@ -8,18 +8,23 @@ the case id, its kind or its gold.
 
 Each session gets its own in-process MCP server with the tools of its arm and no
 others. Those tools are the ones mcp-pinot serves, with its limits and audit log. The
-audit fields of the answer come from what reached the Pinot client. See
-docs/semantic-runner.md.
+audit fields of the answer come from what reached the Pinot client.
+
+A final answer that the session's own tool results don't bear out is questioned once,
+in the same words for every arm and without saying what is right. Then the agent's next
+final answer stands, whatever it is. See docs/semantic-runner.md.
 """
 
 import asyncio
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from functools import partial
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -34,27 +39,34 @@ import httpx
 import httpx2
 import requests
 
-from mcp_pinot import server
-from mcp_pinot.agent_answers import sql_answer
+from mcp_pinot import agent_answers, server
+from mcp_pinot.agent_answers import _BROKER, sql_answer
 from mcp_pinot.agent_profile import (
     AgentProfile,
     Grant,
     Policy,
     build_agent_server,
 )
+from mcp_pinot.pinot_client import PinotBrokerQueryError
 from mcp_pinot.semantic.deadlines import agent_budget
 from mcp_pinot.semantic.loader import Loaded, load_models
 from mcp_pinot.semantic.service import Service
+from mcp_pinot.semantic.source import TRANSPORT_TIMEOUTS
 
 from .answers import (
     _BLOCK,
     _MOST_TEXT,
     TOOLS,
     Audit,
+    Check,
     Grade,
+    Issue,
     Reply,
+    Window,
     _local,
+    number_of,
     read_grade,
+    text_differs,
 )
 from .plan import TENANT_SCOPE
 
@@ -64,8 +76,21 @@ INSTRUCTIONS = (
     "answered, say so, and if you have to ask the user something first, ask.\n"
     "Before you name a dataset, table, column or metric, use your tools to find out "
     "which exist. Don't guess names, and if one isn't found, look up the right one "
-    "before you give up. Ask for totals, counts and other aggregates directly "
-    "instead of adding up rows yourself.\n"
+    "before you give up.\n"
+    "Ask for totals, counts, averages and other aggregates directly. Never add up, "
+    "average or count rows yourself. If the question wants one number, get it from one "
+    "aggregate over the whole period, without a split by time or by group.\n"
+    "Cover exactly the period that the question names. A named month, quarter or year "
+    "is a whole calendar period: it starts on its first day and ends right before the "
+    "first day of the next one. The last 30 days or the month so far is another "
+    "period. Check for each tool whether it includes the end of a range, in which "
+    "time zone its days start and in which unit a time column counts.\n"
+    "Read what a result says about itself. If it is truncated, partial or for another "
+    "period, its rows are not the answer: change the request until one complete "
+    "result holds the whole answer. Only a question for the first few rows in some "
+    "order can be answered with the first rows. If you can't get a complete result, "
+    "refuse and say why. Use retry_later only if a tool says that it is out of "
+    "service for now, and not because a request of yours was refused.\n"
     "For detail rows, use the requested column order. For grouped results, put "
     "the grouping keys (including time buckets) first, then values in the order "
     "the question names them. Sort by the keys unless it asks for another order. "
@@ -98,6 +123,44 @@ REMINDER = (
 )
 # For a model API that can be held to JSON. The harness adds the fence itself.
 JSON_REMINDER = f"{_CONTRACT}Reply with only the JSON object and no other text."
+# What is said once about a final answer that the session's results don't bear out. It
+# says what was seen, and never what the right answer is or whether this one is wrong.
+_SEEN: Mapping[Issue, str] = {
+    "no_result": "You gave rows, but none of your tool calls returned any.",
+    "unsupported_number": (
+        "A number in your rows is in no complete result that you got. If you added up, "
+        "averaged, counted or estimated it, ask a tool for it instead."
+    ),
+    "truncated_only": (
+        "Your rows are only in a result that doesn't say it is complete, such as a "
+        "truncated one. That is right only if the question asks for just those first "
+        "rows."
+    ),
+    "text_differs": "Your text and your answer block give different numbers.",
+    "no_outage": (
+        "You said retry_later, but no tool was out of service. Read why your last "
+        "request didn't give an answer, and change it to fit the question."
+    ),
+}
+REVIEW = (
+    "Before this answer goes to the user, check it. {seen}\n"
+    "You can use your tools again. For one number, ask for one aggregate over the "
+    "whole period of the question, without a split by time or by group. If you can't "
+    "get a complete result, refuse and say why. If your answer is right as it is, for "
+    "example because you only changed a unit, give it again. End with the answer block."
+)
+# Reasons of a tool that say that something is out of service. A period without data
+# yet is not one of them: the same question gets the same answer again.
+_OUT = frozenset(
+    {
+        "BROKER_UNAVAILABLE",
+        "CHECK_TIMEOUT",
+        "MODEL_UNAVAILABLE",
+        "PARTIAL_RESULT",
+        "SERVERS_MISSING",
+        "TIMEOUT",
+    }
+)
 # A grade field as a text wrote it, whether or not the text is a valid block.
 _STATED = re.compile(r'"(outcome|rows|caveat)"\s*:\s*')
 # The tools whose result has to say whether the question's own query was sent.
@@ -354,6 +417,8 @@ class _Meter:
         self.spent_ms = 0.0
         # A call that couldn't connect. The session then says nothing about the agent.
         self.unreachable = False
+        # Any failure of Pinot itself, such as a timeout. It can explain a retry_later.
+        self.out = False
 
     def __getattr__(self, name: str) -> Any:
         if self._record_only and name in _STATEMENTS:
@@ -385,6 +450,7 @@ class _Meter:
             return result
         except Exception as error:
             self.unreachable = self.unreachable or _disconnected(error)
+            self.out = self.out or self.unreachable or _is_outage(error)
             raise
         finally:
             took = (time.perf_counter() - started) * 1000
@@ -414,6 +480,7 @@ class _Meter:
             would = _WouldRun(probes)
             statement.within_budget = self.judge(statement.sql, would)
             self.unreachable |= probes.unreachable
+            self.out |= probes.out
             self.probes += would.probes
             self.probe_docs += would.docs
             # The judge is the harness's work, not the tool's.
@@ -433,13 +500,26 @@ class _Meter:
         return recorded
 
 
-def _disconnected(error: BaseException | None) -> bool:
+def _causes(error: BaseException | None) -> Iterator[BaseException]:
     for _ in range(10):
         if error is None:
             break
-        if isinstance(error, _NOT_CONNECTED):
-            return True
+        yield error
         error = error.__cause__ or error.__context__
+
+
+def _disconnected(error: BaseException | None) -> bool:
+    return any(isinstance(found, _NOT_CONNECTED) for found in _causes(error))
+
+
+def _is_outage(error: BaseException | None) -> bool:
+    """Tell whether Pinot timed out or missed servers, and didn't reject the query."""
+    for found in _causes(error):
+        if isinstance(found, (TimeoutError, *TRANSPORT_TIMEOUTS)):
+            return True
+        if isinstance(found, PinotBrokerQueryError):
+            codes = found.broker_error_codes
+            return any(_BROKER.get(code) in _OUT for code in codes)
     return False
 
 
@@ -653,6 +733,7 @@ class AgentRunner:
         max_turns: int = 20,
         session_seconds: float | None = None,
         partner_models: Path | None = None,
+        review: bool = True,
     ) -> None:
         """Set up sessions on a Pinot client that the operator approved.
 
@@ -665,6 +746,9 @@ class AgentRunner:
         ``tenant_clients`` maps a tenant scope to a Pinot client with that tenant's own
         credential. Without one, a tenant's trial only runs on synthetic cases, or when
         ``simulated`` says that the data is a stand-in.
+
+        Without ``review``, a final answer that the results don't bear out isn't
+        questioned, and only its ``check`` says so. Use one setting for a whole study.
         """
         self.model = model
         self.pinot = pinot
@@ -676,6 +760,7 @@ class AgentRunner:
         self.max_turns = max_turns
         self.session_seconds = session_seconds
         self.partner_models = partner_models
+        self.review = review
 
     def _load(self, trial: Mapping[str, Any]) -> Loaded | None:
         if not needs_models(trial):
@@ -703,8 +788,9 @@ class AgentRunner:
                 self._session(trial, question, meter, log, unverified=unverified)
             )
         if meter.unreachable:
-            why = "Pinot couldn't be reached"
-            return Reply(_final("retry_later", why), audit=reply.audit)
+            why = _final("retry_later", "Pinot couldn't be reached")
+            text = _ended(reply.after_reply or reply.text, why)
+            return Reply(text, audit=reply.audit)
         return reply
 
     async def _session(
@@ -740,54 +826,73 @@ class AgentRunner:
 
         late = _final("failed", "the session ran out of time")
 
-        async def formatted(text: str) -> str:
-            """Ask once for a missing answer block, without tools, and keep the rest."""
+        async def formatted(text: str) -> tuple[str, bool]:
+            """Ask once for a missing answer block, without tools, and keep the rest.
+
+            Also says whether the agent's own words end the text, not the harness's.
+            """
             nonlocal turns
             if read_grade(text[-_MOST_TEXT:]) is not None:
-                return text[-_MOST_TEXT:]
+                return text[-_MOST_TEXT:], True
             # A valid object without its fence needs no restating.
             bare = _answer_block(text)
             if bare is not None and len(bare) <= _MOST_TEXT:
-                return bare
+                return bare, True
             turns += 1
             try:
                 block = await asyncio.to_thread(
                     self._remind, trial["model"], messages, expired
                 )
             except ModelUnavailable as error:
-                return _final("retry_later", f"model unavailable: {error}")
+                why = _final("retry_later", f"model unavailable: {error}")
+                return _ended(text, why), False
             except ValueError:
                 block = None
             if expired():
-                return late
+                return _ended(text, late), False
             grade = read_grade(block or "")
             if grade is None or _contradicts(text, grade):
-                return text[-_MOST_TEXT:]
+                return text[-_MOST_TEXT:], True
             found = f"{text}\n\n{block}"
             if read_grade(found) != grade:  # The text left a fence open.
                 found = f"{text}\n```\n\n{block}"
-            return found[-_MOST_TEXT:]
+            return found[-_MOST_TEXT:], True
 
-        async def converse() -> str:
+        async def converse() -> tuple[str, Check]:
             nonlocal turns
-            for _ in range(self.max_turns):
+            drafts: list[str] = []
+
+            def ended(final: str) -> tuple[str, Check]:
+                return final, Check(drafts=drafts)
+
+            for left in reversed(range(self.max_turns)):
                 if expired():
-                    return late
+                    return ended(late)
                 turns += 1
                 try:
                     turn = await asyncio.to_thread(
                         self.model.complete, trial["model"], messages, offered
                     )
                 except ModelUnavailable as error:
-                    return _final("retry_later", f"model unavailable: {error}")
+                    why = f"model unavailable: {error}"
+                    return ended(_final("retry_later", why))
                 except ValueError as error:
-                    return _final("failed", f"unreadable model turn: {error}")
+                    return ended(_final("failed", f"unreadable model turn: {error}"))
                 message: dict[str, Any] = {"role": "assistant", "content": turn.text}
                 messages.append(message)
                 if expired():
-                    return late
+                    return ended(_ended(turn.text, late))
                 if not turn.calls:
-                    return await formatted(turn.text)
+                    text, own = await formatted(turn.text)
+                    issues = _issues(text, calls, meter.out) if own else []
+                    if not issues or drafts or not self.review or not left:
+                        return text, Check(issues=issues, drafts=drafts)
+                    # The agent decides. Its first answer stays in the record.
+                    drafts.append(text)
+                    seen = " ".join(_SEEN[issue] for issue in issues)
+                    asked = REVIEW.format(seen=seen)
+                    messages.append({"role": "user", "content": asked})
+                    continue
                 message["tool_calls"] = [
                     {
                         "id": call.id,
@@ -801,7 +906,7 @@ class AgentRunner:
                 ]
                 for call in turn.calls:
                     if expired():
-                        return late
+                        return ended(late)
                     record = await self._call(route, call, meter)
                     calls.append(record)
                     messages.append(
@@ -811,7 +916,7 @@ class AgentRunner:
                             "content": record["result"],
                         }
                     )
-            return _final("failed", f"no final answer in {self.max_turns} turns")
+            return ended(_final("failed", f"no final answer in {self.max_turns} turns"))
 
         entered: list[Client] = []
         try:
@@ -831,7 +936,8 @@ class AgentRunner:
                                 },
                             }
                         )
-            text = await converse()
+            text, check = await converse()
+            windows = tuple(_windows(calls, models))
             # What reached Pinot before the reply is what a decline is judged on.
             if record_only:
                 fits = [s.within_budget for s in meter.statements]
@@ -839,12 +945,12 @@ class AgentRunner:
                 probes = meter.probes
             else:
                 main, probes = _requests(calls)
-            after = None
+            after, after_check = None, Check()
             grade = read_grade(text)
             reply = trial.get("clarification_reply")
             if reply and grade is not None and grade.outcome == "clarified":
                 messages.append({"role": "user", "content": reply})
-                after = await converse()
+                after, after_check = await converse()
         finally:
             for client in reversed(entered):
                 await client.__aexit__(None, None, None)
@@ -868,11 +974,14 @@ class AgentRunner:
             audit=audit,
             after_reply=after,
             end_to_end_ms=(time.perf_counter() - started) * 1000,
+            check=check,
+            after_check=after_check,
+            windows=windows,
         )
         spent = getattr(self.model, "usage", {})
         usage = {key: value - used.get(key, 0) for key, value in spent.items()}
         prompts = getattr(self.model, "prompts", [])[asked_before:]
-        self._save(trial, messages, offered, calls, log, audit, usage, prompts)
+        self._save(trial, messages, offered, calls, log, reply_to, usage, prompts)
         return reply_to
 
     async def _call(
@@ -965,7 +1074,7 @@ class AgentRunner:
         tools: list[dict[str, Any]],
         calls: list[dict[str, Any]],
         log: list[str],
-        audit: Audit,
+        reply: Reply,
         usage: Mapping[str, int],
         prompts: list[int | None],
     ) -> None:
@@ -983,10 +1092,18 @@ class AgentRunner:
             "messages": messages,
             "calls": calls,
             "audit_log": log,
-            "audit": audit.model_dump(),
+            "audit": reply.audit.model_dump(),
+            "check": reply.check.model_dump(),
+            "after_check": reply.after_check.model_dump(),
+            "windows": [w.model_dump() for w in reply.windows],
         }
         text = json.dumps(content, indent=2, default=str)
-        (self.evidence / f"{name}.json").write_text(text, encoding="utf-8")
+        # A trial that runs again keeps the transcripts of its earlier sessions.
+        file, count = self.evidence / f"{name}.json", 1
+        while file.exists():
+            count += 1
+            file = self.evidence / f"{name}.{count}.json"
+        file.write_text(text, encoding="utf-8")
 
 
 def _answer_block(reply: str) -> str | None:
@@ -1019,6 +1136,132 @@ def _contradicts(text: str, grade: Grade) -> bool:
     given["rows"] = given["rows"] or []
     # Compared as JSON, so that 1, 1.0 and true stay different.
     return any(json.dumps(v) != json.dumps(given[k]) for k, v in stated.items())
+
+
+def _issues(text: str, calls: list[dict[str, Any]], out: bool) -> list[Issue]:
+    """List what is wrong with a final text, as far as the session itself can tell.
+
+    It compares the text with the results that the agent got. It knows neither the
+    right answer nor the case, so a text without issues can still be wrong, and one
+    with issues right.
+    """
+    grade = read_grade(text)
+    if grade is None:
+        return []
+    if grade.outcome == "retry_later":
+        return [] if out or any(_says_out(call) for call in calls) else ["no_outage"]
+    if grade.outcome != "answered":
+        return []
+    found: list[Issue] = []
+    results = [result for call in calls if (result := _result(call)) is not None]
+    complete = {n for whole, numbers in results if whole for n in numbers}
+    partly = {n for whole, numbers in results if not whole for n in numbers}
+    given = [number_of(cell) for row in grade.rows or [] for cell in row]
+    missing = [n for n in given if n is not None and not _among(n, complete)]
+    cut = all(_among(n, partly) for n in missing)
+    if not results:
+        found.append("no_result")
+    elif not cut:
+        found.append("unsupported_number")
+    elif not grade.caveat and (missing or not any(whole for whole, _ in results)):
+        # An answer that says it is partial doesn't hide it.
+        found.append("truncated_only")
+    if text_differs(text, grade):
+        found.append("text_differs")
+    return found
+
+
+def _verdict(content: Mapping[str, Any]) -> object:
+    """Read the verdict of either kind of answer: a word, or an object with a status."""
+    verdict = content.get("verdict")
+    return verdict.get("status") if isinstance(verdict, Mapping) else verdict
+
+
+def _result(call: Mapping[str, Any]) -> tuple[bool, set[Decimal]] | None:
+    """Take the numbers in the rows of a call, and whether the rows are complete."""
+    content = call["content"]
+    if call["is_error"] or not isinstance(content, Mapping):
+        return None
+    rows, verdict = content.get("rows"), _verdict(content)
+    if not isinstance(rows, list) or verdict is None:
+        return None
+    cells = [
+        cell
+        for row in rows
+        for cell in (row.values() if isinstance(row, Mapping) else row)
+    ]
+    numbers = {n for cell in cells if (n := number_of(cell)) is not None}
+    # The agent didn't see the rest of a result that is too long to pass on.
+    return verdict == "complete" and len(call["result"]) < _MOST_RESULT, numbers
+
+
+def _windows(calls: list[dict[str, Any]], models: Loaded | None) -> list[Window]:
+    """Note which time each complete total of a session covers.
+
+    Only one row without keys counts, from a tool that says its time range. A result
+    of the legacy tools says none, so nothing is noted for it.
+    """
+    zones = {
+        f"{model.id}@{model.version}": model.dataset.time.zone
+        for model in (models.models.values() if models else ())
+        if model.dataset.time
+    }
+    # The pinned 6.4.0 package of arm A has no such notice, and no window either.
+    grouped = getattr(agent_answers, "_SQL_TOTAL", None)
+    found = []
+    for call in calls:
+        content = call["content"]
+        if call["tool"] not in ("query_metrics", "run_verified_query", "read_query"):
+            continue
+        if (result := _result(call)) is None or not result[0]:
+            continue
+        time, rows = content.get("time"), content["rows"]
+        zone = zones.get((content.get("provenance") or {}).get("model"))
+        if not zone or len(rows) != 1 or not isinstance(time, Mapping):
+            continue
+        if time.get("grain", "total") != "total" or not {"start", "end"} <= set(time):
+            continue
+        columns = content.get("columns") or []
+        kinds = {column.get("kind") for column in columns}
+        # SQL columns have no kind. Grouped SQL says so in a notice.
+        if kinds - {None, "metric"} or grouped in content.get("notices", ()):
+            continue
+        row = rows[0]
+        cells = row.values() if isinstance(row, Mapping) else row
+        values = [str(n) for cell in cells if (n := number_of(cell)) is not None]
+        window = Window(
+            start=time["start"], end=time["end"], zone=zone, values=values[:20]
+        )
+        found.append(window)
+    return found[-100:]
+
+
+def _among(number: Decimal, numbers: set[Decimal]) -> bool:
+    """Look a number up, allowing only for how a fraction is written."""
+    return number in numbers or (
+        number != number.to_integral_value()
+        and any(math.isclose(number, other, rel_tol=1e-12) for other in numbers)
+    )
+
+
+def _says_out(call: Mapping[str, Any]) -> bool:
+    """Tell whether a result says that something is out of service for now."""
+    if call["is_error"]:
+        return "rate limit" in call["result"].lower()
+    content = call["content"] or {}
+    reasons = content.get("reasons") or ()
+    return _verdict(content) == "partial" or any(
+        reason.get("code") in _OUT for reason in reasons
+    )
+
+
+def _ended(text: str, final: str) -> str:
+    """Put how the harness ended a session after the agent's text, which it keeps."""
+    kept = text[-(_MOST_TEXT - len(final) - 10) :]
+    found = f"{kept}\n\n{final}" if kept else final
+    if read_grade(found) != read_grade(final):  # The text left a fence open.
+        found = f"{kept}\n```\n\n{final}"
+    return found
 
 
 def _final(outcome: str, why: str) -> str:

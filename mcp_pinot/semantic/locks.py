@@ -29,6 +29,7 @@ from .model import Model
 from .physical import Table, as_json, column_indexes, read_table, star_trees
 from .segments import SegmentSource, snapshot
 from .service import UNREACHABLE
+from .templates import Template
 
 FORMAT = "pinot.semantic.lock/v1"
 _MODEL_SUFFIXES = {".yaml", ".yml", ".json"}
@@ -317,7 +318,57 @@ def _compare(
     return found
 
 
-def dependency_drift(loaded: Loaded, lock: Path, pinot: Pinot) -> dict[str, TableDrift]:
+def check_for_serving(
+    loaded: Loaded, lock: Path, pinot: Pinot
+) -> tuple[list[Drift], list[dict[str, Any]]]:
+    """Check the approved models, and return the lock entries that were compared.
+
+    A server keeps them, so that it never reads the file again.
+    """
+    try:
+        entries = read_lock(lock)
+    except LockError as error:
+        return [Drift("lock", line) for line in error.problems], []
+    return _compare(loaded, entries, _definitions(pinot), drafts=False), entries
+
+
+def live_columns(
+    model: Model,
+    prepared: Mapping[str, Template],
+    old: Mapping[str, Any],
+    table: Table | None,
+    payload: Mapping[str, Any],
+) -> frozenset[str] | None:
+    """Name the columns whose answers can differ now from when they were locked.
+
+    None means that all of the model can be affected. Indexes and star-trees are left
+    out: they change what a query costs, which is forecast from the table as it is.
+    """
+    if table is None or bind(model, table, prepared).problem:
+        return None
+    now = _facts(model, table, payload, old)
+    others = (old.keys() | now.keys()) - {"columns", "star_trees"}
+    if any(old.get(key) != now.get(key) for key in others):
+        return None
+    was, has = old["columns"], now["columns"]
+    return frozenset(
+        name.lower()
+        for name in was.keys() | has.keys()
+        if name not in was
+        or name not in has
+        or _unindexed(was[name]) != _unindexed(has[name])
+    )
+
+
+def _unindexed(facts: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if facts is None:
+        return None
+    return {key: value for key, value in facts.items() if key != "indexes"}
+
+
+def dependency_drift(
+    loaded: Loaded, entries: Sequence[Mapping[str, Any]], pinot: Pinot
+) -> dict[str, TableDrift]:
     """Return the table drift of each approved model that has any, by model id.
 
     Raises LockError for every other drift: a lock or a model file that can't be read,
@@ -326,7 +377,6 @@ def dependency_drift(loaded: Loaded, lock: Path, pinot: Pinot) -> dict[str, Tabl
     """
     # One snapshot for both passes: a lock that is replaced in between must not turn
     # a changed model into a table drift.
-    entries = read_lock(lock)
     if unapproved := _compare(loaded, entries, None, drafts=False):
         raise LockError([str(item) for item in unapproved])
     approved = {

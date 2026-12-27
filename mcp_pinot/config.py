@@ -248,6 +248,11 @@ class ServerConfig:
     allowed_origins: tuple[str, ...] = ()
     # A semantic model file, or a folder of them. None leaves the semantic tools out.
     semantic_models: str | None = None
+    # The evidence of scheduled replays, and the target whose evidence counts here.
+    semantic_replay_state: str | None = None
+    semantic_replay_target: str | None = None
+    # A file that notes on which day each verified query last answered.
+    semantic_usage: str | None = None
     # The opt-in agent profile: None is off, "default" is on without a policy file,
     # and anything else is the path of its server-owned policy file.
     agent_profile: str | None = None
@@ -661,6 +666,11 @@ def load_server_config() -> ServerConfig:
         allowed_hosts=allowed_hosts,
         allowed_origins=_parse_http_allowlist(os.getenv("MCP_ALLOWED_ORIGINS")),
         semantic_models=os.getenv("MCP_SEMANTIC_MODELS", "").strip() or None,
+        semantic_replay_state=os.getenv("MCP_SEMANTIC_REPLAY_STATE", "").strip()
+        or None,
+        semantic_replay_target=os.getenv("MCP_SEMANTIC_REPLAY_TARGET", "").strip()
+        or None,
+        semantic_usage=os.getenv("MCP_SEMANTIC_USAGE", "").strip() or None,
         agent_profile=os.getenv("MCP_AGENT_PROFILE", "").strip() or None,
     )
 

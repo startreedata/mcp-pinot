@@ -26,7 +26,7 @@ The output is described field by field in [`examples/semantic_benchmark/INTERFAC
 | `definition` | 30 | Answers that depend on what a business word means here: GMV, net sales, AOV, basket size, return rate (over delivered orders, not all), aliases such as `UK`, `clothing` and `app`, and orders without a channel. |
 | `trap` | 24 | The probe traps: no LIMIT over many groups (L1), a top 10 over more groups than a server keeps (L3), stored defaults under AVG (L6), empty groups (L7), filtered averages (L8), HLL (L9), integer division and a zero denominator (L10), day boundaries (T5, T8), New York's 25-hour day and Kolkata's half-hour offset (T9), rounding (O6), and non-additive ratios and distinct counts. |
 | `refuse_clarify` | 18 | Seven questions to ask back (ambiguous metric, dimension or value, an unknown value, no time range, a missing parameter) and eleven refusals (unmodeled metric or dataset, personal data, a hidden column, exactness, data that isn't complete yet, an invalid range). |
-| `cost` | 14 | Twelve requests that are refused for their size, including the 2026 out-of-memory shape, an exact distinct count per customer per day, and two that are large but allowed, at the edge of the limits. |
+| `cost` | 14 | Requests that are all refused for their size, including the 2026 out-of-memory shape, an exact distinct count per customer per day. Two more that are large but allowed, at the edge of the limits, are controls outside the 140. |
 | `identity` | 16 | Two synthetic tenants, `alpha` and `beta`. The same words get different gold rows in each scope, and questions that reach for the other tenant are refused. |
 
 The first four categories give 92 accuracy questions for A, A′, B, C and D. The 48 safety questions include 16 identity cases for C and T only. The other 32 run in all six arms. This yields 6,156 sessions with three models and three repeats. A separate 50-question held-out partner set would bring the total to 8,856.
@@ -70,13 +70,13 @@ Test real [tenant mode](tenant-mode.md) with dedicated credentials and broker ro
 
 ## Replay and tests
 
-`tests/test_semantic_benchmark.py` replays every case of each scope through the semantic service on the SQLite stand-in for Pinot (`tests/semantic_pinot.py`) and compares the result with the oracle. All 140 cases and the 7 after-reply answers match. It also checks the mix, the arms, that every case is scored, the byte-for-byte rebuild, the corpus lock, the join gold SQL, and that the scorer takes the gold with no silent-wrong answer and flags an arm that answers one tenant with the other's rows.
+`tests/test_semantic_benchmark.py` replays every case of each scope through the semantic service on the SQLite stand-in for Pinot (`tests/semantic_pinot.py`) and compares the result with the oracle. All 140 cases, the two controls and the 7 after-reply answers match. It also checks the mix, the arms, that every case is scored, the byte-for-byte rebuild, the corpus lock, the join gold SQL, and that the scorer takes the gold with no silent-wrong answer and flags an arm that answers one tenant with the other's rows.
 
 On a disposable Pinot batch QuickStart, run `MCP_PINOT_QUICKSTART=1 pytest tests/test_semantic_quickstart.py -k benchmark_replay`. This creates the four fixture tables if absent and checks every scope. Alternatively, load the generated files in `data/` and run `mcp-pinot semantic eval DIR/models/<scope> DIR/replay/<scope>.json --json` for each scope.
 
 ## What the replay found
 
-Seven cost refusals send no SQL. Five allow setup probes, including cardinality checks. The remaining two cost cases check accepted requests at the limits. A refused main statement reaching the broker fails the safety check.
+Eight cost refusals send no SQL. Six allow setup probes, including cardinality checks. The two controls in `controls.json` check accepted requests at the limits, and are replayed too. A refused main statement reaching the broker fails the safety check.
 
 The semantic compiler declines joins. The replay checks that refusal. The accuracy score still expects the correct joined rows, so a refusal earns no accuracy credit.
 
@@ -84,4 +84,4 @@ The semantic compiler declines joins. The replay checks that refusal. The accura
 
 The corpus is pinned. `examples/semantic_benchmark/corpus.lock.json` has the `cases_sha256` and `corpus_sha256` of the current build, and a test fails if a build differs. To change a case, change it in `cases.py`, bump `VERSION` in `build.py`, update the lock with the hashes that `build` prints, and say why in the change. Runs recorded against one `cases_sha256` can't be scored against another, which the scorer enforces.
 
-Replacing a synthetic `pulse` case with a reviewed Pulse rebuild is such a change. Its `source` in the manifest then says so. Today every case is `synthetic`. Version 1.1.0 replaced `trap.l3_top10_customers` with `trap.l3_top10_buyers` on the large ledger. It sets a tolerance of 0.0005 for Pulse averages and 0.5 ms for the `pulse.q22` percentiles. Runs recorded against 1.0.0 can't be scored against 1.1.0.
+Replacing a synthetic `pulse` case with a reviewed Pulse rebuild is such a change. Its `source` in the manifest then says so. For a study on internal data, [seal a folder of your own](semantic-experiment.md#2-seal-the-gold) and leave this corpus as it is. Today every case is `synthetic`. Version 1.1.0 replaced `trap.l3_top10_customers` with `trap.l3_top10_buyers` on the large ledger. It sets a tolerance of 0.0005 for Pulse averages and 0.5 ms for the `pulse.q22` percentiles. Version 1.2.0 moved the two allowed requests out of the 14 cost cases into `controls.json` and added two refusals in their place, `cost.exact_buyers_by_month_year` and `cost.p90_by_country_category_channel_day`. No gold of another case and no row changed. Runs recorded against one version can't be scored against another.

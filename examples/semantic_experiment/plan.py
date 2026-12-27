@@ -8,6 +8,10 @@ belong to the same frozen inputs.
 
 A plan is binding only when it is the full design on reviewed gold: anything partial,
 synthetic or unreviewed can still be planned and run locally, but says it isn't binding.
+
+A manifest has a stage. ``baseline`` is arm A alone, before the study, to size it.
+``study`` is the six arms. ``controls`` are the two large requests that have to be
+answered, which are no part of either and never decide anything.
 """
 
 from collections import Counter
@@ -37,7 +41,8 @@ from mcp_pinot.semantic.evaluation import (
     load_cases,
 )
 
-from .artifacts import benchmark_inputs
+from . import arm_a
+from .artifacts import INPUT_PINS, benchmark_inputs
 
 MANIFEST_FORMAT = "pinot.semantic.experiment/v1"
 PLAN_FORMAT = "pinot.semantic.experiment.plan/v1"
@@ -58,6 +63,11 @@ ELIGIBLE: dict[str, frozenset[str]] = {
     "refuse": ALL_ARMS,
     "partner": ALL_ARMS,
 }
+# A tenant without the compiler has no way to ask for the controls, so T skips them.
+CONTROL_ARMS = ALL_ARMS - {"T"}
+# The baseline (plan.md, phase 0): these cases in arm A, on two families.
+BASELINE_KINDS = {"pulse": 16, "trap": 24}
+BASELINE_MODELS = 2
 REPEATS, MIN_MODELS, MIN_FAMILIES, MIN_PARTNER = 3, 3, 2, 100
 # Gold that a person has reviewed. Anything else, such as "synthetic", never binds.
 BINDING_SOURCES = frozenset({"reviewed", "pulse", "partner"})
@@ -84,6 +94,8 @@ class Entry(_Frozen):
     id: str
     kind: Literal["pulse", "join", "definition", "trap", "identity", "cost", "refuse"]
     source: str = Field(default="unspecified", min_length=1, max_length=40)
+    # The internal dataset that the question is about.
+    dataset: str | None = Field(default=None, min_length=1, max_length=80)
     # The question the agent gets, when it is longer than a case description allows.
     question: str | None = Field(default=None, min_length=1, max_length=4000)
     # Which semantic models a session starts with, for the runner.
@@ -139,6 +151,9 @@ class Dataset(_Frozen):
     id: str = Field(min_length=1, max_length=80)
     # Answerable golden cases that the model's authors never saw.
     coverage_cases: list[str] = Field(min_length=1, max_length=500)
+    # Who kept them from the model's authors, and since when. Both bind the claim.
+    custodian: str | None = Field(default=None, min_length=1, max_length=120)
+    frozen_on: str | None = Field(default=None, pattern=_DATE)
 
 
 class InternalOnly(_Frozen):
@@ -167,11 +182,30 @@ class ReviewRecord(_Frozen):
     reviewer: str = Field(min_length=1, max_length=120)
     reviewed_on: str = Field(pattern=_DATE)
     approves: dict[str, str]
+    # Who wrote the gold, and who wrote the semantic models. The reviewer is neither.
+    gold_authors: list[str] = Field(default_factory=list, max_length=50)
+    model_authors: list[str] = Field(default_factory=list, max_length=50)
     notes: str = Field(default="", max_length=2000)
+
+
+class Pinned(_Frozen):
+    """A file next to the manifest, and its SHA-256."""
+
+    file: str
+    sha256: str = Field(pattern=_SHA)
+
+
+class BaselineRun(_Frozen):
+    """The finished arm A baseline that sizes this study."""
+
+    manifest: Pinned
+    plan: Pinned
+    answers: list[Pinned] = Field(min_length=1, max_length=20)
 
 
 class Manifest(_Frozen):
     format: Literal["pinot.semantic.experiment/v1"]
+    stage: Literal["study", "baseline", "controls"] = "study"
     cases_file: str
     cases_sha256: str = Field(pattern=_SHA)
     models: list[ModelSpec] = Field(min_length=1, max_length=12)
@@ -181,6 +215,8 @@ class Manifest(_Frozen):
     partner: Partner | None = None
     review: Review | None = None
     internal_only: InternalOnly | None = None
+    baseline: BaselineRun | None = None
+    authoring: Pinned | None = None
     # Digests of other frozen inputs, such as the pack each arm sees.
     artifacts: dict[str, str] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list, max_length=20)
@@ -190,6 +226,9 @@ class Manifest(_Frozen):
         _once("models", [model.id.casefold() for model in self.models])
         if self.internal_only and self.partner:
             raise ValueError("internal_only is the route without a partner")
+        extra = self.partner or self.internal_only or self.baseline or self.authoring
+        if self.stage != "study" and extra:
+            raise ValueError(f"a {self.stage} manifest has only cases and models")
         return self
 
 
@@ -233,6 +272,9 @@ def entries_digest(
     source and second turn, and the tenant of each partner question. With the case
     files' digests, it pins everything a reviewer approves about a session."""
     rows = sorted((e.model_dump(mode="json") for e in entries), key=lambda e: e["id"])
+    for row in rows:
+        if row["dataset"] is None:  # As in reviews from before the field.
+            del row["dataset"]
     return digest({"cases": rows, "partner_scopes": dict(partner_scopes or {})})
 
 
@@ -248,6 +290,27 @@ def _cases(base: Path, name: str, want: str) -> dict[str, Case]:
     return {case.id: case for case in corpus.cases}
 
 
+def to_approve(manifest: Manifest) -> dict[str, str]:
+    """The digests that the review record of a manifest has to approve."""
+    want = {
+        "cases_sha256": manifest.cases_sha256,
+        "entries_sha256": _reviewed_entries(manifest),
+    }
+    for key in INPUT_PINS.values():
+        if key in manifest.artifacts:
+            want[key] = manifest.artifacts[key]
+    if manifest.partner:
+        want["partner_cases_sha256"] = manifest.partner.cases_sha256
+        want["split_sha256"] = manifest.partner.split_sha256
+    if replies := replies_digest(manifest.cases):
+        want["replies_sha256"] = replies
+    if manifest.internal_only:
+        want["internal_only_sha256"] = digest(
+            manifest.internal_only.model_dump(exclude_none=True)
+        )
+    return want
+
+
 def _review(base: Path, manifest: Manifest) -> ReviewRecord | None:
     if manifest.review is None:
         return None
@@ -255,21 +318,15 @@ def _review(base: Path, manifest: Manifest) -> ReviewRecord | None:
     if hashlib.sha256(data).hexdigest() != manifest.review.record_sha256:
         raise CasesError(["the review record has changed since the manifest"])
     record = _validated(ReviewRecord, data)
-    want = {"cases_sha256": manifest.cases_sha256}
-    if manifest.partner:
-        want["partner_cases_sha256"] = manifest.partner.cases_sha256
-        want["split_sha256"] = manifest.partner.split_sha256
-    if replies := replies_digest(manifest.cases):
-        want["replies_sha256"] = replies
-    if manifest.internal_only:
-        want["internal_only_sha256"] = digest(manifest.internal_only.model_dump())
+    want = to_approve(manifest)
     # An older record without it still loads; design_gaps keeps it from binding.
-    if "entries_sha256" in record.approves:
-        want["entries_sha256"] = _reviewed_entries(manifest)
+    if "entries_sha256" not in record.approves:
+        del want["entries_sha256"]
     wrong = [k for k, v in want.items() if record.approves.get(k) != v]
     if wrong:
         # The digests of what lives in the manifest itself, for the reviewer.
-        own = ("replies_sha256", "internal_only_sha256", "entries_sha256")
+        own = {"replies_sha256", "internal_only_sha256", "entries_sha256"}
+        own |= set(INPUT_PINS.values())
         named = [f"{k} ({want[k]})" if k in own else k for k in wrong]
         raise CasesError([f"the review record doesn't approve this {', '.join(named)}"])
     return record
@@ -348,8 +405,25 @@ def _fit(kind: str, case: Case) -> str | None:
     return None
 
 
-def design_gaps(loaded: Loaded) -> list[str]:
-    """What keeps a plan from being binding evidence for the design's decision."""
+def _baseline_gaps(manifest: Manifest) -> list[str]:
+    counts: Counter[str] = Counter(entry.kind for entry in manifest.cases)
+    gaps = [
+        f"{counts[kind]} {kind} cases, the baseline has {want}"
+        for kind, want in BASELINE_KINDS.items()
+        if counts[kind] != want
+    ]
+    if left := sum(counts.values()) - sum(counts[kind] for kind in BASELINE_KINDS):
+        gaps.append(f"{left} cases are neither traps nor Pulse purposes")
+    families = {model.family.casefold() for model in manifest.models}
+    if len(manifest.models) != BASELINE_MODELS or len(families) != BASELINE_MODELS:
+        gaps.append(
+            f"{len(manifest.models)} models from {len(families)} families, the baseline"
+            f" has {BASELINE_MODELS} from {BASELINE_MODELS}"
+        )
+    return gaps
+
+
+def _study_gaps(loaded: Loaded) -> list[str]:
     manifest = loaded.manifest
     gaps = []
     counts: Counter[str] = Counter(entry.kind for entry in manifest.cases)
@@ -364,6 +438,27 @@ def design_gaps(loaded: Loaded) -> list[str]:
             f"{len(manifest.models)} models from {len(families)} families, the design"
             f" has at least {MIN_MODELS} from {MIN_FAMILIES}"
         )
+    costs = Counter(
+        loaded.cases[entry.id].expect.status
+        for entry in manifest.cases
+        if entry.kind == "cost"
+    )
+    if allowed := costs["complete"] + costs["truncated"]:
+        gaps.append(f"{allowed} cost cases expect rows, so they test no refusal")
+    if clarify := costs["needs_clarification"]:
+        gaps.append(f"{clarify} cost cases expect clarification instead of refusal")
+    return gaps
+
+
+def design_gaps(loaded: Loaded, base: Path) -> list[str]:
+    """What keeps a plan from being binding evidence for the design's decision."""
+    from . import evidence
+
+    manifest = loaded.manifest
+    study = manifest.stage == "study"
+    if manifest.stage == "controls":
+        return ["the cost controls are apart from the study and decide nothing"]
+    gaps = _study_gaps(loaded) if study else _baseline_gaps(manifest)
     if manifest.repeats != REPEATS:
         gaps.append(f"{manifest.repeats} repeats, the design has {REPEATS}")
     sources = Counter(
@@ -373,6 +468,22 @@ def design_gaps(loaded: Loaded) -> list[str]:
         f"{n} cases have source {source!r}, which isn't reviewed gold"
         for source, n in sorted(sources.items())
     ]
+    if copied := evidence.relabelled(loaded):
+        gaps.append(
+            f"{len(copied)} cases are the bundled synthetic ones under another source,"
+            f" such as {copied[0]}"
+        )
+    if manifest.artifacts.get("arm_a_package_sha256") != arm_a.lock()["package_sha256"]:
+        gaps.append("arm A isn't pinned to the 6.4.0 tools of arm_a.lock.json")
+    if "agent_sha256" not in manifest.artifacts:
+        gaps.append("the agent's instructions aren't pinned")
+    pins = {
+        "benchmark_manifest_sha256",
+        "benchmark_corpus_sha256",
+        *INPUT_PINS.values(),
+    }
+    if (manifest.internal_only or not study) and not pins <= set(manifest.artifacts):
+        gaps.append("no sealed folder pins the source data and the model builds")
     if loaded.review is None:
         gaps.append("no review record approves the gold")
     elif "entries_sha256" not in loaded.review.approves:
@@ -381,6 +492,16 @@ def design_gaps(loaded: Loaded) -> list[str]:
             f" ({_reviewed_entries(manifest)}):"
             " prompts, kinds and scopes are unreviewed"
         )
+    gaps += evidence.review_gaps(loaded)
+    if not study:
+        return gaps
+    candidate = manifest.artifacts.get(arm_a.CANDIDATE)
+    if candidate in (None, arm_a.lock()["package_sha256"]):
+        gaps.append("no candidate package other than arm A's is pinned")
+    gaps += evidence.coverage_gaps(base, loaded)
+    tenants = {entry.scope for entry in manifest.cases if entry.kind == "identity"}
+    if len(tenants) < 2:
+        gaps.append("the identity cases name fewer than two tenants")
     unbound = sum(
         entry.kind == "identity" and not re.fullmatch(TENANT_SCOPE, entry.scope or "")
         for entry in manifest.cases
@@ -430,7 +551,10 @@ def build(
     manifest, cases = loaded.manifest, loaded.cases
     if "benchmark_manifest_sha256" in manifest.artifacts:
         _, pins = benchmark_inputs((path.parent / manifest.cases_file).parent)
-        if any(manifest.artifacts.get(key) != value for key, value in pins.items()):
+        # A manifest from before the data and model pins doesn't have them.
+        expected = {"benchmark_manifest_sha256", "benchmark_corpus_sha256"}
+        expected.update(k for k in INPUT_PINS.values() if k in manifest.artifacts)
+        if any(manifest.artifacts.get(k) != pins.get(k) for k in expected):
             raise CasesError(["the benchmark has changed since prepare"])
     kinds: dict[str, str] = {entry.id: entry.kind for entry in manifest.cases}
     sets = dict.fromkeys(kinds, "golden")
@@ -446,9 +570,26 @@ def build(
         for name in kinds
         if (why := _fit(kinds[name], cases[name]))
     ]
+    # Power and the bootstrap need distinct questions within a scope.
+    prompts: set[tuple[str, str]] = set()
+    for entry in manifest.cases:
+        if entry.kind not in ACCURACY_KINDS:
+            continue
+        question = entry.question or loaded.cases[entry.id].description
+        key = (entry.scope or "internal", " ".join(question.split()))
+        if key in prompts:
+            problems.append(f"duplicate accuracy question under another id: {entry.id}")
+            break
+        prompts.add(key)
     if problems:
         raise CasesError(problems)
-    gaps = design_gaps(loaded)
+    gaps = design_gaps(loaded, path.parent)
+    power = None
+    if manifest.stage == "study":
+        from .evidence import power_gate
+
+        power, unproven = power_gate(path.parent, loaded)
+        gaps += unproven
     if include_dev:
         gaps.append("includes the development half, which the March run never sees")
     if gaps and not allow_partial:
@@ -462,7 +603,7 @@ def build(
             else "rows",
             "source": entries[name].source if name in entries else "partner",
             "scope": entries[name].scope if name in entries else None,
-            "arms": _arms(kinds[name]),
+            "arms": _arms(kinds[name], manifest.stage),
         }
         for name in kinds
     }  # fmt: skip
@@ -491,8 +632,10 @@ def build(
     partner, review = manifest.partner, loaded.review
     plan = {
         "format": PLAN_FORMAT,
+        "stage": manifest.stage,
         "binding": not gaps,
         "gaps": gaps,
+        "power": power,
         "options": {"allow_partial": allow_partial, "include_dev": include_dev},
         "inputs": {
             "manifest_sha256": loaded.sha256,
@@ -536,8 +679,11 @@ def _binding(arm: str, kind: str, name: str, partner: Partner | None) -> dict[st
     return {"scope": partner.scopes.get(name), "requires_tenant_scope": True}
 
 
-def _arms(kind: str) -> list[str]:
-    return [arm for arm in ARMS if arm in ELIGIBLE[kind]]
+def _arms(kind: str, stage: str = "study") -> list[str]:
+    if stage == "baseline":
+        return ["A"]
+    eligible = CONTROL_ARMS if stage == "controls" else ELIGIBLE[kind]
+    return [arm for arm in ARMS if arm in eligible]
 
 
 def check_plan(plan: Any, path: Path) -> dict[str, Any]:

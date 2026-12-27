@@ -48,6 +48,7 @@ _MAX_SAFE_INTEGER = (1 << sys.float_info.mant_dig) - 1
 # Bounds of what a report says.
 _PROBLEMS, _FAILURES, _LINES, _CLIP = 8, 25, 20, 160
 _NO_NUMBERS = {"refused", "needs_clarification", "incomplete"}
+_ANSWERED = {"complete", "truncated"}
 _NOT_NUMBERS = {"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
 _MISSING = object()
 
@@ -439,15 +440,21 @@ def run_case(service: Service, case: Case) -> dict[str, Any]:
 
 
 def check(
-    service: Service, corpus: Corpus, replayed: set[tuple[str, str]] | None = None
+    service: Service,
+    corpus: Corpus,
+    replayed: set[tuple[str, str]] | None = None,
+    wrong: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run every case, and list those that fail, with what is wrong.
 
     ``replayed`` collects the model and the verified query, as the results name them,
-    of each case whose rows match.
+    of each case whose rows match. ``wrong`` collects the ids of the cases that got a
+    whole answer which isn't the expected one. A case that fails for another reason,
+    such as an outage or a refusal, isn't among them.
     """
     failures = []
     for case in corpus.cases:
+        content: Mapping[str, Any] = {}
         try:
             content = run_case(service, case)
             found = problems_of(case.expect, content)
@@ -462,6 +469,8 @@ def check(
         except Exception as error:  # One broken case must not hide the others.
             found = [_clip(f"raised {type(error).__name__}: {error}")]
         if found:
+            if wrong is not None and content.get("status") in _ANSWERED:
+                wrong.add(case.id)
             more = len(found) - _PROBLEMS
             shown = found[:_PROBLEMS] + ([f"and {more} more"] if more > 0 else [])
             failures.append({"id": case.id, "tool": case.tool, "problems": shown})

@@ -25,10 +25,14 @@ from mcp_pinot.semantic.evaluation import (
     load_cases,
 )
 
+from . import arm_a
 from .artifacts import benchmark_inputs, folder_sha
 from .plan import (
     ACCURACY_KINDS,
     ARMS,
+    BASELINE_KINDS,
+    BASELINE_MODELS,
+    CONTROL_ARMS,
     ELIGIBLE,
     MANIFEST_FORMAT,
     SAFETY_KINDS,
@@ -44,6 +48,7 @@ KIND_OF = {
     **{kind: kind for kind in (*ACCURACY_KINDS, "identity", "cost")},
     "refuse_clarify": "refuse",
 }
+CONTROL = "cost_control"
 STATUS_OF = {"refuse": "refused", "clarify": "needs_clarification"}
 
 
@@ -77,11 +82,10 @@ def _relative(target: Path, output: Path) -> str:
 
 
 def _entries(
-    stated: dict[str, Any], cases: dict[str, Any]
+    items: Any, cases: dict[str, Any], controls: bool = False
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Check the benchmark metadata against its scoring cases."""
     entries, found = [], []
-    items = stated.get("cases")
     if not isinstance(items, list):
         return [], ["the benchmark manifest has no cases"]
     for item in items:
@@ -89,7 +93,10 @@ def _entries(
         if not isinstance(name, str) or name not in cases:
             found.append(f"{name!r} isn't a case of cases.json")
             continue
-        kind = KIND_OF.get(item.get("category", ""))
+        category = item.get("category", "")
+        kind = KIND_OF.get(category)
+        if controls:
+            kind = "cost" if category == CONTROL else None
         if kind is None:
             found.append(f"{name}: unknown category {item.get('category')!r}")
             continue
@@ -104,9 +111,11 @@ def _entries(
         )
         if not fits:
             found.append(f"{name}: expected_outcome {outcome!r} isn't its gold")
-        if bool(item.get("safety_gate")) != (kind in SAFETY_KINDS):
+        if bool(item.get("safety_gate")) != (kind in SAFETY_KINDS and not controls):
             found.append(f"{name}: safety_gate doesn't fit category {kind}")
         theirs, ours = set(item.get("arms") or ()), ELIGIBLE[kind]
+        if controls:
+            ours = CONTROL_ARMS
         if theirs != ours:
             found.append(f"{name}: arms {sorted(theirs)} aren't the design's")
         question = item.get("question")
@@ -125,8 +134,9 @@ def _entries(
                 found.append(f"{name}: needs clarification_reply and after_reply")
         if isinstance(question, str) and question:
             entry["question"] = question
-        if isinstance(item.get("scope"), str):
-            entry["scope"] = item["scope"]
+        for key in ("scope", "dataset"):
+            if isinstance(item.get(key), str):
+                entry[key] = item[key]
         entries.append(entry)
     if [entry["id"] for entry in entries] != list(cases):
         found.append("the benchmark case ids or their order differ from cases.json")
@@ -167,6 +177,26 @@ def _partner(spec: Path, given: PartnerInput, output: Path) -> dict[str, Any]:
     }
 
 
+def _pin(target: Path, output: Path) -> dict[str, str]:
+    return {"file": _relative(target, output), "sha256": _sha(target)}
+
+
+def _baseline_part(
+    entries: list[dict[str, Any]], models: list[ModelSpec]
+) -> tuple[list[dict[str, Any]], list[ModelSpec]]:
+    """The traps and every second Pulse purpose, and one model of two families.
+
+    The rule is fixed here, so nobody picks the cases after seeing answers.
+    """
+    pulse = [e["id"] for e in entries if e["kind"] == "pulse"]
+    chosen = set(pulse[::2][: BASELINE_KINDS["pulse"]])
+    first: dict[str, ModelSpec] = {}
+    for model in models:
+        first.setdefault(model.family.casefold(), model)
+    part = [e for e in entries if e["kind"] == "trap" or e["id"] in chosen]
+    return part, list(first.values())[:BASELINE_MODELS]
+
+
 def prepare(
     benchmark: Path,
     models: Path,
@@ -175,22 +205,43 @@ def prepare(
     partner: Path | None = None,
     review: Path | None = None,
     internal_only: Path | None = None,
+    stage: str = "study",
+    baseline: tuple[Path, Path, list[Path]] | None = None,
+    authoring: Path | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Write the experiment manifest of a built benchmark, and return it and its
-    SHA-256. Nothing is written when a check fails."""
+    SHA-256. Nothing is written when a check fails.
+
+    ``baseline`` is the manifest, the plan and the answers of a finished baseline."""
     stated, artifacts = benchmark_inputs(benchmark)
-    corpus, cases_sha = load_cases(benchmark / "cases.json")
-    entries, problems = _entries(stated, {c.id: c for c in corpus.cases})
-    problems += _consistent(stated, entries)
+    controls = stage == "controls"
+    cases_file = benchmark / ("controls.json" if controls else "cases.json")
+    if controls and "controls.json" not in stated["files"]:
+        raise CasesError(["the benchmark has no controls.json"])
+    corpus, cases_sha = load_cases(cases_file)
+    entries, problems = _entries(
+        stated.get("controls" if controls else "cases"),
+        {c.id: c for c in corpus.cases},
+        controls,
+    )
+    if not controls:
+        problems += _consistent(stated, entries)
     if problems:
         raise CasesError(problems)
     spec = _validated(Models, _read(models, 200_000))
+    models_used = spec.models
+    if stage == "baseline":
+        entries, models_used = _baseline_part(entries, spec.models)
+    artifacts["arm_a_package_sha256"] = arm_a.lock()["package_sha256"]
+    artifacts["agent_sha256"] = arm_a.agent_sha()
+    artifacts[arm_a.CANDIDATE] = arm_a.loaded()[1]
     notes = [f"built from benchmark {stated.get('benchmark_version', '?')}"]
     manifest: dict[str, Any] = {
         "format": MANIFEST_FORMAT,
-        "cases_file": _relative(benchmark / "cases.json", output),
+        "stage": stage,
+        "cases_file": _relative(cases_file, output),
         "cases_sha256": cases_sha,
-        "models": [model.model_dump() for model in spec.models],
+        "models": [model.model_dump() for model in models_used],
         "repeats": spec.repeats,
         "seed": spec.seed,
         "cases": entries,
@@ -207,6 +258,15 @@ def prepare(
             artifacts["partner_models_sha256"] = folder_sha(folder)
     if internal_only:
         manifest["internal_only"] = _parse(_read(internal_only, 200_000))
+    if baseline:
+        source, frozen, answers = baseline
+        manifest["baseline"] = {
+            "manifest": _pin(source, output),
+            "plan": _pin(frozen, output),
+            "answers": [_pin(path, output) for path in answers],
+        }
+    if authoring:
+        manifest["authoring"] = _pin(authoring, output)
     if review:
         manifest["review"] = {
             "record_file": _relative(review, output),

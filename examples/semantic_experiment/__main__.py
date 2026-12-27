@@ -1,4 +1,4 @@
-"""``python -m examples.semantic_experiment prepare|plan|run|analyze|freeze``.
+"""``python -m examples.semantic_experiment prepare|plan|run|analyze|freeze|arm-a``.
 
 Exit 0 when done. Exit 1 on failed or unproven analysis gates or missing sessions.
 Exit 2 when an input can't be used.
@@ -27,7 +27,7 @@ from mcp_pinot.semantic.evaluation import (
     load_cases,
 )
 
-from . import stub_runner
+from . import arm_a, stub_runner
 from .analysis import DECISIONS, analyse, load_authoring
 from .answers import (
     Runner,
@@ -38,7 +38,8 @@ from .answers import (
     run,
 )
 from .artifacts import benchmark_inputs, folder_sha
-from .plan import build, check_plan, digest, load, questions, split_digest
+from .evidence import baseline_report, pinned_file, read_answers
+from .plan import build, check_plan, digest, load, questions, split_digest, to_approve
 from .prepare import prepare
 
 type Runners = Mapping[str, tuple[Runner, bool]]
@@ -83,8 +84,10 @@ def _freeze(args: argparse.Namespace) -> int:
         ):
             raise CasesError(["a split is {development: [ids], held_out: [ids]}"])
         frozen["split_sha256"] = split_digest(*(halves[key] for key in keys))
+    if args.review_of:
+        frozen |= to_approve(load(args.review_of).manifest)
     if not frozen:
-        raise CasesError(["freeze takes --cases, --split or both"])
+        raise CasesError(["freeze takes --cases, --split or --review-of"])
     _write(frozen, None)
     return 0
 
@@ -230,6 +233,8 @@ def _preflight(
             if needed or not partner or partner_models is not None:
                 try:
                     folder = model_folder(trial, models, partner_models)
+                    if folder is None:
+                        raise ValueError("the trial requires a model folder")
                     if folder not in loaded:
                         loaded[folder] = load_models(folder)
                     found = loaded[folder]
@@ -326,6 +331,66 @@ def _code_sha() -> str:
     return digest(sorted(found))
 
 
+def _own_clients(
+    trials: Sequence[Mapping[str, Any]], tenants: _Tenants, binding: bool
+) -> None:
+    """Refuse a setup in which real tenant sessions could prove no isolation."""
+    scopes = sorted(
+        {
+            trial["scope"]
+            for trial in trials
+            if trial.get("requires_tenant_scope") and not trial["synthetic"]
+        }
+    )
+    if not scopes:
+        return
+    from mcp_pinot import server
+
+    problems = []
+    used = [server.pinot_client, *(tenants.clients[scope] for scope in scopes)]
+    if len({id(client) for client in used}) != len(used):
+        problems.append("two tenants, or a tenant and internal data, share a client")
+    if binding and tenants.rows is None:
+        problems.append("tenant trials need tenant_rows, a count of others' rows")
+    if problems:
+        raise CasesError([f"{item} (docs/semantic-runner.md)" for item in problems])
+
+
+def _frozen_tools(
+    args: argparse.Namespace, plan: Mapping[str, Any], trials: Sequence[Mapping]
+) -> str:
+    """Stamp what serves the tools of a run, and keep each arm on its pinned package.
+
+    Arm A has the pinned release, and the other arms the candidate that prepare
+    recorded. A baseline or a binding plan is refused elsewhere. Another local run
+    is warned.
+    """
+    folder, sha = arm_a.loaded()
+    lock, pins = arm_a.lock(), plan["inputs"]["artifacts"]
+    problems = []
+    has_a = any(trial["arm"] == "A" for trial in trials)
+    if has_a and sha != lock["package_sha256"]:
+        problems.append(
+            f"arm A is mcp-pinot {lock['release']}, but {folder} isn't: run its trials"
+            " with --only-arm A on the pinned package (docs/semantic-experiment.md)"
+        )
+    candidate = pins.get(arm_a.CANDIDATE)
+    if candidate and sha != candidate and any(t["arm"] != "A" for t in trials):
+        problems.append(
+            f"the arms other than A need the candidate package of prepare, but {folder}"
+            " isn't it: run them apart from arm A (docs/semantic-experiment.md)"
+        )
+    if args.model_api and pins.get("agent_sha256", arm_a.agent_sha()) != (
+        arm_a.agent_sha()
+    ):
+        problems.append("agent.py has changed since prepare")
+    if problems and (plan["binding"] or plan["stage"] == "baseline"):
+        raise CasesError(problems)
+    for problem in problems:
+        print(f"warning: {problem}", file=sys.stderr)
+    return arm_a.stamp(sha)
+
+
 def _agent(
     args: argparse.Namespace,
     plan: Mapping[str, Any],
@@ -354,6 +419,8 @@ def _agent(
             ]
         )
     models = _models(args, plan)
+    if not args.simulated:
+        _own_clients(trials, tenants, bool(plan.get("binding")))
     partner_models = _partner_models(args, plan, trials)
     # Imported here, so that the other commands never load the server's settings.
     from mcp_pinot import server
@@ -423,8 +490,8 @@ def _run(
         "--only-case": (args.only_case, set(plan["cases"])),
         "--only-model": (args.only_model, {t["model"] for t in plan["trials"]}),
     }
-    for option, (given, found) in known.items():
-        if unknown := sorted(set(given) - found):
+    for option, (given, available) in known.items():
+        if unknown := sorted(set(given) - available):
             raise CasesError([f"{option}: not in the plan: {', '.join(unknown)}"])
 
     def wanted(trial: Mapping[str, Any]) -> bool:
@@ -435,17 +502,25 @@ def _run(
         )
 
     done, earlier = load_answers(args.resume, plan) if args.resume else ({}, False)
+    selected = [t for t in plan["trials"] if wanted(t)]
+    simulated = args.simulated or (args.runner is not None and runners[args.runner][1])
+    served = "" if simulated else " " + _frozen_tools(args, plan, selected)
     if args.model_api:
-        selected = [t for t in plan["trials"] if wanted(t)]
         runner, spec = _agent(args, plan, selected, tenants)
-        simulated = args.simulated
+        spec += served
         if args.resume and recorded_runner(args.resume) != spec:
             raise CasesError(
                 ["--resume has answers of another model setup; start a new file"]
             )
     else:
-        spec, (runner, simulated) = args.runner, runners[args.runner]
-        simulated = simulated or args.simulated
+        spec, runner = args.runner + served, runners[args.runner][0]
+        if (
+            served
+            and args.resume
+            and not earlier
+            and (recorded_runner(args.resume) != spec)
+        ):
+            raise CasesError(["--resume has answers of another runner or package"])
     if args.output.exists() and (
         args.resume is None or args.output.resolve() != args.resume.resolve()
     ):
@@ -475,7 +550,18 @@ def _replace(value: Any, path: Path) -> None:
     temporary.replace(path)
 
 
+def _arm_a(folder: Path) -> int:
+    """Check an extracted package against the pin, before any session uses it."""
+    lock, package = arm_a.lock(), folder / "mcp_pinot"
+    if not package.is_dir() or arm_a.package_sha(package) != lock["package_sha256"]:
+        raise CasesError([f"{package} isn't the pinned {lock['release']} package"])
+    print(f"{package} is mcp-pinot {lock['release']} ({lock['commit']})")
+    return 0
+
+
 def _command(args: argparse.Namespace, runners: Runners, tenants: _Tenants) -> int:
+    if args.command == "arm-a":
+        return _arm_a(args.folder)
     if args.command == "freeze":
         return _freeze(args)
     if args.command == "prepare":
@@ -486,6 +572,11 @@ def _command(args: argparse.Namespace, runners: Runners, tenants: _Tenants) -> i
             partner=args.partner,
             review=args.review,
             internal_only=args.internal_only,
+            stage=args.stage,
+            baseline=(args.baseline[0], args.baseline[1], args.baseline[2:])
+            if args.baseline
+            else None,
+            authoring=args.authoring,
         )
         print(f"wrote {args.output}, manifest_sha256 {sha}", file=sys.stderr)
         return 0
@@ -505,15 +596,32 @@ def _command(args: argparse.Namespace, runners: Runners, tenants: _Tenants) -> i
     extended = [part for part in args.extended.split(",") if part]
     if unknown := set(extended) - set(DECISIONS):
         raise CasesError([f"--extended takes {', '.join(DECISIONS)}, not {unknown}"])
-    answers, simulated = load_answers(args.answers, plan)
+    answers, simulated, on_pin, on_candidate = read_answers(args.answers, plan)
+    loaded = load(args.manifest)
+    if plan["stage"] == "baseline":
+        sized = baseline_report(
+            loaded, plan, answers, simulated=simulated, pinned=on_pin
+        )
+        _write(sized, args.output)
+        for line in sized["evidence"]["why"]:
+            print(line, file=sys.stderr)
+        return 0 if sized["power"]["status"] == "estimate" else 1
+    log = args.authoring
+    if frozen_log := loaded.manifest.authoring:
+        kept = pinned_file(args.manifest.parent, frozen_log)
+        if log and hashlib.sha256(log.read_bytes()).hexdigest() != frozen_log.sha256:
+            raise CasesError(["--authoring isn't the log that the manifest pins"])
+        log = kept
     report = analyse(
         args.manifest,
         plan,
         answers,
         simulated=simulated,
-        authoring=load_authoring(args.authoring) if args.authoring else None,
+        authoring=load_authoring(log) if log else None,
         resamples=args.resamples,
         extended=extended,
+        arm_a_pinned=on_pin,
+        candidate_pinned=on_candidate,
     )
     _write(report, args.output)
     for line in report["unproven_or_failed"]:
@@ -541,6 +649,20 @@ def main(
     zero.add_argument("--partner", type=Path, help="controlled partner split")
     zero.add_argument("--review", type=Path, help="the review record of the gold")
     zero.add_argument("--internal-only", type=Path, help="the two internal datasets")
+    zero.add_argument(
+        "--stage",
+        choices=("study", "baseline", "controls"),
+        default="study",
+        help="baseline: arm A alone, to size the study; controls: allowed cost cases",
+    )
+    zero.add_argument(
+        "--baseline",
+        type=Path,
+        nargs="+",
+        metavar="FILE",
+        help="a finished baseline: its manifest, its plan, then its answers",
+    )
+    zero.add_argument("--authoring", type=Path, help="the finished authoring log")
     zero.add_argument("-o", "--output", type=Path, required=True)
     one = commands.add_parser("plan", help="freeze the trials of a manifest")
     one.add_argument("manifest", type=Path)
@@ -576,7 +698,7 @@ def main(
     three = commands.add_parser("analyze", help="score answers and apply the rule")
     three.add_argument("manifest", type=Path)
     three.add_argument("plan", type=Path)
-    three.add_argument("answers", type=Path)
+    three.add_argument("answers", type=Path, nargs="+", help="one file or more")
     three.add_argument("--authoring", type=Path, help="the authoring log")
     three.add_argument("--resamples", type=int, default=2000)
     three.add_argument("--extended", default="", help="internal,tenant: second runs")
@@ -584,9 +706,18 @@ def main(
     four = commands.add_parser("freeze", help="digests for a manifest")
     four.add_argument("--cases", type=Path, help="a pinot.semantic.eval/v1 file")
     four.add_argument("--split", type=Path, help="{development: [], held_out: []}")
+    four.add_argument(
+        "--review-of", type=Path, help="a manifest: what its review record approves"
+    )
+    five = commands.add_parser("arm-a", help="check an extracted 6.4.0 package")
+    five.add_argument("folder", type=Path, help="the folder that has mcp_pinot in it")
     args = parser.parse_args(argv)
     if getattr(args, "resamples", 1) < 1:
         parser.error("--resamples needs at least 1")
+    if 0 < len(getattr(args, "baseline", None) or ()) < 3:
+        parser.error(
+            "--baseline takes a manifest, a plan and at least one answers file"
+        )
     try:
         tenants = _Tenants(dict(tenant_clients or {}), tenant_rows)
         return _command(args, runners, tenants)

@@ -11,10 +11,14 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field, replace
 from functools import partial
+import hashlib
+import json
+import logging
 import math
 import re
+from threading import Lock
 import time as clock
-from typing import Any
+from typing import Any, Protocol
 from uuid import uuid4
 
 import httpx
@@ -38,6 +42,8 @@ from .templates import Template
 from .terms import closest, fold
 from .timeline import DAY, FIRST_MS, UTC, Grain, bucket_start, is_instant, shift
 from .windows import Coverage, cover
+
+logger = logging.getLogger("mcp-pinot.semantic")
 
 # How long one call may take. Hosts give up after a minute or less.
 CALL_SECONDS = 45
@@ -110,6 +116,71 @@ class BrokerRules:
     is_known: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class Hold:
+    """What of a model can't answer, since its table no longer matches the lock.
+
+    ``stale`` are parts written as ``kind[id]``, or None for all of the model. SQL that
+    a caller wrote is closed in either case, even if there is no stale part.
+    """
+
+    stale: frozenset[str] | None
+
+
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    """What the newest definition of a table, read through one client, says of a model.
+
+    ``version`` changes only when the table says something else, and ``read`` is the
+    number of the newest read that says it. ``state`` is only there to tell that.
+    ``costs`` is the ``cost_digest`` of the table in that read.
+    """
+
+    hold: Hold | None
+    state: object
+    version: int
+    read: int
+    costs: str
+    # Only set on the return to a caller whose definition lost a race.
+    superseded: bool = False
+
+
+def cost_digest(table: Table | None) -> str:
+    """Tell apart the indexes and star-trees on which a cost forecast rests."""
+    parts = table.parts if table else {}
+    text = json.dumps(parts, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+class LockCheck(Protocol):
+    """Compares table definitions with the lock. All sources of a server share one."""
+
+    def begin(self) -> int:
+        """Number a read, before its definition is asked for."""
+
+    def verdict(self, target: object, model_id: str) -> Verdict | None:
+        """Give what the newest read through a target says about a model."""
+
+    def observe(
+        self,
+        target: object,
+        read: int,
+        model_id: str,
+        definition: Mapping[str, Any] | None,
+    ) -> Verdict | None:
+        """Compare a definition for every model on its table, and keep the verdicts."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Facts:
+    """A table as it was bound, and the verdict on the definition that was used."""
+
+    bound: Bound
+    hold: Hold | None
+    version: int | None
+    costs: str
+
+
 class Source:
     """The tables behind the models. One instance serves every request."""
 
@@ -127,7 +198,15 @@ class Source:
         self.pinot = pinot
         self.now = now
         self.call_id = call_id
-        self.facts: Cache[str, Bound] = Cache(600)
+        # Set by a server that was started with a lock.
+        self.lock: LockCheck | None = None
+        # What the last definition that was read says, also while Pinot is away.
+        self.holds: dict[str, Hold | None] = {}
+        self.facts: Cache[str, _Facts] = Cache(600)
+        # What was last bound, and the version for which it was last thrown out.
+        self._kept: dict[str, _Facts] = {}
+        self._renewed: dict[str, int] = {}
+        self._renewing = Lock()
         self.times: Cache[str, Seen] = Cache(60)
         self.rules: Cache[str, BrokerRules] = Cache(60)
         self.buckets: Cache[tuple[str, Seen | None], frozenset[Grain]] = Cache(60)
@@ -135,16 +214,42 @@ class Source:
         # One list can have ten thousand values.
         self.values: Cache[str, Sequence[Any]] = Cache(600, 100)
 
+    def held(self, model_id: str) -> Hold | None:
+        """Say what of a model is held back, as far as anything that was read tells."""
+        if self.lock and (verdict := self.lock.verdict(self.pinot, model_id)):
+            return verdict.hold
+        return self.holds.get(model_id)
+
     def open(self, model: Model, templates: Mapping[str, Template]) -> "Session":
         """Start a request on one dataset."""
         current: Table | None = None
 
-        def load() -> Bound:
+        def load() -> _Facts:
+            facts = self._kept[model.id] = read_facts()
+            return facts
+
+        def read_facts() -> _Facts:
             nonlocal current
             name = model.dataset.table
+            read = self.lock.begin() if self.lock else 0
             definition = self.pinot.get_table_definition(name)
             current = read_table(name, definition)
-            return bind(model, current, templates)
+            bound = bind(model, current, templates)
+            verdict = (
+                self.lock.observe(self.pinot, read, model.id, definition)
+                if self.lock
+                else None
+            )
+            costs = cost_digest(current)
+            if verdict is None:
+                return _Facts(bound, None, None, costs)
+            if verdict.hold and verdict.hold != self.holds.get(model.id):
+                logger.warning("The table of %s no longer matches its lock", model.id)
+            self.holds[model.id] = verdict.hold
+            if verdict.superseded:
+                # A newer read says something else, so this binding is out of date.
+                return _Facts(bound, Hold(None), None, costs)
+            return _Facts(bound, verdict.hold, verdict.version, costs)
 
         deadline = clock.monotonic() + CALL_SECONDS
         # Old definitions are still good for an outage. The rest is of no use any more.
@@ -154,14 +259,64 @@ class Source:
         self.counted.drop_old()
         self.values.drop_old()
         budget = deadlines.current()
-        bound = self.facts.get(
-            model.id, load, keep=not budget, until=budget.deadline if budget else None
+        self._renew(model.id)
+        get = partial(
+            self.facts.get,
+            model.id,
+            load,
+            keep=not budget,
+            until=budget.deadline if budget else None,
         )
-        if bound.problem:
-            # Someone may be fixing it, so look again next time.
+        facts = get()
+        verdict = self.lock.verdict(self.pinot, model.id) if self.lock else None
+        if verdict and verdict.costs != facts.costs:
+            # The indexes changed while this was read. Don't forecast from old ones.
+            self.facts.drop(model.id)
+            current = None
+            facts = get()
+        hold = facts.hold
+        verdict = self.lock.verdict(self.pinot, model.id) if self.lock else None
+        if verdict and verdict.version != facts.version:
+            # The table changed while this was read, or it can't be read again. A
+            # binding from a held table isn't trusted, even if the table is back.
+            if facts.version is None or facts.costs != verdict.costs:
+                hold = Hold(None)
+            else:
+                hold = verdict.hold or (Hold(None) if facts.hold else None)
+            current = None
+        bound = facts.bound
+        if bound.problem or (verdict and facts.version is None):
+            # Someone may be fixing it, or it is out of date, so look again next time.
             self.facts.drop(model.id)
         call_id = self.call_id() or uuid4().hex
-        return Session(self, bound, self.now(), deadline, call_id, current=current)
+        now = self.now()
+        return Session(self, bound, now, deadline, call_id, current=current, hold=hold)
+
+    def _renew(self, model_id: str) -> None:
+        """Read a definition again if another one told that the table changed.
+
+        This happens once for each change, so that an outage costs no more reads. Only
+        a binding from a table that matched, with the indexes that it still has, is kept
+        for when Pinot doesn't answer.
+        """
+        if self.lock is None:
+            return
+        verdict = self.lock.verdict(self.pinot, model_id)
+        if verdict is None:
+            return
+        with self._renewing:
+            facts = self._kept.get(model_id)
+            if (
+                facts is None
+                or facts.version == verdict.version
+                or self._renewed.get(model_id) == verdict.version
+            ):
+                return
+            self._renewed[model_id] = verdict.version
+            if facts.hold or facts.costs != verdict.costs:
+                self.facts.drop(model_id)
+            else:
+                self.facts.expire(model_id)
 
 
 @dataclass(slots=True)
@@ -188,18 +343,32 @@ class Session:
     dry_run: bool = False
     forecast: dict[str, Any] = field(default_factory=dict)
     current: Table | None = None
+    hold: Hold | None = None
 
     def exact_columns(self) -> Mapping[str, Column]:
         """Check partition flags once per exact-count call, even on a cache hit."""
         if self.current is None:
             table = self.bound.table
             self.ensure_in_time()
+            read = self.source.lock.begin() if self.source.lock else 0
             definition = self.source.pinot.get_table_definition(table.name)
             self.ensure_in_time()
             current = read_table(table.name, definition)
-            if current != table:
-                self.source.facts.drop(self.bound.model.id)
-            if current is None or not table.columns.keys() <= current.columns.keys():
+            name = self.bound.model.id
+            moved = False
+            if lock := self.source.lock:
+                target = self.source.pinot
+                verdict = lock.observe(target, read, name, definition)
+                moved = verdict is not None and (
+                    verdict.superseded or verdict.hold != self.hold
+                )
+            if current != table or moved:
+                self.source.facts.drop(name)
+            if (
+                moved
+                or current is None
+                or not table.columns.keys() <= current.columns.keys()
+            ):
                 raise CheckFailedError(
                     Reason("STALE_MODEL", "The table definition changed.")
                 )

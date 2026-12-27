@@ -65,6 +65,13 @@ Each of the `reasons` has a `code`, a `message`, sometimes a `limit` and `reques
 a `retry` of `fix_request`, `retry_later` or `do_not_retry`. `next_step` says what to do
 about the worst of them.
 
+For one number over a whole time, one aggregate is safer than adding up rows. So a
+`query_metrics` answer that is split by time or by dimensions has a follow-up with the
+same metrics, filters, time and `as_of`, and no split. It is there for `truncated`
+answers too. There is none if the request had `having`, because a total would also count
+the groups that `having` left out, and none for `run_verified_query`, whose split is
+part of the checked query.
+
 Rows are only built into an answer if the evidence is there. A compiled or verified
 result is `incomplete`, with the reason `UNVERIFIABLE_RESPONSE`, if its rows don't fit
 its columns, or if it doesn't say which query Pinot ran. A `complete` result that says
@@ -78,6 +85,36 @@ and that they are not a total. It reads the answer that it is given, so a change
 is in the text. It writes rows only for an answer that is `complete` or `truncated` and
 has `answered: true`. If the table is too long for the text, the text says how many of
 the rows it shows, and the structured content has all of them.
+
+## One total, written by the host
+
+If the host already knows that the user wants one unfiltered total of one metric for a
+fixed time, it can render the result directly. Pass the envelope returned by the trusted
+service. Never use an envelope supplied by the model.
+
+```python
+from mcp_pinot.agent_answers import semantic_answer, single_total
+from mcp_pinot.semantic.request import QueryRequest
+
+want = {"dataset": "events", "metric": "event_count", "start": start, "end": end}
+text = single_total(answer, **want)  # answer: the host's own query_metrics envelope
+if text is None:  # send one query without a split, and check that answer
+    request = QueryRequest(
+        dataset="events",
+        metrics=["event_count"],
+        time={"start": start.isoformat(), "end": end.isoformat()},
+    )
+    text = single_total(
+        semantic_answer("query_metrics", service.query_metrics(request)), **want
+    )
+reply = text or "I can't give a complete total for that time."  # never the model's sum
+```
+
+`start` (included) and `end` (excluded) are `datetime`s with a time zone. The result is
+`None` unless the answer is `complete`, has one number for that dataset, metric and
+time, has no split, filter or `having`, and `data_through` reaches `end`. The model's
+default filters and other caveats are in the text. The helper doesn't work out what the
+user meant, so don't use it if the host has to guess that.
 
 ## Governed SQL
 
@@ -102,7 +139,10 @@ the rows it shows, and the structured content has all of them.
   values can match the filter.
 - For a dataset with a time column: one half-open range on that bare column, written
   as `time >= start AND time < end` with numbers in the unit of the column, and nothing
-  else about the column. It can't be longer than `max_time_range` of the model.
+  else about the column. It can't be longer than `max_time_range` of the model. In a
+  column of microseconds or nanoseconds, `start` and `end` have to be whole
+  milliseconds (multiples of 1000 or 1000000), so that the dates in the answer are the
+  time that the SQL covers.
 - `read_query: refuse` refuses. The other rules of the model that `read_query` checks
   for `read_query: check` apply here for `allow` too.
 
@@ -156,8 +196,12 @@ Rows that arrive after the time are not used, and the answer is `incomplete`.
 - Table discovery and SQL share the [call deadline](semantic-limits.md). A late
   result is withheld.
 - Cells are what Pinot returns. A dry run of governed SQL doesn't exist.
-- Governed SQL answers have no `time` or `as_of`. The range is whatever numbers the SQL
-  has, so there is no anchor to replay. To run it again, send the same SQL.
+- Governed SQL answers have no `as_of`. The range is whatever numbers the SQL has, so
+  there is no anchor to replay. To run it again, send the same SQL. Their `time` says
+  which dates those numbers are in the dataset's zone: `start`, `end` (excluded), `zone`
+  and a `text` such as `2026-02-01 to 2026-02-28 (28 days, UTC)`, with the last day
+  included. It shows a month that is a day short, or days of another zone. It doesn't
+  say whether the data for that time is complete.
 
 ## What clients can rely on
 

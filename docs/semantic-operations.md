@@ -19,7 +19,7 @@ tokens are masked in anything that is printed.
 | 0 | The checks passed. Without a target, only the files were checked, and the report says so. A scheduled check with nothing configured at all is skipped with 0 and says so. |
 | 1 | Drift, a replay that fails or doesn't cover every approved verified query, or rows that differ between star-tree on and off. |
 | 2 | Refused: a wrong argument, a target that the deployment doesn't name, a path outside `--within`, a cases file that doesn't fit, or a scheduled check whose paths are configured only in part. |
-| 3 | Inconclusive: Pinot couldn't be reached, an answer was partial, rows couldn't be compared, the control didn't apply, a configured environment names no target, or a target check has no approved model or verified query to cover. Nothing can be said either way. |
+| 3 | Inconclusive: Pinot couldn't be reached, an answer was partial, rows couldn't be compared, the control didn't apply, a case of cost class A has no full star-tree coverage, a configured environment names no target, or a target check has no approved model or verified query to cover. Nothing can be said either way. |
 
 ## Naming a target
 
@@ -113,6 +113,7 @@ python scripts/semantic_ops.py replay --within . --report reports/replay.json
 | `passed` | Every case matched, and every approved verified query is covered. | 0 |
 | `failed` | A case didn't match, or raised an error. | 1 |
 | `incomplete_coverage` | A verified query has no case that could show its rows, and then no query ran, or no answer came from it. | 1 |
+| `still_held` | The current cases passed but did not recheck every previously failed case for this version. | 1 |
 | `nothing_to_replay` | The approved models have no verified query. | 3 |
 | `invalid_cases` | The cases file doesn't fit. | 2 |
 | `not_validated` | The drift check wasn't clean. No query ran. | 1 or 3 |
@@ -125,6 +126,14 @@ matched in this run, by the provenance of the answers, so it is 0 if no query ra
 It has no rows, parameters, case ids or SQL. To find a failing case, run
 `mcp-pinot semantic eval models/ cases.json --require-verified` yourself, where its
 output is allowed to be seen.
+
+To make a failed replay stop the affected verified query in running servers, follow the
+[shared evidence setup](semantic-lifecycle.md#stop-wrong-answers-in-running-servers).
+It requires a file visible to the scheduler and the servers. The writer can run on a
+POSIX system or on Windows.
+The CI report alone has no effect on serving. Use
+[`semantic_ops.py review`](semantic-lifecycle.md#what-owners-should-look-at)
+to check which queries need attention.
 
 ## Drift in CI
 
@@ -251,7 +260,8 @@ python scripts/semantic_ops.py distributed models/ cases.json \
 
 For each case the semantic layer plans the SQL once, as `mcp-pinot semantic compile`
 does; that asks Pinot what a plan needs, but doesn't run the query. Then Pinot is asked
-for `EXPLAIN PLAN FOR` that SQL once in each arm, with the same options. Both plans are
+for `EXPLAIN PLAN FOR` that SQL once in each arm, with the same options and
+`explainPlanVerbose=true`, so that no segment's plan is left out. Both plans are
 done before the first timed run, so they are neither timed nor between timed runs. After
 that the SQL runs `--runs` times with the star-tree allowed and as many times with the
 control `useStarTree=false`, in alternating order so that neither arm always runs on a
@@ -282,6 +292,9 @@ A case is
 - `failed` when the request couldn't be planned or no call returned;
 - `control_not_applied` when the rows match but the plan of the control arm reads a
   star-tree, so the arms were not star-tree on and off;
+- `not_covered` when the rows match and the forecast says cost class A, but the plans
+  don't prove that a star-tree served all of it (see
+  [below](#star-tree-coverage-of-cost-class-a));
 - `not_distributed` with `--require-distributed`, when the rows match but not every
   complete answer came from two or more servers.
 
@@ -316,12 +329,59 @@ SQL has an `ORDER BY`.
   `plan_shows_no_star_tree`, `unavailable`, or `control_plan_shows_star_tree`.
   `median_docs_scanned` is shown for each arm, but nothing is concluded from it, since
   fewer documents can also come from pruning. The number of star-tree operators is not
-  a number of segments.
+  a number of segments, and `plan_shows_star_tree` only says that there is one.
+- `star_tree.coverage` has the `predicted_class`, how many `segments` the plan reads in
+  which way, whether full coverage is `proven`, and what the proof `lacks`. For class B
+  and C it is only shown, and never changes the status.
 - `latency_ms` has the nearest-rank p50 and p95 of the complete runs of each arm, with
   the number of samples. It is client wall time from this machine, network and caches
   included. With fewer than about 20 samples, p95 is close to the slowest run. These are
   measurements of one run on one cluster, not a performance claim, and no comparison
   between the arms is made for you.
+
+### Star-tree coverage of cost class A
+
+Cost class A is a forecast from the table config. `validate --star-tree` proves it on
+Pinot for every metric of a model that has it. Run it as the internal identity of the
+`PINOT_*` settings, never with a tenant's credential:
+
+```bash
+mcp-pinot semantic validate models/ --star-tree --start 2026-11-01 --end 2026-11-03
+```
+
+Each metric is planned as the server plans it. If its forecast is class A, its verbose
+single-stage plan is read segment by segment. A segment counts as covered only if every
+subplan of it that reads something is a `FILTER_STARTREE_INDEX`. Branches with
+`FILTER_EMPTY` and pruned segments read nothing and count for neither side, but at least
+one segment has to read a star-tree, and all segments that the broker asked for have to
+add up. Then the same SQL has to return the same rows, by the comparison above, with
+`useStarTree=false`, on the same number of segments, from more than zero documents.
+
+Pinot 1.6.1 leaves out the operator that joins two filters, so their parent id is missing.
+This is read only as a scan, and only for two full-scan or inverted-index filters below a
+`DOC_ID_SET`. Any other gap makes the plan unreadable. A control that reads nothing is no
+proof either.
+
+Anything else is an error for that metric, and the command exits with 1: a segment that
+scans, mixed subplans, an operator that isn't known, an incomplete answer, or a metric
+that can't be planned. Classes B and C are listed as `not claimed`. A model without any
+proven metric gets a warning, which fails with `--strict`.
+
+- The control can scan the whole window. It only runs after the plan has shown full
+  coverage, and the model's `max_time_range` and `timeout_ms` limit it. A dataset without
+  a time column would be scanned whole, so its class A metrics stay unproven.
+- Without `--start` and `--end`, the window is the last complete day, or a shorter unit if
+  the policy asks for that. If the forecast is `segments_wholly_inside_range`, choose a
+  window that starts and ends between segments, since a segment across an edge may scan.
+- Consuming segments have no star-tree. Choose a window that ends before them, or the
+  proof fails.
+- Pinot can answer a plain count from metadata or an index and read no star-tree. The
+  metric is then tried again with groups of a dimension that the trees hold, and the
+  output names it.
+- The proof is for the metric's total, or for those groups, in that window and on the
+  segments of that moment. It says nothing about other dimensions, filters or grains, nor
+  about verified queries. Write these as `distributed` cases. There, a count without
+  dimensions can be `not_covered` for the reason above.
 
 ### Repeating it
 

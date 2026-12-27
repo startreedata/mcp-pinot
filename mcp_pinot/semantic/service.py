@@ -25,6 +25,7 @@ from .loader import Loaded, ModelError, StaleModel, load_models, templates
 from .lookup import look_up
 from .model import DefaultRange, Model, VerifiedQuery
 from .question import Outcome, Question
+from .replays import MISMATCH, Evidence
 from .request import (
     LONGEST_TEXT,
     DescribeRequest,
@@ -39,6 +40,7 @@ from .source import TRANSPORT_TIMEOUTS, CheckFailedError, Session, Source
 from .templates import Template
 from .terms import Word, beyond_the_data, has_cause, words
 from .timeline import format_instant
+from .usage import UsageLog
 from .windows import spoken
 
 logger = logging.getLogger("mcp-pinot.semantic")
@@ -91,9 +93,16 @@ class Service:
         drafts: bool = False,
         *,
         canonical_ids: bool = False,
+        replays: Evidence | None = None,
+        usage: UsageLog | None = None,
     ) -> None:
-        """Serve the approved models, and with ``drafts`` the others, too."""
+        """Serve the approved models, and with ``drafts`` the others, too.
+
+        With ``replays``, a verified query whose last replay was wrong doesn't answer.
+        ``usage`` notes on which day each verified query last did.
+        """
         self.source = Source(pinot, now, call_id)
+        self.replays, self.usage = replays, usage
         self.canonical_ids = canonical_ids
         # The datasets that the log has named, because their SQL runs without a check,
         # and whether that is because their table can't be read.
@@ -141,7 +150,7 @@ class Service:
         """
         entry = self.entries[dataset]
         session = self._open(entry)
-        if isinstance(entry.model, StaleModel):
+        if isinstance(entry.model, StaleModel) or session.hold:
             session.bound = replace(session.bound, problem=_STALE)
         return session
 
@@ -186,7 +195,9 @@ class Service:
         closed = {
             model.dataset.table: None
             for model in models
-            if model.policy.read_query == "refuse" or isinstance(model, StaleModel)
+            if model.policy.read_query == "refuse"
+            or isinstance(model, StaleModel)
+            or self.source.held(model.id)
         }
         if not closed:
             return True, ""
@@ -217,7 +228,37 @@ class Service:
         session = self.source.open(entry.model, entry.templates)
         if isinstance(entry.model, StaleModel):
             session.bound = _without(session.bound, entry.model.stale)
+        if hold := session.hold:
+            if hold.stale is None:
+                session.bound = replace(session.bound, problem=_STALE)
+            else:
+                session.bound = _without(session.bound, hold.stale)
+        if held := self._held(entry.model):
+            parts = frozenset(f"verified_queries[{name}]" for name in held)
+            session.bound = _without(session.bound, parts, MISMATCH)
         return session
+
+    def _held(self, model: Model) -> frozenset[str]:
+        """Name the verified queries whose last replay was wrong."""
+        return self.replays.held(model) if self.replays else frozenset()
+
+    def _blocked(self, model: Model) -> frozenset[str]:
+        """Name the parts that are known to be held, without a look at the table."""
+        parts = frozenset(f"verified_queries[{name}]" for name in self._held(model))
+        hold = self.source.held(model.id)
+        if hold is None:
+            return parts
+        if hold.stale is not None:
+            return parts | hold.stale
+        return parts | {
+            f"{kind}[{item.id}]"
+            for kind, items in (
+                ("metrics", model.metrics),
+                ("dimensions", model.dimensions),
+                ("verified_queries", model.verified_queries),
+            )
+            for item in items
+        }
 
     def _find(self, name: str, findings: Findings) -> Entry | None:
         """Find a dataset by its id, or by its table."""
@@ -254,7 +295,11 @@ class Service:
                 return build("refused", findings, executed=False)
             entries = [entry]
         question = words(request.query)
-        matches = {entry.model.id: match(entry.model, question) for entry in entries}
+        held = {entry.model.id: self._blocked(entry.model) for entry in entries}
+        matches = {
+            entry.model.id: match(entry.model, question, held=held[entry.model.id])
+            for entry in entries
+        }
         ranked = sorted(
             entries,
             key=lambda entry: tuple(-n for n in matches[entry.model.id].score),
@@ -262,14 +307,17 @@ class Service:
         hits = [entry for entry in ranked if matches[entry.model.id].is_hit]
         chosen = (hits or ranked)[:_DESCRIBED]
         facts = self._facts(chosen, findings)
-        for name, bound in facts.items():
-            # What the table no longer has isn't what the question means.
-            matches[name] = match(bound.model, question, bound)
+        for entry in chosen:
+            # What the table no longer has isn't what the question means. Reading the
+            # facts can find a new hold, also for a table that then can't be read.
+            name = entry.model.id
+            held[name] = self._blocked(entry.model)
+            matches[name] = match(entry.model, question, facts.get(name), held[name])
         datasets, _ = within(
             (
-                brief(entry.model, facts.get(entry.model.id), found, question)
+                brief(entry.model, facts.get(name), matches[name], question, held[name])
                 for entry in chosen
-                for found in [matches[entry.model.id]]
+                for name in [entry.model.id]
             ),
             _BRIEFS,
         )
@@ -445,6 +493,12 @@ class Service:
             if query is None:
                 return _Work(Outcome())
             outcome = verified.answer(session, query, request, findings)
+            if query.id in self._held(session.bound.model):
+                # The replay found out while this ran.
+                findings.refuse("STALE_MODEL", f"{query.id} can't be used: {MISMATCH}.")
+                return _Work(Outcome())
+            if self.usage and outcome.status in ("complete", "truncated"):
+                self.usage.note(session.bound.model.id, query.id)
             asked = request.model_dump(exclude={"as_of", "dry_run"})
             # The grain is part of the query, so only the range can change.
             grain = query.request.time.grain if query.request else "total"
@@ -461,11 +515,43 @@ class Service:
 
         The last sentence says what to do instead. SQL that can't be checked runs.
         """
+        if changed := self._changed(sql):
+            return changed
         try:
             return self._objections(sql, is_multi_stage)
         except Exception:
             logger.exception("read_query runs SQL without a check, since that failed")
             return []
+
+    def _changed(self, sql: str) -> list[str]:
+        """Refuse SQL on a table that no longer matches its lock.
+
+        This holds whatever ``policy.read_query`` says. While the definition can't be
+        read, what the last one said still counts.
+        """
+        if self.source.lock is None:
+            return []
+        parsed = parse(sql)
+        database = self.source.pinot.database
+        for entry in self._visible():
+            table = entry.model.dataset.table
+            if not (
+                any(is_table(name, table, database) for name in parsed[1])
+                if parsed is not None
+                else table.lower().rpartition(".")[2] in sql.lower()
+            ):
+                continue
+            try:
+                self._open(entry)
+            except Exception:
+                logger.warning("%s can't be compared with its lock now", table)
+            if self.source.held(entry.model.id):
+                return [
+                    f"{table} isn't open to SQL while it differs from its lock.",
+                    "Use find_metrics to see what can still be answered, and tell the "
+                    "user if nothing can until the owner has checked the model.",
+                ]
+        return []
 
     def _objections(self, sql: str, is_multi_stage: bool) -> list[str]:
         text = sql.lower()
@@ -545,6 +631,7 @@ class Service:
                 session,
                 bound=reopened.bound,
                 current=reopened.current,
+                hold=reopened.hold,
                 near=(),
                 is_stale=False,
             )
@@ -624,7 +711,7 @@ class Service:
         )
 
 
-def _without(bound: Bound, stale: frozenset[str]) -> Bound:
+def _without(bound: Bound, stale: frozenset[str], why: str = _STALE) -> Bound:
     """Take out the stale parts, as binding does with those that don't fit."""
     # A sensitivity ceiling can remove metrics and verified queries from a copy.
     # Its unavailable list must not restore names absent from that copy.
@@ -651,7 +738,7 @@ def _without(bound: Bound, stale: frozenset[str]) -> Bound:
             for name, item in bound.measures.items()
             if f"measures[{name}]" not in stale
         },
-        problems={**bound.problems, **dict.fromkeys(stale, _STALE)},
+        problems={**bound.problems, **dict.fromkeys(stale, why)},
     )
 
 

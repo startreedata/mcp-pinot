@@ -1,6 +1,7 @@
 """The opt-in agent profile: who sees which tools and datasets, and what is logged."""
 
 from contextlib import contextmanager
+import hashlib
 import io
 import json
 import logging
@@ -606,9 +607,12 @@ async def test_the_log_has_decisions_but_no_values(
     assert any("tool=query_metrics decision=allow" in line for line in lines)
     assert any("tool=read_query decision=deny:not_permitted" in line for line in lines)
     assert "SECRET" not in audit_log.text
-    # Principals are named by a hash of their name.
+    # Principals are named under a key, not by a hash that anyone can compute.
+    guessable = hashlib.sha256(b"local").hexdigest()
     for line in lines:
-        assert re.search(r"principal_id=[0-9a-f]{16} via=local ", line)
+        assert re.search(r"principal_id=[0-9a-f]{32} via=local ", line)
+        assert " hmac_key_id=ephemeral-" in line
+        assert f"principal_id={guessable[:32]}" not in line
 
 
 @pytest.mark.asyncio

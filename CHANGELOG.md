@@ -7,7 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.5.0] - 2026-12-27
+
+### Added
+
+- Servers can share replay evidence to withhold a verified query after a wrong
+  answer and restore it after a clean replay. See the [operator setup](docs/semantic-lifecycle.md#stop-wrong-answers-in-running-servers).
+- `semantic validate --star-tree` checks class A predictions against verbose
+  Pinot plans and results with star-trees disabled.
+- The [internal experiment](docs/semantic-experiment.md) pins the legacy tools,
+  separates allowed controls from the 140 scored cases and records drafts and
+  answer checks. Regenerate plans for the new corpus.
+- Hosts can use [single_total](docs/agent-answers.md#one-total-written-by-the-host)
+  to render a complete unfiltered total for a known metric and time range.
+- `scripts/semantic_author.py` prepares offline model drafts for owner review.
+
+### Changed
+
+- Locked servers recheck table definitions on refresh and recalculate costs when
+  indexes change. Scoped views using the same client share drift verdicts.
+- Internal agent rate limits follow each principal. Audit identifiers now use
+  keyed pseudonyms. [Configure a stable audit key](docs/agent-profile.md) for
+  correlation across restarts.
+
 ### Fixed
+
 - Verified SQL preserves an explicit `CASE` result even when its value matches
   the missing-value marker of a column returned by another branch.
 

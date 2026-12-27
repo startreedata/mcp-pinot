@@ -46,6 +46,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 import uvicorn
 
 from mcp_pinot import __version__
+from mcp_pinot.agent_audit import KEY_ENV, load_audit_key
 from mcp_pinot.auth import build_auth
 from mcp_pinot.config import (
     get_logger,
@@ -190,12 +191,12 @@ class _ToolRateLimitMiddleware(Middleware):
     ) -> Any:
         principal = _rate_limit_client_id(context)
         profile = self._agent_profile
-        if profile and profile.tenancy and (caller := profile.caller()):
-            # Many subjects and tenants can use the same OAuth application.
-            principal = profile.tenancy.pseudonym(
-                json.dumps([caller.audience, caller.tenant, caller.principal])
-            )
+        caller = profile.caller() if profile else None
+        if profile and caller:
+            principal = profile.rate_key(caller)
         if not await self._limiter_for(principal).consume():
+            if profile:
+                profile.audit_rate_limited(caller, context.message.name)
             raise RateLimitError("Tool invocation rate limit exceeded")
         return await call_next(context)
 
@@ -2574,24 +2575,53 @@ def _load_semantic_models(
             from mcp_pinot.semantic.quarantine import load_selectively
 
             try:
-                return load_selectively(
-                    loaded, lock.expanduser(), pinot_client, query_request_id
+                return _with_evidence(
+                    load_selectively(
+                        loaded, lock.expanduser(), pinot_client, query_request_id
+                    )
                 )
             except LockError as exc:
                 raise SystemExit(f"Semantic model drift:\n{exc}") from exc
+        live_lock = None
         if lock is not None:
-            from mcp_pinot.semantic.locks import check_drift
+            from mcp_pinot.semantic.locks import check_for_serving
+            from mcp_pinot.semantic.quarantine import LiveLock
 
-            differences = check_drift(
-                loaded, lock.expanduser(), pinot_client, drafts=False
+            differences, entries = check_for_serving(
+                loaded, lock.expanduser(), pinot_client
             )
             if differences:
                 raise SystemExit(
                     "Semantic model drift:\n" + "\n".join(map(str, differences))
                 )
-        return SemanticService.load(loaded, pinot_client, query_request_id)
+            live_lock = LiveLock(loaded, entries, pinot_client.database)
+        service = SemanticService.load(loaded, pinot_client, query_request_id)
+        service.source.lock = live_lock
+        return _with_evidence(service)
     except ModelError as exc:
         raise SystemExit(f"None of the semantic models can be used:\n{exc}") from exc
+
+
+def _with_evidence(service: SemanticService) -> SemanticService:
+    """Hold back what a scheduled replay found wrong, if the deployment asks for it."""
+    state, usage = server_config.semantic_replay_state, server_config.semantic_usage
+    if not (state or usage):
+        return service
+    from mcp_pinot.semantic.replays import Evidence, StateError, scope_of
+    from mcp_pinot.semantic.usage import UsageLog
+
+    try:
+        if state:
+            target = server_config.semantic_replay_target
+            if not target:
+                raise StateError("MCP_SEMANTIC_REPLAY_TARGET must name its target")
+            scope = scope_of(target, pinot_client.database)
+            service.replays = Evidence(Path(state).expanduser(), scope)
+        if usage:
+            service.usage = UsageLog(Path(usage).expanduser())
+    except StateError as exc:
+        raise SystemExit(f"The semantic evidence can't be used: {exc}") from exc
+    return service
 
 
 def _serve_semantic_models(service: SemanticService | None) -> None:
@@ -2725,7 +2755,7 @@ if TYPE_CHECKING:
 def _agent_middleware(profile: "AgentProfile | None" = None) -> list[Middleware]:
     """Give the agent profile the audit, rate, concurrency and size limits of mcp."""
     return [
-        _AuditMiddleware(),
+        _AuditMiddleware(name_principal=False),
         _ToolRateLimitMiddleware(
             _RATE_LIMIT_RPS,
             _RATE_LIMIT_BURST,
@@ -2820,6 +2850,19 @@ def _start_agent_profile(
     # With OAuth, the deployment has one issuer, and a subject counts only from it.
     providers = (server_config.auth_provider or "").replace(" ", "").split("+")
     issuer = load_oauth_config().issuer if "oauth" in providers else None
+    # A tenant file has its own audit key, which names every principal.
+    audit_key = None
+    if not tenants:
+        try:
+            audit_key = load_audit_key(os.environ)
+        except ValueError as exc:
+            raise SystemExit(f"The agent profile can't start: {exc}") from exc
+        if audit_key.key_id.startswith("ephemeral-"):
+            logger.warning(
+                "No %s is set. Audit ids are keyed for this process only and can't "
+                "be matched after a restart or across replicas.",
+                KEY_ENV,
+            )
     tenancy = _load_tenancy(tenants, service, issuer) if tenants else None
     profile = AgentProfile(
         service,
@@ -2829,6 +2872,7 @@ def _start_agent_profile(
         budget=budget,
         issuer=issuer,
         tenancy=tenancy,
+        audit_key=audit_key,
     )
     logger.info(
         "Serving the agent profile with %d approved dataset(s) over %s%s",

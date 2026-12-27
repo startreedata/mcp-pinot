@@ -39,7 +39,9 @@ def test_column_types_are_the_ones_that_the_broker_reports() -> None:
     assert column["name"] == "total"
     assert column["type"] in {"LONG", "DOUBLE"}
     assert answer["provenance"]["author"] == "caller"
-    assert not {"time", "as_of"} & answer.keys()
+    # Its time is what the SQL says, and no anchor to replay.
+    assert set(answer["time"]) == {"start", "end", "zone", "text"}
+    assert "as_of" not in answer
 
 
 @pytest.mark.parametrize("types", [[], ["LONG", "STRING"]])

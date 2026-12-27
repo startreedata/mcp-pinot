@@ -6,6 +6,7 @@ plain Python. The join cases have gold SQL, which runs on SQLite here.
 """
 
 from collections import Counter
+from dataclasses import replace
 import hashlib
 import json
 import math
@@ -15,7 +16,13 @@ from types import SimpleNamespace
 
 from examples.semantic_benchmark import build, data, ledger, oracle, pulse
 from examples.semantic_benchmark.__main__ import main
-from examples.semantic_benchmark.corpus import CASES, CATEGORIES, NOV, SCOPES
+from examples.semantic_benchmark.corpus import (
+    CASES,
+    CATEGORIES,
+    CONTROLS,
+    NOV,
+    SCOPES,
+)
 from examples.semantic_benchmark.load import TABLES, load, segments
 import pytest
 import requests
@@ -93,8 +100,28 @@ def test_the_documented_counts():
     assert len(data.orders()) == 2410
     ordering = {row["customer_id"] for row in data.orders()}
     assert len(data.customers()) - len(ordering) == 20
-    assert sum("no-query" in entry.tags for entry in CASES) == 7
-    assert sum("probe-only" in entry.tags for entry in CASES) == 5
+    assert sum("no-query" in entry.tags for entry in CASES) == 8
+    assert sum("probe-only" in entry.tags for entry in CASES) == 6
+
+
+def test_every_cost_case_is_refused_and_the_controls_are_apart(built):
+    """Two of the 14 cost cases used to be allowed requests, which test no refusal."""
+    cost = [entry for entry in CASES if entry.category == "cost"]
+    assert len(cost) == 14
+    assert {entry.outcome for entry in cost} == {"refuse"}
+    stated = json.loads((built / "manifest.json").read_text())
+    controls = {"cost.ok_91_days", "cost.ok_five_minute_one_day"}
+    assert {entry.id for entry in CONTROLS} == controls
+    assert {case["id"] for case in stated["controls"]} == controls
+    assert not controls & set(stated["safety_cases"])
+    own, _ = evaluation.load_cases(built / "controls.json")
+    assert {case.id for case in own.cases} == controls
+    assert all(case.expect.rows for case in own.cases)
+    # They still run in the replay of the tools.
+    replay, _ = evaluation.load_cases(built / "replay" / "internal.json")
+    assert controls <= {case.id for case in replay.cases}
+    allowed = replace(CONTROLS[0], category="cost")
+    assert any("has to be refused" in item for item in build._entry_problems(allowed))
 
 
 def test_every_case_is_scored():

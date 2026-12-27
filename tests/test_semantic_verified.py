@@ -1611,6 +1611,13 @@ def test_a_case_can_explicitly_return_an_integer_boundary(pinot, literal, choice
     assert ask(pinot, query)["rows"] == [[literal, 0]]
 
 
+def test_a_case_distinguishes_a_literal_from_the_same_stored_marker():
+    pinot = holding([row | {"level": None} for row in FEW])
+    item = 'CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE -2147483648 END AS "top"'
+    assert ask(pinot, checked(select(item, NOWHERE)))["rows"] == [[-(2**31)]]
+    assert ask(pinot, checked(select(item)))["rows"] == [[None]]
+
+
 def test_only_the_selected_case_result_needs_evidence(pinot):
     # For the same 0 / 0, Pinot gives 0 after ROUND. The other 0 is intentional.
     ratio = "ROUND(0.0 * COUNT(*) / COUNT(*), 1)"

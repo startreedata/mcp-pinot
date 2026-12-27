@@ -228,6 +228,8 @@ class _Output:
     column: Column | None
     is_plain: bool
     evidence: Sequence[int]
+    # Each is zero only when a CASE chose a literal equal to the stored marker.
+    marker_checks: Sequence[int]
 
     def read(self, value: Any, kind: str, row: Sequence[Any]) -> Any:
         """Read a cell: a number in its unit, or nothing for a missing value."""
@@ -262,6 +264,7 @@ class _Output:
             column
             and column.marks_missing
             and as_json(column.default) in (value, number(value))
+            and all(row[place] in (1, "1") for place in self.marker_checks)
         )
 
 
@@ -639,12 +642,21 @@ class _Written:
                 # The broker writes local time without a zone. The companion LONG is
                 # the stored epoch millisecond, independent of that zone.
                 proofs.append(evidence(f"CAST({quote(column.name)} AS LONG)"))
-            outputs.append(_Output(spec, column, is_plain, proofs))
+            checks: list[int] = []
+            if column and column.marks_missing:
+                checks = [
+                    evidence(self._required(shown, item, "0"))
+                    for item in _marker_literals(shown, column)
+                ]
+            outputs.append(_Output(spec, column, is_plain, proofs, checks))
         return outputs
 
     def _required(self, shown: exp.Expr, part: exp.Expr, proof: str) -> str:
         """Only require evidence for the values used to compute this output."""
-        place = next(part.find_all(exp.Anonymous)).meta["start"]
+        if isinstance(part, exp.Literal):
+            place = part.meta["start"]
+        else:
+            place = next(part.find_all(exp.Anonymous)).meta["start"]
         while part is not shown and (parent := part.parent) is not None:
             if isinstance(parent, exp.Anonymous) and function_name(parent) in {
                 "COALESCE",
@@ -808,6 +820,22 @@ def _is_above_0(node: exp.Expr) -> bool:
     return is_call(node, "GREATEST") and any(
         isinstance(value, float) and value > 0 for value in least
     )
+
+
+def _marker_literals(node: exp.Expr, column: Column) -> Iterator[exp.Literal]:
+    """Find explicit CASE results that look like a missing value of the column."""
+    while isinstance(node, exp.Paren | exp.Cast):
+        node = node.this
+    if not isinstance(node, exp.Case):
+        return
+    results = [branch.args["true"] for branch in node.args["ifs"]]
+    results += filter(None, [node.args.get("default")])
+    for result in results:
+        item = result.find(exp.Literal)
+        if item is not None and literal_value(result) == column.default:
+            yield item
+        else:
+            yield from _marker_literals(result, column)
 
 
 def _shown_column(shown: exp.Expr) -> str:

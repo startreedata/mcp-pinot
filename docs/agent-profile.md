@@ -184,6 +184,9 @@ its own fields.
 
 ### Identity
 
+The following keying applies to `agent_audit`. The separate `mcp_audit` line keeps
+its unkeyed principal hash even in tenant mode and shares the request ID.
+
 Without a tenant file, `principal_id` is the first 16 hex digits of an unkeyed SHA-256
 of the principal. It hides the name from a casual reader only: anyone who can guess a
 name can check it. Treat these logs as identifying. With a tenant file, every principal,

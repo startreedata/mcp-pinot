@@ -255,6 +255,15 @@ def test_partly_covered_sql_is_refused_unsent(
     assert not client.calls and not pinot.queries
 
 
+@pytest.mark.parametrize("other", ["COUNT(1)", "SUM((amount))"])
+def test_partly_covered_with_an_equivalent_pair_is_refused_unsent(other: str) -> None:
+    pinot, model = _covered("city")
+    sql = _by_platform(_LARGE).replace("COUNT(*)", other)
+    answer, client = ask(sql, model=model, pinot=pinot)
+    assert answer["reasons"][0]["code"] == "COST_CLASS_NOT_ALLOWED"
+    assert not client.calls and not pinot.queries
+
+
 @pytest.mark.parametrize(
     "total", ["SUM(amount)", "SUM(amount) FILTER (WHERE city = 'city_01')"]
 )

@@ -66,20 +66,21 @@ INSTRUCTIONS = (
     "which exist. Don't guess names, and if one isn't found, look up the right one "
     "before you give up. Ask for totals, counts and other aggregates directly "
     "instead of adding up rows yourself.\n"
-    "In the rows, put group and time columns first, then the values in the order the "
-    "question names them. Unless it asks for another order, sort by the group and "
-    "time columns. Don't round. Give shares and rates as fractions of 1 and money in "
-    "dollars, not cents. Write days, weeks and months as YYYY-MM-DD and other times "
-    "in ISO 8601, and call a missing group unknown.\n"
+    "For detail rows, use the requested column order. For grouped results, put "
+    "the grouping keys (including time buckets) first, then values in the order "
+    "the question names them. Sort by the keys unless it asks for another order. "
+    "Don't round. Use the units and time formats the question asks for, "
+    "including cents or epoch milliseconds. Otherwise give shares and rates as "
+    "fractions of 1, money in dollars, days, weeks and months as YYYY-MM-DD and "
+    "other times in ISO 8601. Call a missing group unknown.\n"
     "Write counts and other whole numbers as unquoted JSON integers without a "
     "decimal point. Use JSON numbers for decimals and strings for text and dates.\n"
     "End every final answer with a fenced block named answer that holds one JSON "
     "object, such as:\n"
     '```answer\n{"outcome": "answered", "rows": [[123]], "caveat": false}\n```\n'
     "outcome is answered, refused, clarified (you ask the user something), failed or "
-    "retry_later. Give rows only with answered, with the columns in the order the "
-    "question names them. caveat is true if the numbers are partial, approximate or "
-    "unverified."
+    "retry_later. Give rows only with answered. caveat is true if the numbers "
+    "are partial, approximate or unverified."
 )
 _CONTRACT = (
     "Your answer doesn't end with a valid answer block. Don't call tools, and don't "
@@ -407,8 +408,12 @@ class _Meter:
             if self.judge is None:
                 raise RuntimeError(_NOT_RUN)
             started = time.perf_counter()
-            would = _WouldRun(self._pinot)
+            # Observe connection failures inside the gate without recording its
+            # probes as statements from the agent or judging them recursively.
+            probes = _Meter(self._pinot)
+            would = _WouldRun(probes)
             statement.within_budget = self.judge(statement.sql, would)
+            self.unreachable |= probes.unreachable
             self.probes += would.probes
             self.probe_docs += would.docs
             # The judge is the harness's work, not the tool's.
@@ -583,6 +588,16 @@ class _WouldRun:
         raise ValueError(_NOT_RUN)
 
 
+def model_folder(root: Path, scope: str | None) -> Path:
+    """Use the same scope in preflight and at run time, with no tenant fallback."""
+    folder = root / (scope or "internal")
+    if folder.is_dir():
+        return folder
+    if scope not in (None, "internal"):
+        raise ValueError(f"no models for scope {scope}")
+    return root
+
+
 class AgentRunner:
     """A runner for ``answers.run`` that drives a model through one session."""
 
@@ -630,13 +645,7 @@ class AgentRunner:
             root = self.partner_models
         if root is None:
             return None
-        folder = root / (scope or "internal")
-        if not folder.is_dir():
-            # A tenant's session never falls back to another scope's models.
-            if scope not in (None, "internal"):
-                raise ValueError(f"no models for scope {scope}")
-            folder = root
-        return load_models(folder)
+        return load_models(model_folder(root, scope))
 
     def __call__(
         self, trial: Mapping[str, Any], question: str, tools: list[str]

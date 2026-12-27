@@ -626,6 +626,19 @@ class Service:
 
 def _without(bound: Bound, stale: frozenset[str]) -> Bound:
     """Take out the stale parts, as binding does with those that don't fit."""
+    # A sensitivity ceiling can remove metrics and verified queries from a copy.
+    # Its unavailable list must not restore names absent from that copy.
+    model = bound.model
+    stale = stale.intersection(
+        f"{kind}[{name}]"
+        for kind, parts in (
+            ("dimensions", model.dimension),
+            ("measures", model.measure),
+            ("metrics", model.metric),
+            ("verified_queries", model.verified_query),
+        )
+        for name in parts
+    )
     return replace(
         bound,
         dimensions={

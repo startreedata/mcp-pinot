@@ -63,7 +63,7 @@ def read_case(path: Path) -> dict[str, dict[str, Any]]:
 
 
 def _stable(answer: Mapping[str, Any], text: str) -> tuple[dict[str, Any], str]:
-    """Blank only what differs between two calls: time taken, ids and tokens.
+    """Blank only what varies between calls: the clock, time taken, ids and tokens.
 
     The keys stay, so that one which is missing from a later answer still shows.
     """
@@ -77,6 +77,19 @@ def _stable(answer: Mapping[str, Any], text: str) -> tuple[dict[str, Any], str]:
             holder[key] = "<variable>"
     if "time_ms" in found.get("cost", {}):
         found["cost"]["time_ms"] = "<variable>"
+    # Even a closed window reports the current server clock. Only replace the
+    # labelled clock in the text, since a row or a bound can have the same value.
+    for section in (found, found.get("dataset", {})):
+        clock = section.get("time", {})
+        if now := clock.get("now"):
+            clock["now"] = "<variable>"
+            text = re.sub(
+                rf"^(Time: (?:.*; )?now:? ){re.escape(now)}(?=; |$)",
+                r"\1<variable>",
+                text,
+                count=1,
+                flags=re.MULTILINE,
+            )
     for value in changing:
         text = text.replace(value, "<variable>")
     return found, text

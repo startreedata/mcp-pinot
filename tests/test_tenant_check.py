@@ -8,7 +8,7 @@ import re
 
 from fastmcp import Client
 import pytest
-from semantic_pinot import FakePinot, events_model, serve
+from semantic_pinot import END, FakePinot, events_model, serve
 import test_agent_tenants as tenants
 from test_semantic_verified import counting
 
@@ -46,7 +46,7 @@ class Canary(Client):
         return await super().__aenter__()
 
 
-async def staged(tmp_path, monkeypatch, caplog, rows):
+async def staged(tmp_path, monkeypatch, rows, *, now):
     """One capture from a newly started server on a table with these rows."""
     world = tenants.World(tmp_path)
     for name in tenants.VALUES:
@@ -55,7 +55,9 @@ async def staged(tmp_path, monkeypatch, caplog, rows):
         world.own[name].add(tenants.definition(), own)
     world.internal = FakePinot()
     world.internal.add(tenants.definition(), rows)
-    world.service = serve(world.internal, events_model(verified_queries=[counting()]))
+    world.service = serve(
+        world.internal, events_model(verified_queries=[counting()]), now=now
+    )
     tenancy = world.tenancy()
     assert tenancy.guard.prove().state == "passed"
     mcp = tenants.agent(world, tenancy)
@@ -77,8 +79,8 @@ def server_log(caplog):
 async def test_new_rows_of_b_leave_a_unchanged(tmp_path, monkeypatch, server_log):
     original = tenants.rows()
     added = [dict(row) for row in tenants.rows("globex")]
-    before = await staged(tmp_path, monkeypatch, server_log, original)
-    after = await staged(tmp_path, monkeypatch, server_log, original + added)
+    before = await staged(tmp_path, monkeypatch, original, now=END)
+    after = await staged(tmp_path, monkeypatch, original + added, now=END + 60_000)
     log = server_log.text
     assert check.compare(before, after, log) == []
 
@@ -114,6 +116,11 @@ async def test_new_rows_of_b_leave_a_unchanged(tmp_path, monkeypatch, server_log
     untimed = json.loads(json.dumps(after))
     del untimed["a"]["query_metrics"]["answer"]["cost"]["time_ms"]
     assert failed("A's answer.cost.time_ms", untimed)
+    del untimed["a"]["describe_dataset"]["answer"]["dataset"]["time"]["now"]
+    assert failed("A's answer.dataset.time.now", untimed)
+    changed = json.loads(json.dumps(after))
+    changed["a"]["query_metrics"]["answer"]["time"]["data_through"] = "later"
+    assert failed("A's answer.time.data_through", changed)
     nameless = re.sub(r"tenant_id=\S+", "tenant_id=unbound", log)
     assert failed("tenant_id", lines=nameless)
     unnamed = re.sub(r"client_query_ids=\S+", "client_query_ids=-", log)
@@ -123,6 +130,15 @@ async def test_new_rows_of_b_leave_a_unchanged(tmp_path, monkeypatch, server_log
     reused = json.loads(json.dumps(after))
     reused["a"]["whoami"] = before["a"]["whoami"]
     assert failed("request id", reused)
+
+
+def test_the_clock_can_also_be_a_value_in_the_answer():
+    instant = "2026-11-07T19:00:00-05:00"
+    answer = {"time": {"now": instant, "end": instant}, "rows": [[instant]]}
+    text = f"Time: end {instant}; now {instant}\n| {instant} |"
+    stable, shown = check._stable(answer, text)
+    assert stable["time"]["end"] == instant and stable["rows"] == [[instant]]
+    assert shown == f"Time: end {instant}; now <variable>\n| {instant} |"
 
 
 @pytest.mark.parametrize(

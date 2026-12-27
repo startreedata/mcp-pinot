@@ -279,7 +279,11 @@ def match(model: Model, question: Sequence[Word], bound: Bound | None = None) ->
                 filler.discard(index)
                 _note_words(found, related, question, {index})
     found.filler = filler
-    found.asked = _asked(model, question, filler)
+    found.asked = _asked(
+        (q for q in model.verified_queries if usable("verified_queries", q.id)),
+        question,
+        filler,
+    )
     if has_cause(question):
         found.causes = [
             item.id
@@ -317,11 +321,11 @@ def _note_words(
 
 
 def _asked(
-    model: Model, question: Sequence[Word], filler: set[int]
+    queries: Iterable[VerifiedQuery], question: Sequence[Word], filler: set[int]
 ) -> dict[str, set[int]]:
     """Find the verified queries that ask about the same, and the words in both."""
     asked = {}
-    for query in model.verified_queries:
+    for query in queries:
         shared = _shared(question, query.question, query.id) - filler
         said = {question[at] for at in shared}
         asks = {w for w in words(query.question) if w in said or not is_filler(w)}

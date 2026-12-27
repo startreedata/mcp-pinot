@@ -191,6 +191,27 @@ def test_a_lock_that_is_replaced_during_the_check_is_read_once(setup, monkeypatc
     assert not hasattr(service.entries["other"].model, "stale")
 
 
+def test_an_unreadable_table_is_held_without_trying_a_second_snapshot(
+    setup, monkeypatch
+):
+    pinot, folder, lock = setup
+    retype(pinot, "city", "INT")
+    read = pinot.get_table_definition
+    calls = []
+
+    def unavailable_once(name):
+        calls.append(name)
+        if name == "events" and calls.count(name) == 1:
+            raise requests.ConnectionError("down")
+        return read(name)
+
+    monkeypatch.setattr(pinot, "get_table_definition", unavailable_once)
+    service = load_selectively(load_models(folder), lock, pinot)
+    assert list(service.quarantined) == ["events"]
+    assert list(service.entries) == ["other"]
+    assert calls.count("events") == 1
+
+
 def test_routing_is_compared_only_if_it_was_locked(setup):
     pinot, folder, lock = setup
     routed = copy.deepcopy(pinot.definitions["events"])
@@ -734,6 +755,30 @@ def test_stale_parts_stay_hidden_if_the_facts_cannot_be_read(tmp_path, monkeypat
         "revenue" not in item["arguments"].get("metrics", [])
         for item in found.content.get("follow_ups", [])
     )
+
+
+def test_stale_query_cannot_match_or_reappear_above_a_ceiling(tmp_path):
+    pinot = FakePinot()
+    pinot.add(events_table(), events())
+    query = saved("journeys", dimensions=["city"])
+    model = events_model(
+        columns={
+            "city": {"sensitivity": "confidential", "value_exposure": "enumerated"}
+        },
+        verified_queries=[query],
+    )
+    folder, lock = locked(tmp_path, pinot, model)
+    retype(pinot, "city", "INT")
+    service = load_selectively(load_models(folder), lock, pinot)
+    result = service.find_metrics(FindRequest(query="journeys")).content
+    assert "No metric matches" in result["verdict"]
+    entry = service.entries["events"]
+    narrowed = within(entry.model, entry.templates, "internal")
+    assert narrowed is not None and not narrowed.verified_queries
+    scoped = Service(Loaded({"events": narrowed}, {}), pinot)
+    found = scoped.describe_dataset(DescribeRequest(dataset="events")).content
+    assert "journeys" not in json.dumps(found)
+    assert scoped.session("events").bound.problem
 
 
 def test_a_narrower_view_of_a_stale_model_stays_stale(partial):

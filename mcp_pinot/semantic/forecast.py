@@ -232,7 +232,7 @@ class _Loose:
 class _Scan:
     """The aggregates that Pinot reads together, because they have the same FILTER."""
 
-    condition: str
+    condition: tuple[str, ...]
     dimensions: set[str] = field(default_factory=set)
     pairs: set[tuple[str, str]] = field(default_factory=set)
     loose: set[_Loose] = field(default_factory=set)
@@ -247,12 +247,12 @@ class _Shape:
     """What a query asks of a star-tree."""
 
     dimensions: set[str] = field(default_factory=set)
-    scans: dict[str, _Scan] = field(default_factory=dict)
+    scans: dict[tuple[str, ...], _Scan] = field(default_factory=dict)
     doubts: list[str] = field(default_factory=list)
     # The columns with nothing but range conditions, and whether they are ">=" and "<".
     ranges: dict[str, bool] = field(default_factory=dict)
 
-    def scan(self, condition: str = "") -> _Scan:
+    def scan(self, condition: tuple[str, ...] = ()) -> _Scan:
         return self.scans.setdefault(condition, _Scan(condition))
 
 
@@ -335,8 +335,6 @@ def _shape(select: exp.Select, table: Table) -> _Shape:
                 raise _Unsupported("a selected column is not grouped")
         elif item not in keys:
             found |= _add_aggregates(item, shape, table)
-    if not found:
-        raise _Unsupported("the query has no aggregate")
     if order := select.args.get("order"):
         # ORDER BY can aggregate a column that isn't in the select list.
         aliases = {item.alias.lower() for item in select.expressions if item.alias}
@@ -356,10 +354,12 @@ def _shape(select: exp.Select, table: Table) -> _Shape:
             ):
                 continue
             if key not in keys:
-                _add_aggregates(key, shape, table)
+                found |= _add_aggregates(key, shape, table)
     if having := select.args.get("having"):
         shape.doubts.append("HAVING is not answered from a star-tree")
-        _add_aggregates(having.this, shape, table)
+        found |= _add_aggregates(having.this, shape, table)
+    if not found:
+        raise _Unsupported("the query has no aggregate")
     where = select.args.get("where")
     bounds: dict[str, list[type[exp.Expr]]] = {}
     for leaf in _leaves(where.this) if where else ():
@@ -426,10 +426,16 @@ def _add_aggregate(item: exp.Expr, shape: _Shape, table: Table) -> None:
         scan = shape.scan()
     else:
         condition, item = item.expression.this.unnest(), item.this
-        # Pinot compares the FILTER clauses without their parentheses.
-        scan = shape.scan(" AND ".join(leaf.sql() for leaf in _leaves(condition)))
+        # Compare integer values on the forecast AST only, keeping quoted text intact.
+        for value in condition.find_all(exp.Literal):
+            if not value.is_string and value.name.isdigit():
+                value.set("this", value.name.lstrip("0") or "0")
+        # Keep the boundaries of the conjuncts: (a OR b) AND c differs from
+        # a OR (b AND c), even though joining their unwrapped SQL can look alike.
+        leaves = list(_leaves(condition))
+        scan = shape.scan(tuple(leaf.sql(comments=False) for leaf in leaves))
         try:
-            for leaf in _leaves(condition):
+            for leaf in leaves:
                 names, doubt = _condition(leaf, table)
                 scan.dimensions |= names
                 if doubt:
@@ -450,16 +456,20 @@ def _dimension(column: exp.Column, table: Table) -> str:
 
 
 def _add_pair(item: exp.Expr, scan: _Scan, table: Table) -> None:
-    if isinstance(item, exp.Count) and isinstance(item.this, exp.Star):
-        scan.pairs.add(("COUNT", "*"))
-        return
     function = _AGGREGATES.get(type(item))
     if isinstance(item, exp.Anonymous):
         name, arguments = call_name(item), call_arguments(item)
     else:
         name, arguments = type(item).__name__.upper(), [item.this]
-    argument = arguments[0] if arguments else None
-    if name == "COUNT" and isinstance(argument, (exp.Column, exp.Star)):
+    argument = arguments[0].unnest() if arguments and arguments[0] is not None else None
+    # Pinot counts non-null literals with the same pair as COUNT(*).
+    if name == "COUNT" and (
+        isinstance(argument, (exp.Star, exp.Literal, exp.Boolean))
+        or (isinstance(argument, exp.Neg) and isinstance(argument.this, exp.Literal))
+    ):
+        scan.pairs.add(("COUNT", "*"))
+        return
+    if name == "COUNT" and isinstance(argument, exp.Column):
         scan.loose.add(_Loose("COUNT", "*"))
         scan.doubts.append("only COUNT(*) is a star-tree pair, not COUNT(column)")
         return

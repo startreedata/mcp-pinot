@@ -156,6 +156,18 @@ def _tree(dimensions: list[str], *pairs: str) -> dict[str, Any]:
         # Pinot reads the groups on their own, even if every aggregate has a FILTER.
         f"SELECT city, {_LARGE}{_US} GROUP BY city",
         f"SELECT {_LARGE}, COUNT(*){_US}",
+        f"SELECT {_LARGE}, COUNT(1){_US}",
+        f"SELECT {_LARGE}, COUNT(('yes')){_US}",
+        f"SELECT {_LARGE}, COUNT(false){_US}",
+        f"SELECT {_LARGE}, COUNT(-1){_US}",
+        f"SELECT {_LARGE}, SUM((amount)){_US}",
+        f"SELECT city{_US} GROUP BY city ORDER BY {_LARGE} DESC LIMIT 5",
+        f"SELECT city{_US} GROUP BY city HAVING {_LARGE} > 100",
+        # Only the first FILTER can use the tree. The second OR spans two columns.
+        (
+            "SELECT SUM(amount) FILTER (WHERE (city = 'x' OR city = 'y') AND age > 2), "
+            "COUNT(*) FILTER (WHERE city = 'x' OR city = 'y' AND age > 2)" + _US
+        ),
         f"SELECT {_LARGE}, COUNT(*) FILTER (WHERE age = 3){_US}",
         # What compiled metrics write to leave out missing values.
         "SELECT SUM(amount) FILTER (WHERE amount IS NOT NULL), COUNT(*)" + _US,
@@ -329,6 +341,25 @@ def test_equal_filters_need_one_tree_however_they_are_written(same: str) -> None
     assert predict(sql, joined)["class"] == "A"
     # Another value is another FILTER, which can use a tree of its own.
     assert predict(sql.replace("'a'", "'b'", 1), split)["class"] == "A"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "kind"),
+    [
+        ("age > 3", "age > 03", "B"),
+        ("age > 3", "age > (3)", "B"),
+        ("age > 3", "age > 4", "A"),
+        ("city = '3'", "city = '03'", "A"),
+    ],
+)
+def test_filter_identity_with_literals(first: str, second: str, kind: str) -> None:
+    trees = [_tree(["city", "country", "age"], pair) for pair in _PAIRS]
+    split = _table(index={**_INDEXED, "starTreeIndexConfigs": trees})
+    sql = (
+        f"SELECT SUM(amount) FILTER (WHERE {first}), "
+        f"COUNT(*) FILTER (WHERE {second}){_US}"
+    )
+    assert predict(sql, split)["class"] == kind
 
 
 def test_one_mixed_part_makes_the_table_class_c() -> None:

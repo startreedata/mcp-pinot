@@ -65,7 +65,7 @@ from mcp_pinot.semantic.deadlines import agent_budget
 from mcp_pinot.semantic.engine import Pinot, run
 from mcp_pinot.semantic.findings import Findings
 from mcp_pinot.semantic.loader import Loaded, ModelError, load_models
-from mcp_pinot.semantic.locks import Drift, check_drift
+from mcp_pinot.semantic.locks import Drift, check_drift_with_hash
 from mcp_pinot.semantic.request import TOOLS, VerifiedRequest
 from mcp_pinot.semantic.service import QUERY, UNREACHABLE, VERIFIED, Service
 
@@ -360,10 +360,10 @@ def _client(target: str | None, connect: Connect | None) -> Pinot | None:
     return PinotClient(load_pinot_config())
 
 
-def _named(path: Path, names: Sequence[str]) -> Loaded:
+def _named(path: Path | Loaded, names: Sequence[str]) -> Loaded:
     """Load models, and keep only the named ones if there are names."""
     try:
-        loaded = load_models(path)
+        loaded = path if isinstance(path, Loaded) else load_models(path)
     except ModelError as error:
         raise Refusal(str(error)) from None
     if not names:
@@ -379,7 +379,7 @@ def _named(path: Path, names: Sequence[str]) -> Loaded:
 
 
 def drift(
-    models: Path,
+    models: Path | Loaded,
     lock: Path,
     pinot: Pinot | None,
     *,
@@ -388,7 +388,7 @@ def drift(
 ) -> dict[str, Any]:
     """Compare models with their lock, and with Pinot if there is a client."""
     loaded = _named(models, names)
-    found = check_drift(loaded, lock, pinot, drafts=not approved_only)
+    found, digest = check_drift_with_hash(loaded, lock, pinot, drafts=not approved_only)
     if names:
         # The lock still has the models that were not named.
         found = [item for item in found if not _unnamed(item, names)]
@@ -418,7 +418,7 @@ def drift(
         "models": sorted({model.id for model in loaded.models.values()}),
         "checked_models": sorted({model.id for model in covered}),
         "verified_queries": sum(len(model.verified_queries) for model in covered),
-        "lock_sha256": _sha256(lock),
+        "lock_sha256": digest,
         "checked_at": _checked_at(),
         "differences": [_drift_line(item) for item in drifted],
         "unreachable": [_drift_line(item) for item in unreached],
@@ -429,13 +429,6 @@ def drift(
             else "The tables were read from the target's controller."
         ),
     }
-
-
-def _sha256(path: Path) -> str | None:
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return None
 
 
 def _checked_at() -> str:
@@ -552,7 +545,9 @@ def replay(
 def _replay(
     models: Path, lock: Path, cases: Path, pinot: Pinot, evidence: dict[str, Any]
 ) -> tuple[str, int]:
-    checked = drift(models, lock, pinot, approved_only=True)
+    # The cases must run against the same models that passed the lock check.
+    loaded = _named(models, ())
+    checked = drift(loaded, lock, pinot, approved_only=True)
     evidence |= {
         "drift_status": checked["status"],
         "approved_models": len(checked["checked_models"]),
@@ -566,7 +561,7 @@ def _replay(
     # Only here, so that the other commands don't need the evaluation.
     from mcp_pinot.semantic.evaluation import CasesError, check, load_cases
 
-    service = Service.load(models, pinot)
+    service = Service.load(loaded, pinot)
     wanted = {
         (f"{entry.model.id}@{entry.model.version}", query.id)
         for entry in service.entries.values()

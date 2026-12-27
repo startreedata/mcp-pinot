@@ -150,9 +150,11 @@ def _preflight(
     partner_models: Path | None = None,
 ) -> None:
     """Fail before any session on a setup that every arm would be blamed for."""
+    from examples.semantic_benchmark.load import TABLES
+
     from mcp_pinot.semantic.loader import load_models
 
-    from .agent import ModelUnavailable
+    from .agent import ModelUnavailable, model_folder
 
     problems = []
     with offline():
@@ -167,9 +169,25 @@ def _preflight(
             for name in sorted({t["model"] for t in trials})
             if name.removesuffix(":latest") not in served
         ]
-        tables: set[str] = set()
-        for root in filter(None, (models, partner_models)):
-            folder = root / "internal" if (root / "internal").is_dir() else root
+        # The benchmark includes join inputs that have no semantic model.
+        tables = {
+            name
+            for name in TABLES
+            if (models.parent / "data" / f"{name}.jsonl").is_file()
+        }
+        scopes = {
+            (
+                partner_models if t.get("partner") and partner_models else models,
+                t.get("scope") or "internal",
+            )
+            for t in trials
+        }
+        for root, scope in sorted(scopes):
+            try:
+                folder = model_folder(root, scope)
+            except ValueError as error:
+                problems.append(str(error))
+                continue
             loaded = load_models(folder)
             if loaded.problems or not loaded.models:
                 problems.append(f"{folder} has no models, or some that don't load")
@@ -264,12 +282,21 @@ def _agent(
 
     Returns the runner and the line that attributes its answers.
     """
+    # Resolve each selected trial as answers.run does, before checking its setup.
+    cases = plan["cases"]
+    trials = [
+        {
+            **t,
+            "scope": t.get("scope", cases[t["case"]].get("scope")),
+            "partner": cases[t["case"]]["kind"] == "partner",
+        }
+        for t in trials
+    ]
     # Without a tenant's own client, the runner's can't stand in for a tenant.
     lacking = sum(
         bool(trial.get("requires_tenant_scope"))
-        and plan["cases"][trial["case"]].get("source") != "synthetic"
-        and (trial.get("scope") or plan["cases"][trial["case"]].get("scope"))
-        not in tenants.clients
+        and cases[trial["case"]].get("source") != "synthetic"
+        and trial["scope"] not in tenants.clients
         for trial in trials
     )
     if lacking and not args.simulated:
@@ -485,8 +512,8 @@ def main(
     two.add_argument("--temperature", type=float, default=0.0, help="with --model-api")
     two.add_argument("--model-seed", type=int, help="with --model-api")
     two.add_argument("--max-turns", type=_positive, default=20)
-    two.add_argument("--session-timeout", type=float, default=900, help="seconds")
-    two.add_argument("--request-timeout", type=float, default=300, help="seconds")
+    two.add_argument("--session-timeout", type=float, default=900.0, help="seconds")
+    two.add_argument("--request-timeout", type=float, default=300.0, help="seconds")
     two.add_argument("--skip-preflight", action="store_true")
     two.add_argument("--max-sessions", type=_positive, help="stop after this many")
     for name in ("--only-arm", "--only-case", "--only-model"):

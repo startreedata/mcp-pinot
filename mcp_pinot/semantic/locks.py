@@ -14,6 +14,7 @@ anything but table definitions.
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -209,9 +210,20 @@ def _is_lock(text: str) -> bool:
 
 def read_lock(lock: Path) -> list[dict[str, Any]]:
     """Read the entries of a lock file. Raises LockError if it isn't one."""
+    return _parse_lock(lock, _lock_bytes(lock))
+
+
+def _lock_bytes(lock: Path) -> bytes:
     try:
-        content = json.loads(lock.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError) as error:
+        return lock.read_bytes()
+    except (OSError, ValueError) as error:
+        raise LockError([f"{lock}: can't be read: {error}"]) from None
+
+
+def _parse_lock(lock: Path, data: bytes) -> list[dict[str, Any]]:
+    try:
+        content = json.loads(data.decode("utf-8-sig"))
+    except ValueError as error:
         raise LockError([f"{lock}: can't be read: {error}"]) from None
     if not isinstance(content, dict) or content.get("format") != FORMAT:
         raise LockError([f"{lock}: is not a lock file of the format {FORMAT}"])
@@ -253,16 +265,26 @@ def check_drift(
     only approved models count, as for a server. Nothing is raised for what a lock,
     a model or Pinot can be wrong about: that is a drift, too.
     """
+    return check_drift_with_hash(path, lock, pinot, drafts=drafts)[0]
+
+
+def check_drift_with_hash(
+    path: Path | Loaded, lock: Path, pinot: Pinot | None, *, drafts: bool = True
+) -> tuple[list[Drift], str | None]:
+    """Return the drift and the SHA-256 of the exact lock bytes compared, if read."""
+    digest = None
     try:
-        entries = read_lock(lock)
+        data = _lock_bytes(lock)
+        digest = hashlib.sha256(data).hexdigest()
+        entries = _parse_lock(lock, data)
     except LockError as error:
-        return [Drift("lock", line) for line in error.problems]
+        return [Drift("lock", line) for line in error.problems], digest
     try:
         loaded = path if isinstance(path, Loaded) else load_models(path)
     except ModelError as error:
-        return [Drift("models", line) for line in error.problems]
+        return [Drift("models", line) for line in error.problems], digest
     definition = _definitions(pinot) if pinot is not None else None
-    return _compare(loaded, entries, definition, drafts)
+    return _compare(loaded, entries, definition, drafts), digest
 
 
 def _compare(
@@ -406,15 +428,19 @@ def _drift(
 def _definitions(pinot: Pinot) -> Callable[[str], dict[str, Any] | None]:
     """Read each table's definition once, and say why one can't be read."""
     read: dict[str, dict[str, Any] | None] = {}
+    failures: dict[str, str] = {}
 
     def definition(name: str) -> dict[str, Any] | None:
-        if name not in read:
+        if name not in read and name not in failures:
             if not pinot.is_table_visible(name):
-                raise LockError([f"the table filter leaves out {name}"])
-            try:
-                read[name] = pinot.get_table_definition(name)
-            except UNREACHABLE as error:
-                raise LockError([trouble(error)]) from None
+                failures[name] = f"the table filter leaves out {name}"
+            else:
+                try:
+                    read[name] = pinot.get_table_definition(name)
+                except UNREACHABLE as error:
+                    failures[name] = trouble(error)
+        if name in failures:
+            raise LockError([failures[name]])
         return read[name]
 
     return definition

@@ -206,9 +206,10 @@ overwrites a file and writes it readable by its owner only. The files hold the
 canaries' answers, so keep them with the other evidence.
 
 `compare` passes only if canary A's six answers have the same keys and values,
-apart from the values of `cost.time_ms`, `provenance.request_id` and `as_of`
-tokens, canary B's rows changed, and every captured call has one `agent_audit`
-line with a passed proof, `predicate_bound` and `rls_confirmed` equal to
+apart from the server clock (`time.now` or `dataset.time.now`), `cost.time_ms`,
+`provenance.request_id` and `as_of` tokens. The time window and data coverage
+must still match. Canary B's rows must change, and every captured call must have
+one `agent_audit` line with a passed proof, `predicate_bound` and `rls_confirmed` equal to
 `statements`, one `client_query_ids` value per statement, and no refusal or
 missing RLS. Request ids and client query ids must not repeat across the two
 captures. A and B must have different, non-empty `tenant_id` pseudonyms.

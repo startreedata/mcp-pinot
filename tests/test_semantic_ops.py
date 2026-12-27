@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -233,6 +234,23 @@ def test_drift_with_a_target_reads_the_tables(
     assert "columns.amount.type: was LONG, is now DOUBLE" in texts
     # Only table definitions are read for drift, never rows.
     assert not pinot.queries
+
+
+def test_drift_reports_the_hash_of_the_lock_it_compared(
+    monkeypatch: pytest.MonkeyPatch, models: Path, lock: Path, pinot: FakePinot
+) -> None:
+    original = b"\xef\xbb\xbf" + lock.read_bytes()
+    lock.write_bytes(original)
+    read = pinot.get_table_definition
+
+    def replace_lock(name):
+        lock.write_bytes(original + b"\n")
+        return read(name)
+
+    monkeypatch.setattr(pinot, "get_table_definition", replace_lock)
+    report = semantic_ops.drift(models, lock, pinot)
+    assert report["status"] == "no_drift"
+    assert report["lock_sha256"] == hashlib.sha256(original).hexdigest()
 
 
 def test_drift_that_cannot_reach_pinot_is_inconclusive_and_masked(
@@ -1058,6 +1076,31 @@ def edit_case(cases: Path, *more: dict[str, Any], **arguments: Any) -> None:
     content["cases"][0]["arguments"] |= arguments
     content["cases"] += more
     cases.write_text(json.dumps(content), encoding="utf-8")
+
+
+def test_replay_uses_the_same_models_that_were_checked_for_drift(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    pinot: FakePinot,
+) -> None:
+    verified_target(monkeypatch, tmp_path, models, pinot, queries=(QUERY_ID, "second"))
+    read = pinot.get_table_definition
+
+    def replace_model(name):
+        file = models / "events.json"
+        model = json.loads(file.read_text(encoding="utf-8"))
+        model["verified_queries"] = model["verified_queries"][:1]
+        file.write_text(json.dumps(model), encoding="utf-8")
+        return read(name)
+
+    monkeypatch.setattr(pinot, "get_table_definition", replace_model)
+    code, report = run_replay(capsys, tmp_path, pinot)
+    assert (code, report["status"]) == (FOUND, "incomplete_coverage")
+    assert report["approved_verified_queries"] == 2
+    assert report["covered_verified_queries"] == 0
+    assert not pinot.queries
 
 
 def test_replay_takes_the_table_as_the_name_of_a_dataset(

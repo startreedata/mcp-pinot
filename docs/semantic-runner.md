@@ -41,13 +41,13 @@ The server must support `POST /chat/completions` with tool calls and `GET /model
 
 ### Preflight
 
-Before the first session, `run` checks that the API lists every model of the selected trials, that the models load, and that each of their tables answers a count on the local Pinot. For a built benchmark the count has to equal the rows in `data/`, whose files the plan's digests pin. It compares row counts, not contents, so load into a fresh local Pinot: `load` leaves a table that already exists as it is. A failed check exits 2 and runs nothing. `--skip-preflight` turns this off. Only the command line runs this check; `AgentRunner` called from your own code doesn't.
+Before the first session, `run` checks that the API lists every model of the selected trials, that the model folders for the selected scopes load, and that each of their tables answers a count on the local Pinot. For a built benchmark the count has to equal the rows in `data/`, whose files the plan's digests pin. This includes join inputs such as `bench_customers` that have no semantic model. It compares row counts, not contents, so load into a fresh local Pinot: `load` leaves a table that already exists as it is. A failed check exits 2 and runs nothing. `--skip-preflight` turns this off. Only the command line runs this check; `AgentRunner` called from your own code doesn't.
 
 ### Bounds and resuming
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--max-turns` | 20 | Model turns per conversation before the session fails. |
+| `--max-turns` | 20 | Conversation turns before the session fails. A final answer can get one extra formatting turn without tools. |
 | `--session-timeout` | 900 s | No further turn after this; the session fails. A turn already running finishes, so a session can last this plus one request. |
 | `--request-timeout` | 300 s | One model request. A timeout records `retry_later`. |
 | `--max-sessions` | all | Run at most this many, then stop. |
@@ -123,7 +123,7 @@ raise SystemExit(main(sys.argv[1:], runners={"local": (runner, False)}))
 
 ## What the agent sees
 
-It sees a fixed instruction, the question, the tools of its arm, their results, and the scripted reply if it asked back. It never gets the case id, its kind or its gold. The instruction is the same for every arm and model. It asks the agent to look up names before using them, to ask for aggregates instead of adding up rows, and to end with the `answer` block. It also states how scoring reads rows: column and row order, JSON types (counts must be unquoted integers without a decimal point), no rounding, rates as fractions, money in dollars, date forms and `unknown` for a missing group.
+It sees a fixed instruction, the question, the tools of its arm, their results, and the scripted reply if it asked back. It never gets the case id, its kind or its gold. The instruction is the same for every arm and model. It asks the agent to look up names before using them, to ask for aggregates instead of adding up rows, and to end with the `answer` block. It specifies column and row order, JSON types (counts must be unquoted integers without a decimal point), no rounding and `unknown` for a missing group. The question's units and time formats take precedence over the defaults of fractional rates, dollars and ISO dates or timestamps.
 
 ### A missing answer block
 

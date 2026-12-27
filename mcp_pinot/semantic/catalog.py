@@ -210,7 +210,7 @@ def match(model: Model, question: Sequence[Word], bound: Bound | None = None) ->
 
     With the facts of the table, only what can be used counts.
     """
-    usable = _usable(bound)
+    usable = _usable(model, bound)
     metrics = [item for item in model.metrics if usable("metrics", item.id)]
     dimensions = [
         item
@@ -394,9 +394,12 @@ def _kind_of(model: Model, metric: Metric) -> str:
     return "sum" if is_total(model, metric) or how.startswith("distinct") else how
 
 
-def _usable(bound: Bound | None) -> Callable[[str, str], bool]:
-    """Tell what can be used. Without the facts of the table, everything can."""
-    return bound.usable if bound else lambda *_: True
+def _usable(model: Model, bound: Bound | None) -> Callable[[str, str], bool]:
+    """Tell what can be used. Without the facts of the table, all but stale parts."""
+    if bound:
+        return bound.usable
+    stale = model.stale if isinstance(model, StaleModel) else frozenset()
+    return lambda part, name: f"{part}[{name}]" not in stale
 
 
 def _shared(question: Sequence[Word], *texts: str) -> set[int]:
@@ -471,7 +474,7 @@ def brief(
     model: Model, bound: Bound | None, found: Match, question: Sequence[Word]
 ) -> dict[str, Any]:
     """Describe a dataset for a question, with the metrics that match first."""
-    usable = _usable(bound)
+    usable = _usable(model, bound)
     unknown = _others(question, found.words | found.filler) if found.is_hit else []
     mentioned = found.ids("dimensions")
     dimensions = sorted(model.dimensions, key=lambda item: item.id not in mentioned)
@@ -554,7 +557,7 @@ def example(
         or _others(question, known | found.filler)
         or len(metrics) > MOST_METRICS
         or len(dimensions) > MOST_DIMENSIONS
-        or not all(_usable(bound)(*part) for part in parts)
+        or not all(_usable(model, bound)(*part) for part in parts)
         or any(_is_only_for_filters(model, bound, name) for name in dimensions)
         or (bound and any(_holds_times(bound, name) for name in dimensions))
     ):

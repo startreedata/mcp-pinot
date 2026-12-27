@@ -1503,11 +1503,11 @@ def _capacity(
         model = models[dataset]
         assert model.dataset.time  # noqa: S101 - the proof window needs one.
         key = content.get(dataset, model.dataset.time.column)
+        # The model has checked its own column. Only an override is restricted.
+        named = dataset in content
         if (
-            not isinstance(key, str)
-            or not _COLUMN.fullmatch(key)
-            or key == column.column
-        ):
+            named and not (isinstance(key, str) and _COLUMN.fullmatch(key))
+        ) or key == column.column:
             raise TenantError(
                 f"proof.group_by.{dataset}: name a column, not the tenant column, "
                 "with two or more values in the canary's rows."

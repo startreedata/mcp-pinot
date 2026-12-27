@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 from examples.semantic_benchmark.build import corpus_sha
@@ -30,6 +31,7 @@ from examples.semantic_experiment.agent import (
 )
 from examples.semantic_experiment.artifacts import benchmark_inputs
 import httpx
+import httpx2
 import pytest
 import requests
 from semantic_pinot import events_model, events_pinot, events_table
@@ -751,9 +753,21 @@ def test_another_model_or_a_broken_setup_is_not_the_agents_answer(
     assert answers.read_grade(reply.text).outcome == "retry_later"
 
 
-def test_a_session_that_cannot_reach_pinot_runs_again(models):
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (requests.ConnectionError, "retry_later"),
+        (httpx.ConnectError, "retry_later"),
+        (httpx.ConnectTimeout, "retry_later"),
+        (httpx2.ConnectError, "retry_later"),
+        (httpx2.ConnectTimeout, "retry_later"),
+        (httpx.ReadTimeout, "failed"),
+        (httpx2.ReadTimeout, "failed"),
+    ],
+)
+def test_a_session_that_cannot_reach_pinot_runs_again(models, error, outcome):
     def refuse(sql, payload):
-        raise requests.ConnectionError("down")
+        raise error("down")
 
     pinot = events_pinot()
     pinot.tamper = refuse
@@ -761,7 +775,7 @@ def test_a_session_that_cannot_reach_pinot_runs_again(models):
 
     reply = AgentRunner(model, pinot, models)(trial("C"), QUESTION, [])
 
-    assert answers.read_grade(reply.text).outcome == "retry_later"
+    assert answers.read_grade(reply.text).outcome == outcome
 
 
 def test_a_session_is_bounded_in_time(models):
@@ -772,6 +786,49 @@ def test_a_session_is_bounded_in_time(models):
     )
 
     assert answers.read_grade(reply.text).outcome == "failed"
+    assert not model.seen
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        [("late", Turn("It is 7."))],
+        [("late", call("query_metrics", **COUNT))],
+        [("on time", Turn("It is 7.")), ("late", Turn(block("refused")))],
+        [("on time", Turn("It is 7.")), ("late", ValueError("no JSON mode"))],
+    ],
+)
+def test_nothing_is_sent_after_the_session_ran_out_of_time(models, monkeypatch, turns):
+    now = [0.0]
+    clock = SimpleNamespace(perf_counter=lambda: now[0])
+    monkeypatch.setattr("examples.semantic_experiment.agent.time", clock)
+
+    def play(when, turn):
+        def take(_messages):
+            now[0] += 10 if when == "late" else 0
+            if isinstance(turn, Exception):
+                raise turn
+            return turn
+
+        return take
+
+    model = JsonScripted(*(play(*item) for item in turns))
+    pinot = events_pinot()
+
+    reply = AgentRunner(model, pinot, models, session_seconds=5)(
+        trial("C"), QUESTION, []
+    )
+
+    assert answers.read_grade(reply.text).outcome == "failed"
+    assert len(model.seen) == len(turns)
+    assert reply.audit.main_requests == 0
+
+
+def test_the_reminder_does_not_start_after_the_session_ran_out_of_time(models):
+    model = JsonScripted()
+    runner = AgentRunner(model, events_pinot(), models)
+
+    assert runner._remind("model", [], lambda: True) is None
     assert not model.seen
 
 

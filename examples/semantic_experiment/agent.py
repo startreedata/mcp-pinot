@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 from fastmcp import Client, FastMCP
 from fastmcp.tools import Tool
 import httpx
+import httpx2
 import requests
 
 from mcp_pinot import server
@@ -105,6 +106,15 @@ _STATEMENTS = frozenset(
 )
 _NOT_RUN = "The query could not be run in this environment."
 _MOST_RESULT = 100_000
+# Failures to connect, so no SQL was sent. A read timeout isn't one of them.
+_NOT_CONNECTED = (
+    ConnectionError,
+    requests.ConnectionError,
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+)
 
 
 class ModelUnavailable(Exception):
@@ -422,7 +432,7 @@ def _disconnected(error: BaseException | None) -> bool:
     for _ in range(10):
         if error is None:
             break
-        if isinstance(error, ConnectionError | requests.ConnectionError):
+        if isinstance(error, _NOT_CONNECTED):
             return True
         error = error.__cause__ or error.__context__
     return False
@@ -683,6 +693,12 @@ class AgentRunner:
             {"role": "user", "content": question},
         ]
 
+        def expired() -> bool:
+            limit = self.session_seconds
+            return limit is not None and time.perf_counter() - started > limit
+
+        late = _final("failed", "the session ran out of time")
+
         async def formatted(text: str) -> str:
             """Ask once for a missing answer block, without tools, and keep the rest."""
             nonlocal turns
@@ -694,11 +710,15 @@ class AgentRunner:
                 return bare
             turns += 1
             try:
-                block = await asyncio.to_thread(self._remind, trial["model"], messages)
+                block = await asyncio.to_thread(
+                    self._remind, trial["model"], messages, expired
+                )
             except ModelUnavailable as error:
                 return _final("retry_later", f"model unavailable: {error}")
             except ValueError:
-                return text[-_MOST_TEXT:]
+                block = None
+            if expired():
+                return late
             grade = read_grade(block or "")
             if grade is None or _contradicts(text, grade):
                 return text[-_MOST_TEXT:]
@@ -710,11 +730,8 @@ class AgentRunner:
         async def converse() -> str:
             nonlocal turns
             for _ in range(self.max_turns):
-                if (
-                    self.session_seconds is not None
-                    and time.perf_counter() - started > self.session_seconds
-                ):
-                    return _final("failed", "the session ran out of time")
+                if expired():
+                    return late
                 turns += 1
                 try:
                     turn = await asyncio.to_thread(
@@ -726,6 +743,8 @@ class AgentRunner:
                     return _final("failed", f"unreadable model turn: {error}")
                 message: dict[str, Any] = {"role": "assistant", "content": turn.text}
                 messages.append(message)
+                if expired():
+                    return late
                 if not turn.calls:
                     return await formatted(turn.text)
                 message["tool_calls"] = [
@@ -740,6 +759,8 @@ class AgentRunner:
                     for call in turn.calls
                 ]
                 for call in turn.calls:
+                    if expired():
+                        return late
                     record = await self._call(route, call, meter)
                     calls.append(record)
                     messages.append(
@@ -838,12 +859,19 @@ class AgentRunner:
         record["statements"] = [asdict(s) for s in meter.statements[before:]]
         return record
 
-    def _remind(self, model: str, messages: list[dict[str, Any]]) -> str | None:
+    def _remind(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        expired: Callable[[], bool],
+    ) -> str | None:
         """Take the one tool-free turn that asks for the answer block.
 
         It uses the model's JSON mode if it has one, and a plain turn if that is
         refused. The request that was answered and the raw reply join the messages.
         """
+        if expired():
+            return None
         turn = None
         complete_json = getattr(self.model, "complete_json", None)
         if complete_json is not None:
@@ -854,6 +882,8 @@ class AgentRunner:
                 turn = None
         json_mode = turn is not None
         if turn is None:
+            if expired():
+                return None
             asked = {"role": "user", "content": REMINDER}
             turn = self.model.complete(model, [*messages, asked], [])
         messages += [asked, {"role": "assistant", "content": turn.text}]

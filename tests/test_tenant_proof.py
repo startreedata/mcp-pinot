@@ -1,5 +1,6 @@
 """Checks of local version evidence and the broker's native response contract."""
 
+from dataclasses import replace
 import json
 import time
 
@@ -190,6 +191,18 @@ def test_capacity_is_checked_again_on_renewal(tmp_path):
     world.own["acme"].lowers_limit_to = 1000
     assert tenancy.guard.prove().state == "failed"
     assert not tenancy.guard.serving("globex")
+
+
+def test_a_default_group_column_needs_no_plain_name(tmp_path):
+    world = World(tmp_path)
+    entry = world.service.entries["events"]
+    dataset = entry.model.dataset
+    time = dataset.time.model_copy(update={"column": "event-time"})
+    model = entry.model.model_copy(
+        update={"dataset": dataset.model_copy(update={"time": time})}
+    )
+    world.service.entries["events"] = replace(entry, model=model)
+    assert world.tenancy().capacity["events"] == proof.Capacity(1000, "event-time")
 
 
 def test_the_group_column_can_be_named(tmp_path):

@@ -715,6 +715,27 @@ def test_stale_parts_are_listed_and_sql_is_closed(partial):
     assert pinot.queries == []
 
 
+def test_stale_parts_stay_hidden_if_the_facts_cannot_be_read(tmp_path, monkeypatch):
+    pinot = FakePinot()
+    pinot.add(events_table(), events())
+    folder, lock = locked(tmp_path, pinot, events_model())
+    retype(pinot, "amount", "INT")
+    service = load_selectively(load_models(folder), lock, pinot)
+
+    def fail(name):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(pinot, "get_table_definition", fail)
+    found = service.find_metrics(FindRequest(query="revenue"))
+    [dataset] = found.content["datasets"]
+    assert "revenue" not in {item["id"] for item in dataset["metrics"]}
+    assert "event_count" in {item["id"] for item in dataset["metrics"]}
+    assert all(
+        "revenue" not in item["arguments"].get("metrics", [])
+        for item in found.content.get("follow_ups", [])
+    )
+
+
 def test_a_narrower_view_of_a_stale_model_stays_stale(partial):
     pinot, _, service = partial
     entry = service.entries["events"]
@@ -803,15 +824,23 @@ def test_tenants_get_no_dataset_with_a_changed_table(partial, monkeypatch):
 @pytest.mark.parametrize(
     "condition",
     [
-        'COUNT(*) AS "seconds" FROM "events" WHERE {{time_range}} '
-        'AND {{default_filters}} AND "seconds" > 5',
-        'COUNT(*) FILTER (WHERE "seconds" > 5) AS "seconds" FROM "events" '
-        "WHERE {{time_range}} AND {{default_filters}}",
-        'COUNT(*) AS "seconds" FROM "events" WHERE {{time_range}} '
-        'AND {{default_filters}} GROUP BY "country" ORDER BY MAX("seconds")',
-        'COUNT(*) AS "seconds" FROM "events" WHERE {{time_range}} '
-        'AND {{default_filters}} GROUP BY "country" HAVING MAX("seconds") > 5 '
-        'ORDER BY "seconds"',
+        (
+            'COUNT(*) AS "seconds" FROM "events" WHERE {{time_range}} '
+            + 'AND {{default_filters}} AND "seconds" > 5'
+        ),
+        (
+            'COUNT(*) FILTER (WHERE "seconds" > 5) AS "seconds" FROM "events" '
+            + "WHERE {{time_range}} AND {{default_filters}}"
+        ),
+        (
+            'COUNT(*) AS "seconds" FROM "events" WHERE {{time_range}} '
+            + 'AND {{default_filters}} GROUP BY "country" ORDER BY MAX("seconds")'
+        ),
+        (
+            'COUNT(*) AS "seconds" FROM "events" WHERE {{time_range}} '
+            + 'AND {{default_filters}} GROUP BY "country" HAVING MAX("seconds") > 5 '
+            + 'ORDER BY "seconds"'
+        ),
     ],
     ids=["where", "filter", "order", "having"],
 )

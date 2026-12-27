@@ -1611,6 +1611,114 @@ def test_a_case_can_explicitly_return_an_integer_boundary(pinot, literal, choice
     assert ask(pinot, query)["rows"] == [[literal, 0]]
 
 
+@pytest.mark.parametrize(
+    "choice",
+    [
+        'CASE WHEN COUNT(*) = 0 THEN -2147483648 ELSE MAX("level") END',
+        'CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE -2147483648 END',
+        'CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE CAST(-2147483648.5 AS INT) END',
+        'COALESCE(CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE -2147483648 END, 0)',
+        'FLOOR(CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE -2147483647.5 END)',
+        'CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE FLOOR(-2147483647.5) END',
+        'CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE COALESCE(-2147483648, 0) END',
+        'CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE {{x}} END',
+    ],
+)
+def test_a_case_distinguishes_a_literal_from_the_same_stored_marker(choice):
+    pinot = holding([row | {"level": None} for row in FEW])
+    params = [{"name": "x", "type": "integer", "minimum": -(2**31), "maximum": 0}]
+    values = {"x": -(2**31)} if "{{x}}" in choice else {}
+    for rule, expected in [(NOWHERE, -(2**31)), ("", None)]:
+        sql = select(f'{choice} AS "top"', rule)
+        query = checked(sql, parameters=params if values else [])
+        assert ask(pinot, query, parameters=values)["rows"] == [[expected]]
+
+
+@pytest.mark.parametrize("literal", ["'null'", " CAST('null' AS STRING)"])
+def test_nested_case_tests_are_not_sources_of_the_result(literal):
+    rows = [
+        {"ts": FIRST + i, "country": country, "is_bot": False}
+        for i, country in enumerate(["US", "CA", "DE"])
+    ]
+    pinot = holding([*rows, {"ts": LAST}])
+    items = f"""CASE WHEN "country" = 'US' THEN "level"
+                     ELSE CASE WHEN "country" = 'CA' THEN 0 ELSE -2147483648 END
+                END AS "top",
+                "country",
+                CASE WHEN "country" = 'US' THEN{literal} ELSE "city" END AS "place" """
+    query = checked(select(items, 'ORDER BY "country"'))
+    assert ask(pinot, query)["rows"] == [
+        [0, "CA", None],
+        [-(2**31), "DE", None],
+        [None, "US", "null"],
+    ]
+
+
+def test_distinct_does_not_split_equal_case_literals():
+    items = """DISTINCT CASE "country" WHEN 'US' THEN -2147483648
+                 WHEN 'GB' THEN -2147483648 ELSE "level" END AS "top" """
+    query = checked(select(items, """AND "country" IN ('US', 'GB') ORDER BY "top" """))
+    assert ask(holding(FEW), query)["rows"] == [[-(2**31)]]
+
+
+@pytest.mark.parametrize("value", ["CAST(0 AS INT)", "{{x}}"])
+def test_distinct_keeps_equal_results_from_a_case_and_a_column_together(value):
+    pinot = holding([row | {"level": 0} for row in FEW])
+    choice = f"""CASE WHEN "country" = 'US' THEN {value} ELSE "level" END"""
+    where = """AND "country" IN ('US', 'GB') ORDER BY "top" """
+    sql = select(f'DISTINCT {choice} AS "top"', where)
+    params = [{"name": "x"} | UP_TO_9] if value == "{{x}}" else []
+    given = {"x": 0} if params else {}
+    assert ask(pinot, checked(sql, parameters=params), parameters=given)["rows"] == [
+        [0]
+    ]
+
+
+def test_a_case_argument_only_counts_if_it_supplies_the_marker():
+    rows = [
+        {"ts": FIRST + i, "country": country, "is_bot": False}
+        for i, country in enumerate(["US", "CA"])
+    ]
+    pinot = holding([*rows, {"ts": LAST}])
+    choice = """CASE WHEN "country" = 'US' THEN -2147483648 ELSE "level" END"""
+    items = f"""MAX({choice}) AS "top",
+                MAX({choice}) FILTER (WHERE "country" = 'CA') AS "stored",
+                MAX({choice}) FILTER (WHERE "country" = 'DE') AS "empty" """
+    assert ask(pinot, checked(select(items)))["rows"] == [[-(2**31), None, None]]
+    other = choice.replace("-2147483648", "1")
+    choices = f"""LEAST(3, {choice}) AS "low", LEAST({other}, "level") AS "other",
+                  GREATEST({choice}, -2147483648) AS "high" """
+    query = checked(select(choices, 'ORDER BY "country"'))
+    assert ask(pinot, query)["rows"] == [
+        [None, None, None],
+        [-(2**31), None, -(2**31)],
+    ]
+
+
+def test_a_grouped_case_keeps_one_row_per_key():
+    rows = [
+        {"ts": FIRST + i, "country": country, "is_bot": False}
+        for i, country in enumerate(["CA", "US", "GB"])
+    ]
+    item = """CASE WHEN "country" = 'US' THEN -2147483648 ELSE "level" END AS "top" """
+    query = checked(select(f"{item}, {COUNT}", "GROUP BY 1 ORDER BY 1"))
+    assert ask(holding([*rows, {"ts": LAST}]), query)["rows"] == [[-(2**31), 3]]
+
+
+@pytest.mark.parametrize("bad", [None, 2, "bad", "1.0", False])
+def test_a_case_needs_a_valid_marker_check(bad):
+    def corrupt(sql, payload):
+        if ' AS "top"' in sql and not sql.startswith("EXPLAIN"):
+            payload["resultTable"]["rows"][0][-1] = bad
+
+    pinot = holding([row | {"level": None} for row in FEW])
+    pinot.tamper = corrupt
+    item = 'CASE WHEN COUNT(*) > 0 THEN MAX("level") ELSE -2147483648 END AS "top"'
+    result = ask(pinot, checked(select(item)))
+    assert result["incomplete"]["code"] == "UNVERIFIABLE_RESPONSE"
+    assert "rows" not in result
+
+
 def test_only_the_selected_case_result_needs_evidence(pinot):
     # For the same 0 / 0, Pinot gives 0 after ROUND. The other 0 is intentional.
     ratio = "ROUND(0.0 * COUNT(*) / COUNT(*), 1)"

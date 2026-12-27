@@ -65,17 +65,18 @@ from .windows import describe
 type Given = Mapping[str, tuple[int, ParameterValue]]
 
 # These return one of the stored values, which may be the default.
-_ONE_OF_THEM = KEEPS_LEAST | {
-    "MIN",
-    "MAX",
-    "MINLONG",
-    "MAXLONG",
-    "MODE",
-    "FIRSTWITHTIME",
-    "LASTWITHTIME",
-    "GREATEST",
-    "LEAST",
-}
+_EXTREMA = {"MIN", "MAX", "MINLONG", "MAXLONG"}
+_ONE_OF_THEM = (
+    KEEPS_LEAST
+    | _EXTREMA
+    | {
+        "MODE",
+        "FIRSTWITHTIME",
+        "LASTWITHTIME",
+        "GREATEST",
+        "LEAST",
+    }
+)
 _ESTIMATES = re.compile(
     r"HLL|SKETCH|SMART|TDIGEST|KLL|(COUNT|RAW)ULL|PERCENTILE(RAW)?EST"
 )
@@ -228,11 +229,15 @@ class _Output:
     column: Column | None
     is_plain: bool
     evidence: Sequence[int]
-    # Each is zero only when a CASE chose a literal equal to the stored marker.
-    marker_checks: Sequence[int]
+    # Zero when a CASE chose an explicit result that can equal the stored marker.
+    marker_check: int | None
 
     def read(self, value: Any, kind: str, row: Sequence[Any]) -> Any:
         """Read a cell: a number in its unit, or nothing for a missing value."""
+        if self.marker_check is not None:
+            flag = row[self.marker_check]
+            if isinstance(flag, bool) or flag not in (0, 1, "0", "1"):
+                raise CheckFailedError(UNREADABLE)
         if value is None or self._is_missing(value, kind, row):
             return None
         is_number = kind in NUMBERS or (
@@ -264,7 +269,7 @@ class _Output:
             column
             and column.marks_missing
             and as_json(column.default) in (value, number(value))
-            and all(row[place] in (1, "1") for place in self.marker_checks)
+            and (self.marker_check is None or row[self.marker_check] in (1, "1"))
         )
 
 
@@ -642,21 +647,50 @@ class _Written:
                 # The broker writes local time without a zone. The companion LONG is
                 # the stored epoch millisecond, independent of that zone.
                 proofs.append(evidence(f"CAST({quote(column.name)} AS LONG)"))
-            checks: list[int] = []
-            if column and column.marks_missing:
-                checks = [
-                    evidence(self._required(shown, item, "0"))
-                    for item in _marker_literals(shown, column)
-                ]
-            outputs.append(_Output(spec, column, is_plain, proofs, checks))
+            check = None
+            if (
+                column
+                and column.marks_missing
+                and (sql := self._marker_check(item, column))
+            ):
+                check = evidence(sql)
+            outputs.append(_Output(spec, column, is_plain, proofs, check))
         return outputs
 
-    def _required(self, shown: exp.Expr, part: exp.Expr, proof: str) -> str:
+    def _marker_check(self, item: exp.Expr, column: Column) -> str:
+        """Tell stored markers from explicit CASE results in a single extra column."""
+        if column.default is None or column.type in {"FLOAT", "DOUBLE"}:
+            # Non-finite numbers don't have a JSON numeric result.
+            return ""
+        shown = item.unalias().unnest()
+        marker = literal(column.default, column.type)
+        checks = []
+        for case, places in _explicit_choices(shown):
+            choice = self.template.choice_sql(case, places)
+            proof = f"CASE WHEN ({choice}) = 1 THEN 0 ELSE 1 END"
+            if check := self._required(shown, case, proof, marker):
+                checks.append(check)
+        if not checks:
+            return ""
+        # Separate flags for equal branches would split a DISTINCT result.
+        sql = checks[0] if len(checks) == 1 else f"LEAST({', '.join(checks)})"
+        select = self.template.select
+        if select.args.get("distinct"):
+            # Equal ordinary values must stay equal before DISTINCT and LIMIT,
+            # even when one came from a parameter or a cast.
+            value = self.template.distinct_value(item)
+            sql = f"CASE WHEN ({value}) = {marker} THEN {sql} ELSE 1 END"
+        if select.args.get("group") and not any(map(_is_aggregate, shown.walk())):
+            # A group key can be the entire CASE. Its test needn't be a key.
+            sql = f"MIN({sql})"
+        return sql
+
+    def _required(
+        self, shown: exp.Expr, part: exp.Expr, proof: str, marker: str | None = None
+    ) -> str:
         """Only require evidence for the values used to compute this output."""
-        if isinstance(part, exp.Literal):
-            place = part.meta["start"]
-        else:
-            place = next(part.find_all(exp.Anonymous)).meta["start"]
+        # Any token in this result locates it within each enclosing CASE.
+        place = next(p.meta["start"] for p in part.walk() if "start" in p.meta)
         while part is not shown and (parent := part.parent) is not None:
             if isinstance(parent, exp.Anonymous) and function_name(parent) in {
                 "COALESCE",
@@ -665,13 +699,25 @@ class _Written:
                 proof = self.template.when_selected(parent, part, proof)
                 if not proof:
                     return ""
+            elif (
+                marker is not None
+                and isinstance(parent, exp.Anonymous)
+                and function_name(parent) in _EXTREMA | {"LEAST", "GREATEST"}
+            ):
+                # A different argument or row can win. Only a selected explicit
+                # marker among the contributing values can explain this result.
+                value = self.template.argument_sql(parent, part.index or 0)
+                proof = f"CASE WHEN ({value}) = {marker} THEN {proof} ELSE 1 END"
+                if function_name(parent) in _EXTREMA:
+                    where = self.template.call_sql(parent)[1]
+                    proof = f"CASE WHEN MIN({proof}){where} = 0 THEN 0 ELSE 1 END"
             elif isinstance(parent, exp.Case | exp.If) and part.arg_key == "this":
                 # A test chooses a branch. It doesn't supply the result.
                 return ""
             elif isinstance(parent, exp.Case):
                 # Let Pinot make the same choice, including the first matching WHEN.
                 # Pinot does not support an aggregate in ELSE, so put the proof in THEN.
-                choice = self.template.choice_sql(parent, place)
+                choice = self.template.choice_sql(parent, [place])
                 proof = f"CASE WHEN ({choice}) = 1 THEN {proof} ELSE 1 END"
             part = parent
         return proof
@@ -822,20 +868,50 @@ def _is_above_0(node: exp.Expr) -> bool:
     )
 
 
-def _marker_literals(node: exp.Expr, column: Column) -> Iterator[exp.Literal]:
-    """Find explicit CASE results that look like a missing value of the column."""
-    while isinstance(node, exp.Paren | exp.Cast):
+def _case_results(case: exp.Case) -> Iterator[exp.Expr]:
+    """Only THEN and ELSE supply values, even in a nested CASE."""
+    for branch in case.args["ifs"]:
+        yield branch.args["true"]
+    if default := case.args.get("default"):
+        yield default
+
+
+def _has_stored_value(node: exp.Expr) -> bool:
+    if isinstance(node, exp.Column):
+        return not slot_of(node)
+    parts = (
+        _case_results(node) if isinstance(node, exp.Case) else node.iter_expressions()
+    )
+    return any(map(_has_stored_value, parts))
+
+
+def _explicit_choices(node: exp.Expr) -> Iterator[tuple[exp.Case, list[int]]]:
+    """Locate explicit results together, so each CASE needs only one copy."""
+    while isinstance(node, exp.Paren | exp.Cast | exp.Filter):
         node = node.this
-    if not isinstance(node, exp.Case):
-        return
-    results = [branch.args["true"] for branch in node.args["ifs"]]
-    results += filter(None, [node.args.get("default")])
-    for result in results:
-        item = result.find(exp.Literal)
-        if item is not None and literal_value(result) == column.default:
-            yield item
-        else:
-            yield from _marker_literals(result, column)
+    if isinstance(node, exp.Case):
+        places = []
+        for result in _case_results(node):
+            if _has_stored_value(result):
+                yield from _explicit_choices(result)
+            elif not isinstance(result.unnest(), exp.Null):
+                # Pinot applies casts and supplies parameter values. Keep the
+                # whole result together, even if it has a CASE of its own.
+                place = next(
+                    (p.meta["start"] for p in result.walk() if "start" in p.meta), None
+                )
+                if place is not None:
+                    places.append(place)
+        if places:
+            yield node, places
+    elif isinstance(node, exp.Anonymous):
+        name = function_name(node)
+        if name in {"COALESCE", "LEAST", "GREATEST"}:
+            for arg in node.expressions:
+                yield from _explicit_choices(arg)
+        elif name in KEEPS_LEAST | _EXTREMA and node.expressions:
+            # A rounding precision isn't a value.
+            yield from _explicit_choices(node.expressions[0])
 
 
 def _shown_column(shown: exp.Expr) -> str:
@@ -845,23 +921,19 @@ def _shown_column(shown: exp.Expr) -> str:
             shown = shown.this
             continue
         if isinstance(shown, exp.Case):
-            parts = [branch.args["true"] for branch in shown.args["ifs"]]
-            parts += filter(None, [shown.args.get("default")])
+            parts = list(_case_results(shown))
         elif function_name(shown) in _ONE_OF_THEM:
             # In LEAST(5, x), the column isn't the first argument.
             parts = shown.expressions
         else:
             return ""
-        parts = [part for part in parts if any(map(_is_stored, part.walk()))]
-        if isinstance(shown, exp.Case) and len({*map(_shown_column, parts)}) != 1:
+        parts = [part for part in parts if _has_stored_value(part)]
+        if isinstance(shown, exp.Case):
             # Each part can have another default, or a number of its own.
-            return ""
+            names = set(map(_shown_column, parts))
+            return names.pop() if len(names) == 1 else ""
         shown = parts[0] if parts else exp.Null()
     return shown.name.lower()
-
-
-def _is_stored(node: exp.Expr) -> bool:
-    return isinstance(node, exp.Column) and not slot_of(node)
 
 
 def _checked(item: Parameter, text: str) -> Decimal:

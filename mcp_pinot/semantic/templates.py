@@ -175,7 +175,7 @@ class Template:
         """
         if is_call(call, "IFNOTFINITE"):
             if child.index == 1:
-                first = self._argument(call, 0)
+                first = self.argument_sql(call, 0)
                 return f"CASE WHEN ISFINITE({first}) = 0 THEN {proof} ELSE 1 END"
             return proof
         conditions = []
@@ -188,7 +188,7 @@ class Template:
                 is_call(part, "NULLIF") for part in arg.find_all(exp.Anonymous)
             )
             if nullable and index < len(call.expressions) - 1:
-                text = self._argument(call, index)
+                text = self.argument_sql(call, index)
                 test = "IS NOT NULL" if arg is child else "IS NULL"
                 conditions.append(f"({text}) {test}")
             if arg is child:
@@ -199,8 +199,19 @@ class Template:
             return proof
         return f"CASE WHEN {' AND '.join(conditions)} THEN {proof} ELSE 1 END"
 
-    def choice_sql(self, case: exp.Case, place: int) -> str:
-        """Copy a CASE that gives 1 for the result at this place, and 0 for others."""
+    def distinct_value(self, item: exp.Expr) -> str:
+        """Copy a DISTINCT expression verbatim, up to its output alias."""
+        text = self.text[: item.args["alias"].meta["start"]]
+        start = depth = 0
+        for token in _tokens(text):
+            word = token[0].upper()
+            if not depth and word in ("DISTINCT", ","):
+                start = token.end()
+            depth += (word in ("(", "[")) - (word in (")", "]"))
+        return re.sub(r"(?i)\bAS\s*$", "", text[start:]).strip()
+
+    def choice_sql(self, case: exp.Case, places: Sequence[int]) -> str:
+        """Copy a CASE that gives 1 for any of these results, and 0 for others."""
         level = 0
         while outer := case.find_ancestor(exp.Case):
             case, level = outer, level + 1
@@ -212,18 +223,20 @@ class Template:
                 opened[-1].append((end - len(word), word, end))
             if opened and word == "END":
                 found = opened.pop()
-                if len(opened) == level and found[0][0] < place < end:
+                if len(opened) == level and found[0][0] < places[0] < end:
                     break
         else:
             raise ValueError("Cannot read a CASE")
         copied = [self.text[found[0][0] : found[0][2]]]
         for (_, word, after), (until, _, end) in pairwise(found):
-            is_result = word in ("THEN", "ELSE")
-            text = f" {int(after < place < until)} " if is_result else None
-            copied += [text or self.text[after:until], self.text[until:end]]
+            text = self.text[after:until]
+            if word in ("THEN", "ELSE"):
+                selected = any(after <= place < until for place in places)
+                text = f" {int(selected)} "
+            copied += [text, self.text[until:end]]
         return "".join(copied)
 
-    def _argument(self, call: exp.Anonymous, index: int) -> str:
+    def argument_sql(self, call: exp.Anonymous, index: int) -> str:
         """Keep the owner's literal types, casts and parameter slots verbatim."""
         text, _ = self.call_sql(call)
         args = text.partition("(")[2]

@@ -233,6 +233,8 @@ def _preflight(
             if needed or not partner or partner_models is not None:
                 try:
                     folder = model_folder(trial, models, partner_models)
+                    if folder is None:
+                        raise ValueError("the trial requires a model folder")
                     if folder not in loaded:
                         loaded[folder] = load_models(folder)
                     found = loaded[folder]
@@ -357,9 +359,11 @@ def _own_clients(
 def _frozen_tools(
     args: argparse.Namespace, plan: Mapping[str, Any], trials: Sequence[Mapping]
 ) -> str:
-    """Stamp what serves the tools of a run, and keep arm A on its pinned release.
+    """Stamp what serves the tools of a run, and keep each arm on its pinned package.
 
-    A baseline or a binding plan is refused elsewhere. Another local run is warned.
+    Arm A has the pinned release, and the other arms the candidate that prepare
+    recorded. A baseline or a binding plan is refused elsewhere. Another local run
+    is warned.
     """
     folder, sha = arm_a.loaded()
     lock, pins = arm_a.lock(), plan["inputs"]["artifacts"]
@@ -369,6 +373,12 @@ def _frozen_tools(
         problems.append(
             f"arm A is mcp-pinot {lock['release']}, but {folder} isn't: run its trials"
             " with --only-arm A on the pinned package (docs/semantic-experiment.md)"
+        )
+    candidate = pins.get(arm_a.CANDIDATE)
+    if candidate and sha != candidate and any(t["arm"] != "A" for t in trials):
+        problems.append(
+            f"the arms other than A need the candidate package of prepare, but {folder}"
+            " isn't it: run them apart from arm A (docs/semantic-experiment.md)"
         )
     if args.model_api and pins.get("agent_sha256", arm_a.agent_sha()) != (
         arm_a.agent_sha()
@@ -480,8 +490,8 @@ def _run(
         "--only-case": (args.only_case, set(plan["cases"])),
         "--only-model": (args.only_model, {t["model"] for t in plan["trials"]}),
     }
-    for option, (given, found) in known.items():
-        if unknown := sorted(set(given) - found):
+    for option, (given, available) in known.items():
+        if unknown := sorted(set(given) - available):
             raise CasesError([f"{option}: not in the plan: {', '.join(unknown)}"])
 
     def wanted(trial: Mapping[str, Any]) -> bool:
@@ -586,7 +596,7 @@ def _command(args: argparse.Namespace, runners: Runners, tenants: _Tenants) -> i
     extended = [part for part in args.extended.split(",") if part]
     if unknown := set(extended) - set(DECISIONS):
         raise CasesError([f"--extended takes {', '.join(DECISIONS)}, not {unknown}"])
-    answers, simulated, on_pin = read_answers(args.answers, plan)
+    answers, simulated, on_pin, on_candidate = read_answers(args.answers, plan)
     loaded = load(args.manifest)
     if plan["stage"] == "baseline":
         sized = baseline_report(
@@ -611,6 +621,7 @@ def _command(args: argparse.Namespace, runners: Runners, tenants: _Tenants) -> i
         resamples=args.resamples,
         extended=extended,
         arm_a_pinned=on_pin,
+        candidate_pinned=on_candidate,
     )
     _write(report, args.output)
     for line in report["unproven_or_failed"]:

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -164,6 +165,7 @@ def setup(
 PINS = {
     "arm_a_package_sha256": arm_a.lock()["package_sha256"],
     "agent_sha256": "a" * 64,
+    "candidate_package_sha256": "c" * 64,
 }
 AUTHORS = {"gold_authors": ["Gold Writer"], "model_authors": ["Model Writer"]}
 ON_PIN = f"local {arm_a.stamp(PINS['arm_a_package_sha256'])}"
@@ -190,12 +192,25 @@ def baseline_run(
     data = (tmp / "cases.json").read_bytes()
     (root / "cases.json").write_bytes(data)
     files = {"cases.json": hashlib.sha256(data).hexdigest()}
+    for name, content in (
+        ("data/events.jsonl", b'{"n": 7}'),
+        ("models/events.yaml", b"id: events"),
+    ):
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_bytes(content)
+        files[name] = hashlib.sha256(content).hexdigest()
     (root / "manifest.json").write_text(json.dumps({
         "format": "pinot.semantic.benchmark/v1",
         "files": files,
         "cases_sha256": files["cases.json"],
         "corpus_sha256": corpus_sha(files),
     }))  # fmt: skip
+    pins = benchmark_inputs(root)[1]
+    inputs = {
+        key: pins[key] for key in ("benchmark_data_sha256", "benchmark_models_sha256")
+    }
+    study["artifacts"] = {**study["artifacts"], **inputs}
+    record["approves"].update(inputs)
     pulse = [e for e in study["cases"] if e["kind"] == "pulse"][:16]
     entries = [*pulse, *(e for e in study["cases"] if e["kind"] == "trap")]
     own = {
@@ -204,10 +219,11 @@ def baseline_run(
         "seed": 7,
         "models": [study["models"][0], study["models"][2]],
         "cases": entries,
-        "artifacts": {**study["artifacts"], **benchmark_inputs(root)[1]},
+        "artifacts": {**study["artifacts"], **pins},
     }
     loaded = [plan.Entry.model_validate_json(json.dumps(e)) for e in entries]
     approves = {
+        **inputs,
         "cases_sha256": study["cases_sha256"],
         "entries_sha256": plan.entries_digest(loaded),
     }
@@ -307,6 +323,7 @@ def report(
         authoring=authoring,
         resamples=options.pop("resamples", 300),
         arm_a_pinned=options.pop("arm_a_pinned", True),
+        candidate_pinned=options.pop("candidate_pinned", True),
         **options,
     )
 
@@ -1289,6 +1306,80 @@ def test_internal_only_binds_the_internal_decision_and_defers_tenant(tmp_path: P
     assert not short["evidence"]["binding"]
 
 
+@pytest.mark.parametrize(
+    ("name", "key"),
+    [
+        ("data/events.jsonl", "benchmark_data_sha256"),
+        ("models/internal/events.yaml", "benchmark_models_sha256"),
+        (None, None),
+    ],
+)
+def test_a_larger_study_keeps_its_baselines_data_and_models(tmp_path: Path, name, key):
+    from examples.semantic_benchmark.study import seal
+
+    old = _internal_only(tmp_path)
+    root = tmp_path / "larger"
+    shutil.copytree(tmp_path / "study", root)
+    study = json.loads((root / "study.json").read_text())
+    extra = next(c for c in study["cases"] if c["id"] == "pulse-000")
+    study["cases"].append(
+        {**extra, "id": "pulse-more", "question": "One more made-up question?"}
+    )
+    (root / "study.json").write_text(json.dumps(study))
+    if name:
+        (root / name).write_text((root / name).read_text() + "\n")
+    seal(root)
+    options = {
+        "internal_only": tmp_path / "internal.json",
+        "authoring": tmp_path / "authoring.json",
+        "baseline": (
+            tmp_path / "baseline.json",
+            tmp_path / "baseline-plan.json",
+            [tmp_path / "baseline-answers.json"],
+        ),
+    }
+    out = tmp_path / "larger.json"
+    if key:
+        with pytest.raises(CasesError, match=key):
+            review = tmp_path / "r.json"
+            prepare(root, _models(tmp_path), out, review=review, **options)
+    draft, _ = prepare(root, _models(tmp_path), out, **options)
+    review = _approve(tmp_path, "larger-review.json", draft)
+    prepare(root, _models(tmp_path), out, review=review, **options)
+    frozen = plan.build(out, allow_partial=True)
+    assert frozen["binding"] is (name is None)
+    if name:
+        folder = name.split("/")[0]
+        assert f"its {folder}/ files aren't the study's" in " ".join(frozen["gaps"])
+    assert plan.build(old)["binding"]
+
+
+@pytest.mark.parametrize("scripted", [False, True])
+def test_session_counts_follow_the_final_label_and_turn(tmp_path: Path, scripted):
+    manifest = _internal_only(tmp_path)
+    frozen = plan.build(manifest)
+    found = answer_all(frozen, well)
+    case = "pulse-000"
+    if scripted:
+        table = frozen["cases"].items()
+        case = next(name for name, e in table if "clarification_reply" in e)
+    trial = next(
+        t["id"] for t in frozen["trials"] if t["arm"] == "C" and t["case"] == case
+    )
+    before = analysis.analyse(manifest, frozen, found, resamples=5)["sessions"]
+    block = '```answer\n{"outcome": "answered", "rows": [[7]]}\n```'
+    unbacked = answers.Check(issues=["no_result"])
+    if scripted:
+        update = {"after_grade": None, "after_reply": block, "after_check": unbacked}
+    else:
+        update = {"grade": None, "text": block, "check": unbacked}
+    found[trial] = found[trial].model_copy(update=update)
+    after = analysis.analyse(manifest, frozen, found, resamples=5)["sessions"]
+    assert after["ungraded"] == after["gaps"] == 1
+    assert after["graded_by_text"] == before["graded_by_text"] == 0
+    assert after["graded_by_grader"] == before["graded_by_grader"] - 1
+
+
 def test_internal_only_over_budget_with_a_missing_log_never_binds(tmp_path: Path):
     manifest = _internal_only(tmp_path)
     log = {
@@ -1895,6 +1986,56 @@ def test_a_baseline_runs_only_on_the_pinned_package(
         assert "warning" not in capsys.readouterr().err
 
 
+def _on_candidate(frozen: dict[str, Any]) -> str:
+    return f"local {arm_a.stamp(frozen['inputs']['artifacts'][arm_a.CANDIDATE])}"
+
+
+def test_a_study_binds_only_with_a_candidate_other_than_arm_a(tmp_path: Path):
+    manifest = _internal_only(tmp_path)
+    data = json.loads(manifest.read_text())
+    assert data["artifacts"][arm_a.CANDIDATE] == arm_a.loaded()[1]
+    for value in (PINS["arm_a_package_sha256"], None):
+        artifacts = {**data["artifacts"], arm_a.CANDIDATE: value}
+        if value is None:
+            del artifacts[arm_a.CANDIDATE]
+        manifest.write_text(json.dumps({**data, "artifacts": artifacts}))
+        assert "no candidate package other than arm A's" in _gaps(manifest)
+
+
+def test_a_binding_study_runs_each_arm_on_its_package(
+    tmp_path: Path, monkeypatch, capsys
+):
+    manifest = _internal_only(tmp_path)
+    plan_file, *_ = _files(tmp_path)
+    assert main(["plan", str(manifest), "-o", str(plan_file)]) == 0
+    frozen = json.loads(plan_file.read_text())
+    candidate = frozen["inputs"]["artifacts"][arm_a.CANDIDATE]
+    pin = PINS["arm_a_package_sha256"]
+    runners = {"local": (lambda *_: '```answer\n{"outcome": "refused"}\n```', False)}
+
+    def run(sha: str, out: str, *more: str) -> int:
+        monkeypatch.setattr(arm_a, "loaded", lambda: (tmp_path, sha))
+        return main(["run", str(manifest), str(plan_file), "--runner", "local",
+                     "--max-sessions", "1", "-o", str(tmp_path / out), *more],
+                    runners=runners)  # fmt: skip
+
+    assert run(pin, "all.json") == 2
+    assert run(candidate, "all.json") == 2
+    assert run(pin, "b.json", "--only-arm", "B") == 2
+    assert run("0" * 64, "b.json", "--only-arm", "B") == 2
+    assert "need the candidate package" in capsys.readouterr().err
+    assert not (tmp_path / "b.json").exists()
+    assert run(candidate, "b.json", "--only-arm", "B") == 0
+    runner = json.loads((tmp_path / "b.json").read_text())["runner"]
+    assert arm_a.ran_on(runner, candidate) and not arm_a.ran_on_pin(runner)
+    # A synthetic stub session needs neither package, and is never binding.
+    out = tmp_path / "stub.json"
+    stub = "examples.semantic_experiment.stub_runner:refuse_all"
+    assert main(["run", str(manifest), str(plan_file), "--runner", stub,
+                 "--max-sessions", "1", "-o", str(out)]) == 0  # fmt: skip
+    assert json.loads(out.read_text())["simulated"]
+
+
 def test_analyze_joins_the_answers_of_arm_a_with_the_others(tmp_path: Path):
     manifest = _internal_only(tmp_path)
     plan_file, _, report_file = _files(tmp_path)
@@ -1906,7 +2047,7 @@ def test_analyze_joins_the_answers_of_arm_a_with_the_others(tmp_path: Path):
     mine = {key: item for key, item in found.items() if key.startswith("A|")}
     write_answers(one, frozen, mine, ON_PIN)
     others = {key: item for key, item in found.items() if key not in mine}
-    write_answers(rest, frozen, others, "local mcp_pinot=1111111111111111")
+    write_answers(rest, frozen, others, _on_candidate(frozen))
     analyze = ["analyze", "--resamples", "5", str(manifest), str(plan_file), str(rest)]
     # The pinned authoring log is used without naming it.
     assert main([*analyze, str(one), "-o", str(report_file)]) == 0
@@ -1919,6 +2060,22 @@ def test_analyze_joins_the_answers_of_arm_a_with_the_others(tmp_path: Path):
     result = json.loads(report_file.read_text())
     assert not result["evidence"]["binding"]
     assert main([*analyze, str(rest)]) == 2  # Answered in two files.
+    write_answers(one, frozen, mine, ON_PIN)
+    # The other arms on the baseline's package, or on an unrecorded one.
+    for runner in (ON_PIN, "local mcp_pinot=1111111111111111", "local"):
+        write_answers(rest, frozen, others, runner)
+        assert main([*analyze, str(one), "-o", str(report_file)]) == 0
+        result = json.loads(report_file.read_text())
+        assert not result["evidence"]["binding"], runner
+        assert not result["comparisons"]["internal"]["decision"]["binding"]
+    # One file can't have run on both packages.
+    mixed = tmp_path / "mixed.json"
+    alone = ["analyze", "--resamples", "5", str(manifest), str(plan_file), str(mixed)]
+    for runner in (ON_PIN, _on_candidate(frozen)):
+        write_answers(mixed, frozen, found, runner)
+        assert main([*alone, "-o", str(report_file)]) == 0
+        result = json.loads(report_file.read_text())
+        assert not result["evidence"]["binding"], runner
     other_log = tmp_path / "other.json"
     other_log.write_text(json.dumps(LOG_OK))
     assert main([*analyze, str(one), "--authoring", str(other_log)]) == 2

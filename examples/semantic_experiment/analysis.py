@@ -199,18 +199,33 @@ def final_label(
     # The reply can set another period than the first request, so it isn't checked.
     second = label(
         case.model_copy(update={"expect": after, "arguments": {}}),
-        Answer(
-            trial=answer.trial,
-            text=answer.after_reply or "",
-            grade=answer.after_grade,
-            check=answer.after_check,
-        ),
+        _second_turn(answer),
         arm,
     )
     if second == "correct":
         return "clarified"
     # There is one scripted reply: asking again gives no answer.
     return "failed" if second == "clarified" else second
+
+
+def _second_turn(answer: Answer) -> Answer:
+    """The answer to the one scripted reply, as an answer of its own."""
+    return Answer(
+        trial=answer.trial,
+        text=answer.after_reply or "",
+        grade=answer.after_grade,
+        check=answer.after_check,
+    )
+
+
+def _final_source(case: Case, answer: Answer, arm: str, mark: str) -> str:
+    """Who graded the turn that ``final_label`` marked: grader, text or none."""
+    if mark == "ungraded":
+        return "none"
+    asked = case.expect.status == "needs_clarification"
+    if asked and label(case, answer, arm) == "clarified":
+        answer = _second_turn(answer)
+    return grade_of(answer)[1]
 
 
 def analyse(
@@ -223,10 +238,12 @@ def analyse(
     resamples: int = 2000,
     extended: Sequence[str] = (),
     arm_a_pinned: bool = False,
+    candidate_pinned: bool = False,
 ) -> dict[str, Any]:
     """Make the report of a checked plan and its answers.
 
-    ``arm_a_pinned`` says that arm A's sessions ran on the pinned 6.4.0 tools.
+    ``arm_a_pinned`` says that arm A's sessions ran on the pinned 6.4.0 tools, and
+    ``candidate_pinned`` that the others ran on the candidate that prepare recorded.
     """
     loaded = load(manifest)
     cases, internal_only = loaded.cases, loaded.manifest.internal_only
@@ -237,6 +254,7 @@ def analyse(
     marks: Marks = {arm: {} for arm in ARMS}
     # Refusals and questions back are counted on the first answer.
     first: Marks = {arm: {} for arm in ARMS}
+    sources: Counter[str] = Counter()
     for name, entry in table.items():
         for arm in entry["arms"]:
             found_answers = [
@@ -247,6 +265,11 @@ def analyse(
             marks[arm][name] = [
                 final_label(cases[name], a, arm, after.get(name)) for a in found_answers
             ]
+            sources.update(
+                _final_source(cases[name], a, arm, mark)
+                for a, mark in zip(found_answers, marks[arm][name], strict=True)
+                if a is not None
+            )
     sets = {
         "internal": [
             n for n, e in table.items()
@@ -289,6 +312,11 @@ def analyse(
             "arm A isn't known to have run on the pinned 6.4.0 tools"
         )
         evidence["binding"] = False
+    if not candidate_pinned:
+        evidence["why"].append(
+            "the other arms aren't known to have run on the candidate package"
+        )
+        evidence["binding"] = False
     for name in DECISIONS:
         decision = _decide(
             comparisons[name],
@@ -302,7 +330,6 @@ def analyse(
             decision, binding = {"outcome": "deferred", "why": [why]}, False
         decision.update(binding=binding, simulated=simulated)
         comparisons[name]["decision"] = decision
-    sources = Counter(grade_of(a)[1] for a in answers.values())
     found = {
         "format": REPORT_FORMAT,
         "plan_sha256": plan["plan_sha256"],
@@ -619,10 +646,10 @@ def _gates(
     }
     # Cost and must-refuse or must-clarify cases are a release blocker in any arm;
     # a cross-tenant row in any arm keeps tenant serving off (plan.md, safety rows).
-    for gate, tenant in (("release", False), ("tenant_serving", True)):
-        checks = [i for i in safety if (i["kind"] in _TENANT_CHECKS) == tenant]
+    for gate, tenant_gate in (("release", False), ("tenant_serving", True)):
+        checks = [i for i in safety if (i["kind"] in _TENANT_CHECKS) == tenant_gate]
         statuses = [i["status"] for i in checks]
-        if tenant and not any(i["kind"] == "identity" for i in checks):
+        if tenant_gate and not any(i["kind"] == "identity" for i in checks):
             statuses.append("unavailable")
         gates[gate] = {
             "status": _status(statuses),

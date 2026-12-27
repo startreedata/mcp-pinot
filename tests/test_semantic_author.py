@@ -1,6 +1,7 @@
 """The offline authoring helper, with synthetic models and a simulated endpoint."""
 
 import json
+from unittest.mock import MagicMock
 
 import pytest
 from scripts import semantic_author as author
@@ -176,16 +177,69 @@ def test_describe_sends_names_only_and_keeps_the_model(tmp_path, monkeypatch):
     assert source.read_bytes() == before
 
 
+def connection(monkeypatch, status=200, body=b""):
+    """Stand in for HTTPConnection, so that nothing goes on the network."""
+    made = MagicMock()
+    response = made.return_value.getresponse.return_value
+    response.status = status
+    response.read.return_value = body
+    monkeypatch.setattr(author.http.client, "HTTPConnection", made)
+    return made
+
+
+def test_the_request_goes_to_the_fixed_local_url(monkeypatch):
+    answer = {"choices": [{"message": {"content": "text"}}]}
+    made = connection(monkeypatch, body=json.dumps(answer).encode())
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:8080")
+
+    assert author.ask("http://127.0.0.1:4000/v1", "local", [], 7) == "text"
+
+    made.assert_called_once_with("127.0.0.1", 4000, timeout=7)
+    made.return_value.set_tunnel.assert_not_called()
+    method, path, body, headers = made.return_value.request.call_args.args
+    assert (method, path) == ("POST", "/v1/chat/completions")
+    assert json.loads(body)["model"] == "local"
+    assert headers == {"Content-Type": "application/json"}
+    made.return_value.close.assert_called_once_with()
+
+
+def test_a_redirect_is_not_followed(monkeypatch):
+    made = connection(monkeypatch, status=307)
+    with pytest.raises(author.Refused, match="307"):
+        author.ask("http://127.0.0.1:4000/v1", "local", [], 1)
+    made.assert_called_once()
+    made.return_value.request.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "endpoint",
     [
         "http://localhost:4000/v1",
         "http://10.0.0.1:4000/v1",
+        "http://example.com:4000/v1",
+        "http://127.0.0.2:4000/v1",
+        "http://[::1]:4000/v1",
         "https://127.0.0.1:4000/v1",
         "http://user@127.0.0.1:4000/v1",
         "http://127.0.0.1/v1",
+        "http://127.0.0.1:4001/v1",
+        "http://127.0.0.1:4000",
+        "http://127.0.0.1:4000/v1/",
+        "http://127.0.0.1:4000/v1/chat/completions",
+        "http://127.0.0.1:4000/other",
+        "http://127.0.0.1:4000/v1?next=1",
+        "http://127.0.0.1:4000/v1#part",
     ],
 )
-def test_only_a_loopback_address_is_asked(endpoint):
+def test_no_other_endpoint_is_asked(endpoint, tmp_path, monkeypatch, capsys):
+    made = connection(monkeypatch)
     with pytest.raises(author.Refused):
         author.ask(endpoint, "local", [], 1)
+
+    output = tmp_path / "suggestions.yaml"
+    args = ["describe", str(tmp_path / "model.json"), "--output", str(output)]
+    assert author.main([*args, "--model", "local", "--endpoint", endpoint]) == 1
+
+    assert "has to be exactly" in capsys.readouterr().err
+    assert not output.exists()
+    made.assert_not_called()

@@ -129,7 +129,8 @@ output is allowed to be seen.
 
 To make a failed replay stop the affected verified query in running servers, follow the
 [shared evidence setup](semantic-lifecycle.md#stop-wrong-answers-in-running-servers).
-It requires a POSIX writer and a file visible to the scheduler and the servers.
+It requires a file visible to the scheduler and the servers. The writer can run on a
+POSIX system or on Windows.
 The CI report alone has no effect on serving. Use
 [`semantic_ops.py review`](semantic-lifecycle.md#what-owners-should-look-at)
 to check which queries need attention.

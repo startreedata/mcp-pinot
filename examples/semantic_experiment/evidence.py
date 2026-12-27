@@ -19,6 +19,7 @@ from mcp_pinot.semantic.evaluation import CasesError, _parse, _read
 from . import arm_a
 from .analysis import GAPS, _summary, label, load_authoring, smallest_effect
 from .answers import Answer, load_answers, recorded_runner
+from .artifacts import INPUT_PINS
 from .plan import ACCURACY_KINDS, KINDS, Loaded, Pinned, check_plan, load
 
 BASELINE_REPORT = "pinot.semantic.experiment.baseline/v1"
@@ -28,23 +29,32 @@ UNPINNED = "arm A's answers don't say that they ran on the pinned 6.4.0 tools"
 
 def read_answers(
     paths: Sequence[Path], plan: Mapping[str, Any]
-) -> tuple[dict[str, Answer], bool, bool]:
+) -> tuple[dict[str, Answer], bool, bool, bool]:
     """Join the answers files of a plan. Arm A runs in a process of its own.
 
-    Also returns whether any file is simulated, and whether every one with answers of
-    arm A says that it ran on the pinned package.
+    Also returns whether any file is simulated, whether every one with answers of
+    arm A says that it ran on the pinned package, and whether every one with answers
+    of another arm says that it ran on the candidate package. A file with both can't
+    do both.
     """
     found: dict[str, Answer] = {}
-    simulated, pinned = False, True
+    simulated, pinned, matched = False, True, True
+    candidate = plan["inputs"]["artifacts"].get(arm_a.CANDIDATE)
+    if candidate == arm_a.lock()["package_sha256"]:
+        candidate = None
     for path in paths:
         own, pretend = load_answers(path, plan)
         if twice := set(found) & set(own):
             raise CasesError([f"{path}: {min(twice)} is also in another answers file"])
         if any(trial.startswith("A|") for trial in own):
             pinned = pinned and arm_a.ran_on_pin(recorded_runner(path))
+        if any(not trial.startswith("A|") for trial in own):
+            matched = matched and bool(
+                candidate and arm_a.ran_on(recorded_runner(path), candidate)
+            )
         simulated = simulated or pretend
         found |= own
-    return found, simulated, pinned
+    return found, simulated, pinned, matched
 
 
 def baseline_report(
@@ -129,7 +139,7 @@ def power_gate(base: Path, loaded: Loaded) -> tuple[dict[str, Any] | None, list[
     plan = check_plan(_parse(_read(pinned_file(base, pins.plan), 64_000_000)), source)
     if plan["stage"] != "baseline":
         raise CasesError([f"{pins.plan.file} isn't a baseline plan"])
-    answers, simulated, on_pin = read_answers(
+    answers, simulated, on_pin, _ = read_answers(
         [pinned_file(base, pin) for pin in pins.answers], plan
     )
     own = load(source)
@@ -152,6 +162,9 @@ def power_gate(base: Path, loaded: Loaded) -> tuple[dict[str, Any] | None, list[
     key = "agent_sha256"
     if own.manifest.artifacts.get(key) != manifest.artifacts.get(key):
         gaps.append("baseline: it ran another version of the agent's instructions")
+    for prefix, key in INPUT_PINS.items():
+        if own.manifest.artifacts.get(key) != manifest.artifacts.get(key):
+            gaps.append(f"baseline: its {prefix} files aren't the study's")
     held = len(manifest.partner.held_out) if manifest.partner else 0
     golden = sum(entry.kind in ACCURACY_KINDS for entry in manifest.cases)
     sizes = {"internal": golden + held} | ({"tenant": held} if held else {})

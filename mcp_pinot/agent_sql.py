@@ -492,8 +492,11 @@ def _unproven_filters(select: exp.Select, bound: Bound) -> list[Reason]:
     return found
 
 
-def _end(item: exp.Expr, name: str, clock: Clock) -> tuple[str, int] | None:
-    """Read ``column >= start`` or ``column < end`` as an instant in milliseconds."""
+def _end(item: exp.Expr, name: str, clock: Clock) -> tuple[str, int, int] | None:
+    """Read ``column >= start`` or ``column < end``.
+
+    Give the end it is, its instant in milliseconds and the number as written.
+    """
     kinds: dict[type[exp.Expr], str] = {exp.GTE: "low", exp.LT: "high"}
     kind = kinds.get(type(item))
     column = item.this
@@ -509,7 +512,7 @@ def _end(item: exp.Expr, name: str, clock: Clock) -> tuple[str, int] | None:
         or number != number.to_integral_value()
     ):
         return None
-    return kind, clock.instant(int(number))
+    return kind, clock.instant(int(number)), int(number)
 
 
 def _unbounded_time(select: exp.Select, bound: Bound, model: Model) -> list[Reason]:
@@ -530,7 +533,17 @@ def _unbounded_time(select: exp.Select, bound: Bound, model: Model) -> list[Reas
         if found is None:
             said = f"The time range isn't a plain one. {how}"
             return [Reason("INVALID_REQUEST", said)]
-        ends[found[0]].append(found[1])
+        kind, instant, stored = found
+        # Instants are whole milliseconds. A finer number between two of them would
+        # be reported as covering time that the SQL leaves out, or the reverse.
+        if time.clock.edge(instant) != stored:
+            said = (
+                f"{time.column.name} is compared with {stored}, which is inside a "
+                "millisecond. Start and end on whole milliseconds, which are "
+                f"multiples of {time.clock.per_millisecond} {unit}."
+            )
+            return [Reason("INVALID_REQUEST", said)]
+        ends[kind].append(instant)
     if len(ends["low"]) != 1 or len(ends["high"]) != 1:
         return [Reason("INVALID_REQUEST", f"There is no closed time range. {how}")]
     [start], [end] = ends["low"], ends["high"]

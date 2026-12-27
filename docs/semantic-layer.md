@@ -494,17 +494,21 @@ entries and removed the key. Exit status 0 means that the draft loads offline, 2
 doesn't yet, and 1 that nothing was written, as for a model for one tenant. Review the
 draft and run [`semantic validate`](#keep-models-right) before you approve it.
 
-`describe` asks a LiteLLM-compatible endpoint on a loopback address for descriptions and
-synonyms of metrics and dimensions, and writes them to a separate file marked as
-unreviewed:
+`describe` asks LiteLLM on this machine for descriptions and synonyms of metrics and
+dimensions, and writes them to a separate file marked as unreviewed:
 
 ```bash
 python scripts/semantic_author.py describe model.yaml --output suggestions.yaml \
   --endpoint http://127.0.0.1:4000/v1 --model <name>
 ```
 
+`--endpoint` accepts only `http://127.0.0.1:4000/v1`, written exactly like that, and the
+request always goes to `http://127.0.0.1:4000/v1/chat/completions`. Another host, port or
+path is refused, so LiteLLM has to listen there. The helper uses no proxy and follows no
+redirect.
+
 It sends ids, units and column names, and leaves out hidden and protected ones. Names can
-be telling, and what the endpoint forwards them to depends on how you set it up.
+be telling, and what LiteLLM forwards them to depends on how you set it up.
 
 ## How numbers are computed
 

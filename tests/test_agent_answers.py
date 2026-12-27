@@ -12,6 +12,7 @@ import requests
 from semantic_pinot import (
     DAY,
     FakePinot,
+    events,
     events_model,
     events_pinot,
     events_table,
@@ -548,6 +549,50 @@ def test_a_range_in_the_unit_of_the_time_column_is_accepted() -> None:
     wider = AIRLINE.replace("16102", "16200")
     refused, _ = ask(wider, model=model, pinot=pinot)
     assert refused["reasons"][0]["code"] == "TIME_RANGE_TOO_LARGE"
+
+
+@pytest.mark.parametrize(
+    ("unit", "per_millisecond"), [("MICROSECONDS", 1_000), ("NANOSECONDS", 1_000_000)]
+)
+def test_a_finer_time_range_has_to_start_and_end_on_whole_milliseconds(
+    unit: str, per_millisecond: int
+) -> None:
+    payload = events_table()
+    for spec in payload["schema"]["dateTimeFieldSpecs"]:
+        if spec["name"] == "ts":
+            spec["format"] = f"1:{unit}:EPOCH"
+    pinot = FakePinot()
+    pinot.add(payload, events())
+    model = events_model()
+    model["dataset"]["time"]["zone"] = "UTC"
+    start = ms("2026-10-01") * per_millisecond
+    end = ms("2026-11-01") * per_millisecond
+    sql = (
+        "SELECT COUNT(*) AS n FROM events WHERE ts >= {} AND ts < {} "
+        "AND {{bots}} LIMIT 1"
+    )
+    count = execution([[7]], ["n"])
+
+    answer, client = ask(sql.format(start, end), count, model=model, pinot=pinot)
+    assert answer["verdict"] == "complete"
+    assert len(client.calls) == 1
+    assert answer["time"]["start"].startswith("2026-10-01")
+    assert answer["time"]["end"].startswith("2026-11-01")
+
+    for low, high, wrong in (
+        (start + 1, end, start + 1),
+        (start - 1, end, start - 1),
+        (start, end + 1, end + 1),
+        (start, end - 1, end - 1),
+    ):
+        answer, client = ask(sql.format(low, high), count, model=model, pinot=pinot)
+        assert client.calls == []
+        assert (answer["verdict"], answer["executed"]) == ("refused", False)
+        assert "time" not in answer
+        [reason] = answer["reasons"]
+        assert reason["code"] == INVALID
+        assert str(wrong) in reason["message"]
+        assert f"multiples of {per_millisecond} {unit.lower()}" in reason["message"]
 
 
 def test_a_full_page_is_truncated_and_never_a_total() -> None:

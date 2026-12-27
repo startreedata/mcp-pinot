@@ -242,6 +242,24 @@ class Service:
         """Name the verified queries whose last replay was wrong."""
         return self.replays.held(model) if self.replays else frozenset()
 
+    def _blocked(self, model: Model) -> frozenset[str]:
+        """Name the parts that are known to be held, without a look at the table."""
+        parts = frozenset(f"verified_queries[{name}]" for name in self._held(model))
+        hold = self.source.held(model.id)
+        if hold is None:
+            return parts
+        if hold.stale is not None:
+            return parts | hold.stale
+        return parts | {
+            f"{kind}[{item.id}]"
+            for kind, items in (
+                ("metrics", model.metrics),
+                ("dimensions", model.dimensions),
+                ("verified_queries", model.verified_queries),
+            )
+            for item in items
+        }
+
     def _find(self, name: str, findings: Findings) -> Entry | None:
         """Find a dataset by its id, or by its table."""
         entries = self._visible()
@@ -277,7 +295,7 @@ class Service:
                 return build("refused", findings, executed=False)
             entries = [entry]
         question = words(request.query)
-        held = {entry.model.id: self._held(entry.model) for entry in entries}
+        held = {entry.model.id: self._blocked(entry.model) for entry in entries}
         matches = {
             entry.model.id: match(entry.model, question, held=held[entry.model.id])
             for entry in entries
@@ -289,9 +307,12 @@ class Service:
         hits = [entry for entry in ranked if matches[entry.model.id].is_hit]
         chosen = (hits or ranked)[:_DESCRIBED]
         facts = self._facts(chosen, findings)
-        for name, bound in facts.items():
-            # What the table no longer has isn't what the question means.
-            matches[name] = match(bound.model, question, bound)
+        for entry in chosen:
+            # What the table no longer has isn't what the question means. Reading the
+            # facts can find a new hold, also for a table that then can't be read.
+            name = entry.model.id
+            held[name] = self._blocked(entry.model)
+            matches[name] = match(entry.model, question, facts.get(name), held[name])
         datasets, _ = within(
             (
                 brief(entry.model, facts.get(name), matches[name], question, held[name])

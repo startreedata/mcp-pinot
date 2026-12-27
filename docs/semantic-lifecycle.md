@@ -166,7 +166,7 @@ What a replay does to the verdict on a query:
   rows, parameters, SQL or case ids. For a case that was wrong, it has a hash of the
   request and the expected rows, by which somebody could check a guess of them. Whoever
   can write the file can hold back or release a query. So limit who can read and write it.
-- Writing it needs a POSIX system.
+- It can be written on POSIX systems and on Windows.
 - The replay runs with the operator's identity. It holds a query back for tenants, too,
   but doesn't prove the numbers of any one tenant.
 
@@ -187,7 +187,7 @@ python scripts/semantic_ops.py review models/ --state /evidence/replay-state.jso
 | Signal | Meaning | Exit |
 | --- | --- | --- |
 | `answer_mismatch` | A verified query is held back | 1 |
-| `replay_overdue` | No replay reached a verdict on every query in 36 hours (`--overdue-hours`) | 3 |
+| `replay_overdue` | No replay reached a verdict on every query, or this build's last match is older than 36 hours (`--overdue-hours`) | 3 |
 | `not_replayed` | No replay has a verdict on this build of the query | 3 |
 | `inactive` | The query gave no answer for 90 days (`--inactive-days`) | 0 |
 

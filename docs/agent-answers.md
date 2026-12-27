@@ -139,7 +139,10 @@ user meant, so don't use it if the host has to guess that.
   values can match the filter.
 - For a dataset with a time column: one half-open range on that bare column, written
   as `time >= start AND time < end` with numbers in the unit of the column, and nothing
-  else about the column. It can't be longer than `max_time_range` of the model.
+  else about the column. It can't be longer than `max_time_range` of the model. In a
+  column of microseconds or nanoseconds, `start` and `end` have to be whole
+  milliseconds (multiples of 1000 or 1000000), so that the dates in the answer are the
+  time that the SQL covers.
 - `read_query: refuse` refuses. The other rules of the model that `read_query` checks
   for `read_query: check` apply here for `allow` too.
 

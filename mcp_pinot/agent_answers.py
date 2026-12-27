@@ -16,7 +16,7 @@ evidence for them is there.
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -400,13 +400,19 @@ def single_total(
         return None
     try:
         request, time, source = answer["request"], answer["time"], answer["provenance"]
-        [column], [[value]] = answer["columns"], answer["rows"]
+        [column] = answer["columns"]
+        [[value]] = answer["rows"]
         covered = [
             datetime.fromisoformat(time[name])
             for name in ("start", "end", "data_through")
         ]
+        if any(t.utcoffset() is None for t in (start, end, *covered)):
+            return None
+        # A local clock reading can name two different instants at a DST fold.
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
+        covered = [t.astimezone(UTC) for t in covered]
         number = Decimal(str(value))
-    except (KeyError, TypeError, ValueError, InvalidOperation):
+    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
         return None
     if (
         request.get("dataset") != dataset
@@ -792,11 +798,11 @@ def _sql_time(checked: Checked) -> dict[str, str]:
     if time is None:
         return {}
     name = time.column.name.lower()
-    ends = dict(
-        end
+    ends = {
+        end[0]: end[1]
         for item in conditions_of(checked.select.args.get("where"))
         if (end := _end(item, name, time.clock)) is not None
-    )
+    }
     window = Window(ends["low"], ends["high"], None, time.zone, time.spec.zone)
     return {
         "start": window.show(window.start),

@@ -91,11 +91,18 @@ python -m examples.semantic_experiment prepare study --models models.json --inte
 python -m examples.semantic_experiment plan experiment.json -o plan.json
 ```
 
-`plan` works the power out again from the pinned baseline answers, not from the report. If the study is too small for ten points, it is refused before any session runs, and says how many questions it needs. Add accuracy cases to `study.json` and seal it again. The baseline stays valid as long as its 40 cases, the agent's instructions and its models stay the same.
+`plan` works the power out again from the pinned baseline answers, not from the report. If the study is too small for ten points, it is refused before any session runs, and says how many questions it needs. To add accuracy cases, copy the sealed folder to a new one, add them to its `study.json` and seal that. Leave the old folder as it is, since the pinned baseline is checked against it. The baseline stays valid as long as its 40 cases, the agent's instructions, its models and every file under `data/` and `models/` stay the same. The review record also has to approve `benchmark_data_sha256` and `benchmark_models_sha256`, so a change there needs a new review and a new baseline.
 
-With the design's counts, three models and three repeats, this plans 6,156 sessions. Run arm A on the pinned package into one file and the other arms into another, then analyse them together:
+With the design's counts, three models and three repeats, this plans 6,156 sessions. Run `prepare` from the checkout that you're studying: it records that checkout's `mcp_pinot` as `candidate_package_sha256`, which has to differ from arm A's. Run arm A on the pinned package into one file and the other arms on the candidate into another, then analyse them together:
 
 ```bash
+PYTHONPATH="$PWD/arm-a:$PWD" python -P -m examples.semantic_experiment run \
+    experiment.json plan.json --only-arm A --model-api http://127.0.0.1:11434/v1 \
+    --benchmark study --evidence evidence-a -o answers-a.json
+python -m examples.semantic_experiment run experiment.json plan.json \
+    --only-arm "A'" --only-arm B --only-arm C --only-arm D --only-arm T \
+    --model-api http://127.0.0.1:11434/v1 --benchmark study --evidence evidence-rest \
+    -o answers-rest.json
 python -m examples.semantic_experiment analyze experiment.json plan.json answers-a.json answers-rest.json -o report.json
 ```
 
@@ -122,7 +129,7 @@ PYTHONPATH="$PWD/arm-a:$PWD" python -P -m examples.semantic_experiment run \
     --benchmark study --evidence evidence-a -o baseline-answers.json
 ```
 
-The harness and its instructions still come from this checkout, so every arm gets the same prompt. `run` records the package it loaded in the answers file's `runner`. It refuses arm A on any other package for a baseline or a binding plan, and only warns for a local try. `analyze` won't bind a report whose arm A answers lack that record. The pin covers mcp-pinot's Python code. It doesn't cover installed libraries, environment settings or Pinot, so keep those the same for all arms.
+The harness and its instructions still come from this checkout, so every arm gets the same prompt. `run` records the package it loaded in the answers file's `runner`. For a baseline or a binding plan it refuses arm A on any other package, and the other arms on any package but the candidate that `prepare` recorded. It only warns for a local try. `analyze` checks that record in every answers file and won't bind a report when one doesn't fit its arms, so a file that mixes arm A with other arms never binds. If the candidate's code changes, run `prepare` again, plan again and start new answers files. The pin covers mcp-pinot's Python code. It doesn't cover installed libraries, environment settings or Pinot, so keep those the same for all arms.
 
 ## `prepare`
 
@@ -256,6 +263,7 @@ A plan is `binding: true` only when every one of these holds:
 - the identity cases name at least two tenants;
 - a finished, binding arm A baseline is pinned, and the study is large enough to detect ten points for each audience it decides on;
 - arm A and the agent's instructions are pinned, which `prepare` does;
+- for a study, `prepare` recorded a candidate package other than arm A's;
 - there are at least three distinct models from at least two families, run three times each;
 - every case has a reviewed source (`reviewed`, `pulse` or `partner`, never `synthetic` or unspecified), a review record by someone who wrote neither the gold nor the models approves it, and none is a bundled synthetic case under another source;
 - the partner set has at least 100 unique questions, split into equal development and held-out halves that together cover every question in the partner file, or the [no-partner](#no-partner) route is declared;

@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from test_semantic_answer_checks import DAILY, TOTAL, ask
@@ -74,3 +75,16 @@ def test_time_that_the_data_does_not_cover_gets_no_total() -> None:
     whole = answer()
     time = whole["time"] | {"data_through": "2026-11-05T12:00:00-05:00"}
     assert single_total(whole | {"time": time}, **WANT) is None
+
+
+def test_total_matches_the_requested_instant_when_clocks_turn_back():
+    start = datetime.fromisoformat("2026-11-01T00:00:00-04:00")
+    end = datetime.fromisoformat("2026-11-01T01:00:00-05:00")
+    whole = answer(time={"start": start.isoformat(), "end": end.isoformat()})
+    zone = ZoneInfo("America/New_York")
+    wanted = WANT | {"start": start.astimezone(zone), "end": end.astimezone(zone)}
+    assert single_total(whole, **wanted) is not None
+    assert (
+        single_total(whole, **(wanted | {"end": wanted["end"].replace(fold=0)})) is None
+    )
+    assert single_total(whole, **(wanted | {"end": end.replace(tzinfo=None)})) is None

@@ -234,6 +234,7 @@ def prepare(
         entries, models_used = _baseline_part(entries, spec.models)
     artifacts["arm_a_package_sha256"] = arm_a.lock()["package_sha256"]
     artifacts["agent_sha256"] = arm_a.agent_sha()
+    artifacts[arm_a.CANDIDATE] = arm_a.loaded()[1]
     notes = [f"built from benchmark {stated.get('benchmark_version', '?')}"]
     manifest: dict[str, Any] = {
         "format": MANIFEST_FORMAT,

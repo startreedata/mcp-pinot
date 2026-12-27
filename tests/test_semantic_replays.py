@@ -49,18 +49,16 @@ METRICS = {BAD: "event_count", GOOD: "revenue"}
 
 
 def model(**changes: Any) -> dict[str, Any]:
-    return events_model(
-        verified_queries=[
-            {
-                "id": name,
-                "question": f"What was the {name.replace('_', ' ')}?",
-                "request": {"metrics": [metric]},
-                "verified": {"by": "growth-data", "at": "2026-12-18"},
-            }
-            for name, metric in METRICS.items()
-        ],
-        **changes,
-    )
+    queries = [
+        {
+            "id": name,
+            "question": f"What was the {name.replace('_', ' ')}?",
+            "request": {"metrics": [metric]},
+            "verified": {"by": "growth-data", "at": "2026-12-18"},
+        }
+        for name, metric in METRICS.items()
+    ]
+    return events_model(**{"verified_queries": queries, **changes})
 
 
 class Site:
@@ -343,6 +341,63 @@ def test_a_missing_file_is_not_a_new_start(
     assert site.replay("--init-state") == REFUSED
 
 
+@pytest.mark.parametrize("alias", ["same", "relative", "case", "symlink", "hardlink"])
+def test_a_report_never_replaces_evidence_or_usage(
+    site: Site, monkeypatch: pytest.MonkeyPatch, capsys: Any, alias: str
+) -> None:
+    def other_name(file: Path) -> Path:
+        if alias == "relative":
+            monkeypatch.chdir(site.folder)
+            return file.relative_to(site.folder)
+        if alias == "case":
+            return file.with_name(file.name.upper())
+        if alias in ("symlink", "hardlink"):
+            link = file.with_name(f"{alias}-{file.name}")
+            if alias == "symlink":
+                try:
+                    link.symlink_to(file)
+                except OSError as error:
+                    if getattr(error, "winerror", None) == 1314:
+                        pytest.skip("Creating symlinks requires a Windows privilege.")
+                    raise
+            else:
+                link.hardlink_to(file)
+            return link
+        return file
+
+    def refused(*words: object) -> None:
+        capsys.readouterr()
+        code = main([*map(str, words)], connect=lambda: site.pinot)
+        assert code == REFUSED
+        assert "--report would overwrite" in capsys.readouterr().err
+
+    replay = ["replay", "--within", site.folder]
+    # A link needs a file to point at, so the first start is only tried by name.
+    if alias not in ("symlink", "hardlink"):
+        refused(*replay, "--init-state", "--report", other_name(site.state))
+        assert not site.state.exists()
+
+    assert site.replay("--init-state") == PASSED
+    running = site.serve()
+    usage = site.folder / "usage.json"
+    UsageLog(usage)
+    before = site.state.read_bytes(), usage.read_bytes()
+    report = other_name(site.state)
+    site.pinot.tamper = scale_counts
+    site.pinot.queries.clear()
+    refused(*replay, "--report", report)
+    refused("scheduled", "--report", report)
+    assert site.pinot.queries == []
+    review_ = ["review", site.models, "--report"]
+    refused(*review_, report, "--state", site.state)
+    # Also when the environment does not name the evidence.
+    monkeypatch.delenv("SEMANTIC_REPLAY_STATE")
+    refused(*review_, report, "--state", site.state)
+    refused(*review_, other_name(usage), "--usage", usage)
+    assert (site.state.read_bytes(), usage.read_bytes()) == before
+    assert status(running, BAD) == status(site.serve(), BAD) == "complete"
+
+
 def test_the_evidence_holds_no_values(site: Site) -> None:
     site.replay("--init-state")
     site.pinot.tamper = scale_counts
@@ -514,3 +569,47 @@ def test_a_lost_star_tree_is_a_new_cost_class_for_the_owner(
     assert BAD in worse
     assert "active_users" not in worse  # It never had a tree.
     assert site.pinot.queries == []
+
+
+def test_a_lost_filter_index_of_a_saved_filter_is_a_new_cost_class(
+    site: Site, capsys: Any
+) -> None:
+    definition = copy.deepcopy(site.pinot.definitions["events"])
+    definition["offline"]["tableIndexConfig"]["invertedIndexColumns"] = ["country"]
+    site.pinot.definitions["events"] = definition
+    queries = model()["verified_queries"]
+    queries[0]["request"]["filters"] = [{"dimension": "country", "values": ["England"]}]
+    site.approve(verified_queries=queries)
+    lost = copy.deepcopy(definition)
+    del lost["offline"]["tableIndexConfig"]["invertedIndexColumns"]
+    site.pinot.definitions["events"] = lost
+    capsys.readouterr()
+    words = ["drift", site.models, "--lock", site.lock, "--target", TARGET]
+    main([*map(str, words), "--json"], connect=lambda: site.pinot)
+    worse = {
+        item["verified_query"]: (item["was"], item["now"])
+        for item in json.loads(capsys.readouterr().out)["signals"]
+        if "verified_query" in item
+    }
+    assert worse == {BAD: ("B", "C")}
+
+
+def test_replay_of_another_build_does_not_hide_overdue_queries(
+    site, monkeypatch, capsys
+):
+    old = (datetime.now(UTC) - timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with monkeypatch.context() as patch:
+        patch.setattr(replays, "instant", lambda: old)
+        assert site.replay("--init-state") == PASSED
+    site.approve(version="1.0.1")
+    assert site.replay() == PASSED
+    assert review(site, capsys, "--state", site.state)[0] == PASSED
+    site.approve()
+    code, report = review(site, capsys, "--state", site.state)
+    assert code == INCONCLUSIVE
+    late = {
+        s["verified_query"]
+        for s in report["signals"]
+        if s["signal"] == "replay_overdue"
+    }
+    assert late == {BAD, GOOD}

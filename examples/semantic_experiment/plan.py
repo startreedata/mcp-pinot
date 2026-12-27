@@ -42,7 +42,7 @@ from mcp_pinot.semantic.evaluation import (
 )
 
 from . import arm_a
-from .artifacts import benchmark_inputs
+from .artifacts import INPUT_PINS, benchmark_inputs
 
 MANIFEST_FORMAT = "pinot.semantic.experiment/v1"
 PLAN_FORMAT = "pinot.semantic.experiment.plan/v1"
@@ -296,6 +296,9 @@ def to_approve(manifest: Manifest) -> dict[str, str]:
         "cases_sha256": manifest.cases_sha256,
         "entries_sha256": _reviewed_entries(manifest),
     }
+    for key in INPUT_PINS.values():
+        if key in manifest.artifacts:
+            want[key] = manifest.artifacts[key]
     if manifest.partner:
         want["partner_cases_sha256"] = manifest.partner.cases_sha256
         want["split_sha256"] = manifest.partner.split_sha256
@@ -322,7 +325,8 @@ def _review(base: Path, manifest: Manifest) -> ReviewRecord | None:
     wrong = [k for k, v in want.items() if record.approves.get(k) != v]
     if wrong:
         # The digests of what lives in the manifest itself, for the reviewer.
-        own = ("replies_sha256", "internal_only_sha256", "entries_sha256")
+        own = {"replies_sha256", "internal_only_sha256", "entries_sha256"}
+        own |= set(INPUT_PINS.values())
         named = [f"{k} ({want[k]})" if k in own else k for k in wrong]
         raise CasesError([f"the review record doesn't approve this {', '.join(named)}"])
     return record
@@ -402,7 +406,7 @@ def _fit(kind: str, case: Case) -> str | None:
 
 
 def _baseline_gaps(manifest: Manifest) -> list[str]:
-    counts = Counter(entry.kind for entry in manifest.cases)
+    counts: Counter[str] = Counter(entry.kind for entry in manifest.cases)
     gaps = [
         f"{counts[kind]} {kind} cases, the baseline has {want}"
         for kind, want in BASELINE_KINDS.items()
@@ -470,7 +474,11 @@ def design_gaps(loaded: Loaded, base: Path) -> list[str]:
         gaps.append("arm A isn't pinned to the 6.4.0 tools of arm_a.lock.json")
     if "agent_sha256" not in manifest.artifacts:
         gaps.append("the agent's instructions aren't pinned")
-    pins = {"benchmark_manifest_sha256", "benchmark_corpus_sha256"}
+    pins = {
+        "benchmark_manifest_sha256",
+        "benchmark_corpus_sha256",
+        *INPUT_PINS.values(),
+    }
     if (manifest.internal_only or not study) and not pins <= set(manifest.artifacts):
         gaps.append("no sealed folder pins the source data and the model builds")
     if loaded.review is None:
@@ -484,6 +492,9 @@ def design_gaps(loaded: Loaded, base: Path) -> list[str]:
     gaps += evidence.review_gaps(loaded)
     if not study:
         return gaps
+    candidate = manifest.artifacts.get(arm_a.CANDIDATE)
+    if candidate in (None, arm_a.lock()["package_sha256"]):
+        gaps.append("no candidate package other than arm A's is pinned")
     gaps += evidence.coverage_gaps(base, loaded)
     tenants = {entry.scope for entry in manifest.cases if entry.kind == "identity"}
     if len(tenants) < 2:
@@ -537,7 +548,10 @@ def build(
     manifest, cases = loaded.manifest, loaded.cases
     if "benchmark_manifest_sha256" in manifest.artifacts:
         _, pins = benchmark_inputs((path.parent / manifest.cases_file).parent)
-        if any(manifest.artifacts.get(key) != value for key, value in pins.items()):
+        # A manifest from before the data and model pins doesn't have them.
+        expected = {"benchmark_manifest_sha256", "benchmark_corpus_sha256"}
+        expected.update(k for k in INPUT_PINS.values() if k in manifest.artifacts)
+        if any(manifest.artifacts.get(k) != pins.get(k) for k in expected):
             raise CasesError(["the benchmark has changed since prepare"])
     kinds: dict[str, str] = {entry.id: entry.kind for entry in manifest.cases}
     sets = dict.fromkeys(kinds, "golden")

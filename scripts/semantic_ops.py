@@ -62,6 +62,7 @@ import re
 import sys
 import time
 from typing import Any
+import unicodedata
 
 from mcp_pinot.semantic.coverage import (
     NO_TREE,
@@ -173,6 +174,15 @@ def main(
     """
     args = _parser().parse_args(argv)
     try:
+        # Before anything is written, by the command or as its report.
+        _keep_evidence(
+            args.report,
+            [
+                os.environ.get(STATE_VARIABLE, "").strip(),
+                getattr(args, "state", None),
+                getattr(args, "usage", None),
+            ],
+        )
         if args.command == "replay":
             evidence: dict[str, Any] = {}
             status, code = replay(
@@ -376,6 +386,25 @@ def _inside(folder: Path | None, paths: Iterable[Path | None]) -> None:
     for path in paths:
         if path is not None and not path.resolve().is_relative_to(root):
             raise Refusal(f"{path} is outside {folder}")
+
+
+def _keep_evidence(report: Path | None, files: Iterable[str | Path | None]) -> None:
+    """Refuse a report that would be written over evidence or usage."""
+    if report is None:
+        return
+    for file in filter(None, files):
+        # Without case and accent forms, which some file systems don't tell apart,
+        # also for a file that isn't there yet.
+        names = {
+            unicodedata.normalize("NFC", str(Path(path).resolve())).casefold()
+            for path in (report, file)
+        }
+        try:
+            is_same = len(names) == 1 or report.samefile(file)  # A hard link, say.
+        except OSError:
+            is_same = False
+        if is_same:
+            raise Refusal(f"--report would overwrite {file}")
 
 
 def _target(target: str | None) -> str | None:

@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .binding import Bound, bind
+from .binding import Bound, bind, condition
 from .compiler import select, window_conditions
 from .engine import Pinot
 from .forecast import predict
@@ -145,7 +145,12 @@ def _statements(bound: Bound) -> Iterator[tuple[str, str, str]]:
         yield "verified_query", query.id, _verified(bound, query)
 
 
-def _aggregate(bound: Bound, metrics: Sequence[Metric], splits: Sequence[str]) -> str:
+def _aggregate(
+    bound: Bound,
+    metrics: Sequence[Metric],
+    splits: Sequence[str],
+    conditions: Sequence[str] = (),
+) -> str:
     model = bound.model
     measures = [name for metric in metrics for name in model.measures_of(metric)]
     dimensions = [bound.dimensions[name] for name in splits]
@@ -155,7 +160,7 @@ def _aggregate(bound: Bound, metrics: Sequence[Metric], splits: Sequence[str]) -
         list(dict.fromkeys(measures)),
         dimensions,
         window,
-        bound.default_conditions,
+        [*bound.default_conditions, *conditions],
         100,
     ).sql
 
@@ -163,9 +168,11 @@ def _aggregate(bound: Bound, metrics: Sequence[Metric], splits: Sequence[str]) -
 def _verified(bound: Bound, query: VerifiedQuery) -> str:
     if (saved := query.request) is not None:
         metrics = [bound.model.metric[name] for name in saved.metrics]
-        used = [*saved.dimensions, *(item.dimension for item in saved.filters)]
-        # A star-tree needs the column of a filter just as that of a split.
-        return _aggregate(bound, metrics, list(dict.fromkeys(used)))
+        filters = [
+            condition(bound.dimensions[item.dimension], item).sql
+            for item in saved.filters
+        ]
+        return _aggregate(bound, metrics, saved.dimensions, filters)
     times = window_conditions(bound.time, _WEEK if bound.time else None)
     return bound.templates[query.id].render(
         {
@@ -201,6 +208,7 @@ def review(
                 "verified_query": query.id,
                 "owner": model.owner,
             }
+            record = records.get(key_of(model, query.id))
             if wrong := held.get(query.id):
                 found.append(
                     about
@@ -213,12 +221,24 @@ def review(
                         "fix the data or approve a new version, and replay them all.",
                     }
                 )
-            elif state is not None and key_of(model, query.id) not in records:
+            elif state is not None and record is None:
                 found.append(
                     about
                     | {
                         "signal": "not_replayed",
                         "action": "No replay has matched this build. Run the replay.",
+                    }
+                )
+            elif record is not None and now - datetime.fromisoformat(
+                record.checked_at
+            ) > timedelta(hours=overdue_hours):
+                # A newer model version may have advanced the global replay time.
+                found.append(
+                    about
+                    | {
+                        "signal": "replay_overdue",
+                        "checked_at": record.checked_at,
+                        "action": "Replay this build of the verified query.",
                     }
                 )
             if usage is not None:

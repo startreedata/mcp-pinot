@@ -15,6 +15,7 @@ from mcp_pinot.semantic.replays import (
     create_state,
     finish_run,
     key_of,
+    locked,
     read_state,
     start_run,
 )
@@ -205,3 +206,13 @@ def test_an_old_file_releases_no_other_build(site: Site) -> None:
     assert status(service, BAD) == "STALE_MODEL"
     site.state.write_bytes(old)
     assert status(service, BAD) == "STALE_MODEL"
+
+
+def test_a_writer_that_would_not_wait_is_told_of_another(tmp_path: Path) -> None:
+    file = tmp_path / "state.json"
+    with locked(file):
+        for _ in range(2):  # A writer that was turned away leaves the lock as it was.
+            with pytest.raises(BlockingIOError), locked(file, wait=False):
+                pass
+    with locked(file, wait=False):
+        pass

@@ -18,10 +18,12 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import errno
 import json
 import logging
 import os
 from pathlib import Path
+import sys
 import tempfile
 from threading import Lock
 import time
@@ -40,6 +42,9 @@ _MOST_BYTES = 4_000_000
 _BUILDS = 8
 # How long a server trusts its last look at the file.
 _LOOK_SECONDS = 1.0
+# How often Windows is asked again for a lock, or to replace a file that is being read.
+_RETRY_SECONDS = 0.05
+_REPLACE_TRIES = 40
 
 type Verdict = Literal["matched", "mismatched", "inconclusive"]
 # The model, its version and hash, and the query.
@@ -413,16 +418,42 @@ def locked(path: Path, *, wait: bool = True) -> Iterator[None]:
     BlockingIOError if another writer is there.
     """
     try:
-        import fcntl
-    except ImportError:  # Windows
-        raise StateError("this file can only be written on a POSIX system") from None
-    try:
         file = path.with_name(f".{path.name}.lock").open("a")
     except OSError as error:
         why = error.strerror or type(error).__name__
         raise StateError(f"{path.name} can't be written: {why}") from None
-    with file:
-        fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    with file, _exclusive(file.fileno(), wait):
+        yield
+
+
+@contextmanager
+def _exclusive(handle: int, wait: bool) -> Iterator[None]:
+    """Hold the lock of an open lock file."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        # A lock starts where the file stands, so every writer goes to its first byte.
+        os.lseek(handle, 0, os.SEEK_SET)
+        while True:
+            try:
+                # LK_LOCK gives up after ten tries, so the waiting is done here.
+                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EDEADLK):
+                    raise
+                if not wait:
+                    raise BlockingIOError(error.errno, error.strerror) from None
+            time.sleep(_RETRY_SECONDS)
+        try:
+            yield
+        finally:
+            os.lseek(handle, 0, os.SEEK_SET)
+            msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield
 
 
@@ -436,7 +467,23 @@ def replace_file(path: Path, text: str) -> None:
             os.fsync(file.fileno())
         # The server can run as another user than the replay.
         os.chmod(name, path.stat().st_mode & 0o777 if path.exists() else 0o644)
-        os.replace(name, path)
+        _replace(name, path)
     except BaseException:
         Path(name).unlink(missing_ok=True)
         raise
+
+
+def _replace(source: str, path: Path) -> None:
+    """Put a file in the place of another one.
+
+    Windows refuses while somebody, such as a server, reads the old file.
+    """
+    tries = _REPLACE_TRIES if sys.platform == "win32" else 1
+    for left in reversed(range(tries)):
+        try:
+            os.replace(source, path)
+            return
+        except PermissionError:
+            if not left:
+                raise
+        time.sleep(_RETRY_SECONDS)

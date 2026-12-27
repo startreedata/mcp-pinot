@@ -214,7 +214,7 @@ def match(
     """Compare the words of a question with every name in a model.
 
     With the facts of the table, only what can be used counts. Without them, ``held``
-    are the verified queries that can't be used.
+    are the parts that are known to be unusable, written as ``kind[id]``.
     """
     usable = _usable(model, bound, held)
     metrics = [item for item in model.metrics if usable("metrics", item.id)]
@@ -411,7 +411,7 @@ def _usable(
     if bound:
         return bound.usable
     stale = model.stale if isinstance(model, StaleModel) else frozenset()
-    stale |= {f"verified_queries[{name}]" for name in held}
+    stale |= frozenset(held)
     return lambda part, name: f"{part}[{name}]" not in stale
 
 

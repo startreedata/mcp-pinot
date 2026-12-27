@@ -7,6 +7,11 @@ from typing import Any
 from mcp_pinot.semantic.evaluation import CasesError, _parse, _read
 
 BENCHMARK_FORMAT = "pinot.semantic.benchmark/v1"
+# The source rows and the models, pinned apart from the cases, which may grow.
+INPUT_PINS = {
+    "data/": "benchmark_data_sha256",
+    "models/": "benchmark_models_sha256",
+}
 
 
 def folder_sha(folder: Path) -> str:
@@ -21,17 +26,24 @@ def folder_sha(folder: Path) -> str:
 
 
 def benchmark_inputs(root: Path) -> tuple[dict[str, Any], dict[str, str]]:
-    """Return the checked manifest and the two digests pinned by prepare."""
+    """Return the checked manifest and the digests pinned by prepare."""
     data = _read(root / "manifest.json", 20_000_000)
     stated = _parse(data)
     if not isinstance(stated, dict) or stated.get("format") != BENCHMARK_FORMAT:
         raise CasesError([f"{root}/manifest.json isn't {BENCHMARK_FORMAT}"])
     if problems := _check_files(root, stated):
         raise CasesError(problems)
-    return stated, {
+    from examples.semantic_benchmark.build import corpus_sha
+
+    pins = {
         "benchmark_manifest_sha256": hashlib.sha256(data).hexdigest(),
         "benchmark_corpus_sha256": stated["corpus_sha256"],
     }
+    for prefix, key in INPUT_PINS.items():
+        files = stated["files"]
+        if part := {n: sha for n, sha in files.items() if n.startswith(prefix)}:
+            pins[key] = corpus_sha(part)
+    return stated, pins
 
 
 def _check_files(root: Path, stated: dict[str, Any]) -> list[str]:

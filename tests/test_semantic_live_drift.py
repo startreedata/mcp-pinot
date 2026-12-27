@@ -289,6 +289,36 @@ def test_the_copies_of_the_agent_profile_are_held_too(site):
     assert [reason.code for reason in refused.value.reasons] == ["STALE_MODEL"]
 
 
+@pytest.mark.parametrize(
+    ("column", "kind", "metrics_left"),
+    [("ts", "TIMESTAMP", False), ("city", "INT", True)],
+    ids=["whole", "partial"],
+)
+def test_discovery_keeps_a_known_hold_without_the_table(
+    site, monkeypatch, column, kind, metrics_left
+):
+    pinot, folder, lock = site
+    service = server._load_semantic_models(str(folder), lock)
+    # One caller only shows what is there, so that the other one has read nothing.
+    [before] = granted(service).find_metrics(FindRequest()).content["datasets"]
+    scoped = granted(service)
+    asked = FindRequest(query="event count by city")
+    change(pinot, service, retype(column, kind))
+    assert codes(verified(service)) == ["STALE_MODEL"]
+
+    def down(name):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(pinot, "get_table_definition", down)
+    [found] = scoped.find_metrics(FindRequest()).content["datasets"]
+    assert found.get("metrics", []) == (before["metrics"] if metrics_left else [])
+    assert "verified_queries" not in found
+    assert "city" not in [item["id"] for item in found.get("dimensions", [])]
+    answer = scoped.find_metrics(asked).content
+    assert "city" not in json.dumps(answer.get("next_step", ""))
+    assert "by_city" not in json.dumps(answer)
+
+
 def test_an_exact_count_in_sql_sees_a_change_before_the_refresh(site):
     pinot, folder, lock = site
     service = server._load_semantic_models(str(folder), lock)

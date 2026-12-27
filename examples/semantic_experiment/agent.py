@@ -597,7 +597,7 @@ def _servers(
 ) -> list[tuple[FastMCP, frozenset[str]]]:
     """Build the servers of one session, each with the tool names taken from it."""
     names = frozenset(label.split()[0] for label in TOOLS[arm])
-    legacy = frozenset()
+    legacy: frozenset[str] = frozenset()
     if arm == "A":
         legacy = names
     elif arm == "A'":
@@ -1216,7 +1216,7 @@ def _windows(calls: list[dict[str, Any]], models: Loaded | None) -> list[Window]
         if (result := _result(call)) is None or not result[0]:
             continue
         time, rows = content.get("time"), content["rows"]
-        zone = zones.get((content.get("provenance") or {}).get("model"))
+        zone = zones.get((content.get("provenance") or {}).get("model", ""))
         if not zone or len(rows) != 1 or not isinstance(time, Mapping):
             continue
         if time.get("grain", "total") != "total" or not {"start", "end"} <= set(time):

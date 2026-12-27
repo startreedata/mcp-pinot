@@ -11,6 +11,8 @@ from pathlib import Path
 
 LOCK = Path(__file__).with_name("arm_a.lock.json")
 AGENT = Path(__file__).with_name("agent.py")
+# The manifest artifact with the package that prepare ran on, for the other arms.
+CANDIDATE = "candidate_package_sha256"
 
 
 def lock() -> dict[str, str]:
@@ -50,5 +52,9 @@ def stamp(sha: str) -> str:
     return f"mcp_pinot={sha[:16]}"
 
 
+def ran_on(runner: str | None, sha: str) -> bool:
+    return stamp(sha) in (runner or "").split()
+
+
 def ran_on_pin(runner: str | None) -> bool:
-    return stamp(lock()["package_sha256"]) in (runner or "").split()
+    return ran_on(runner, lock()["package_sha256"])

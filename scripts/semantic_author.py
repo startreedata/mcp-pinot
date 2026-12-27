@@ -7,7 +7,7 @@
     not migrated at all.
 
 ``describe``
-    Ask a LiteLLM-compatible endpoint on this machine to suggest descriptions and
+    Ask LiteLLM on this machine, at http://127.0.0.1:4000, to suggest descriptions and
     synonyms from names alone, into a separate file that is marked as unreviewed.
 
 Exit codes: 0 done, 1 nothing was written, 2 a draft was written that doesn't load yet.
@@ -17,13 +17,11 @@ import argparse
 from collections.abc import Mapping, Sequence
 import copy
 import http.client
-import ipaddress
 import json
 from pathlib import Path
 import sys
 import tempfile
 from typing import Any
-from urllib.parse import urlsplit
 
 import yaml
 
@@ -34,6 +32,7 @@ FORMAT = "pinot.semantic/v0"
 UNRESOLVED = "unresolved_migration"
 _MAX_BYTES = 1024 * 1024
 _EXPOSURE = ("none", "enumerated", "live_lookup")
+_ENDPOINT = "http://127.0.0.1:4000/v1"
 
 
 class Refused(ValueError):
@@ -393,8 +392,8 @@ def convert(source: object) -> tuple[dict[str, Any], list[str]]:
     new["metrics"] = [
         _metric(item, report) for item in _items(old.pop("metrics", None), "metrics")
     ]
-    if found := _queries(old.pop("verified_queries", None), report):
-        new["verified_queries"] = found
+    if queries := _queries(old.pop("verified_queries", None), report):
+        new["verified_queries"] = queries
     if rules := old.pop("rules", None):
         new["rules"] = rules
     new["policy"] = _policy(old.pop("policy", None), report)
@@ -492,20 +491,10 @@ def targets(model: Model) -> list[dict[str, str]]:
     return found
 
 
-def _loopback(endpoint: str) -> tuple[str, int, str]:
-    """Take only an http URL whose host is a loopback address, not a name."""
-    try:
-        url = urlsplit(endpoint)
-        is_local = ipaddress.ip_address(url.hostname or "").is_loopback
-        port = url.port
-    except ValueError:
-        is_local, port = False, None
-    if not is_local or url.scheme != "http" or url.username or url.query or not port:
-        raise Refused(
-            "the endpoint has to be such as http://127.0.0.1:4000/v1, with a loopback "
-            "address and a port"
-        )
-    return str(url.hostname), port, url.path.rstrip("/") + "/chat/completions"
+def _check_endpoint(endpoint: str) -> None:
+    """Take only the one endpoint. No part of it is used to make the request."""
+    if endpoint != _ENDPOINT:
+        raise Refused(f"the endpoint has to be exactly {_ENDPOINT}")
 
 
 _PROMPT = (
@@ -518,7 +507,7 @@ _PROMPT = (
 
 def ask(endpoint: str, name: str, items: list[dict[str, str]], timeout: float) -> str:
     """Post one request. No proxy is used and no redirect is followed."""
-    host, port, path = _loopback(endpoint)
+    _check_endpoint(endpoint)
     body = {
         "model": name,
         "temperature": 0,
@@ -527,10 +516,13 @@ def ask(endpoint: str, name: str, items: list[dict[str, str]], timeout: float) -
             {"role": "user", "content": json.dumps({"items": items})},
         ],
     }
-    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    connection = http.client.HTTPConnection("127.0.0.1", 4000, timeout=timeout)
     try:
         connection.request(
-            "POST", path, json.dumps(body), {"Content-Type": "application/json"}
+            "POST",
+            "/v1/chat/completions",
+            json.dumps(body),
+            {"Content-Type": "application/json"},
         )
         response = connection.getresponse()
         data = response.read(_MAX_BYTES + 1)
@@ -596,7 +588,7 @@ def describe(
     source: Path, output: Path, endpoint: str, name: str, timeout: float
 ) -> int:
     """Write suggestions beside a model, which stays as it is."""
-    _loopback(endpoint)
+    _check_endpoint(endpoint)
     try:
         loaded = load_models(source)
     except ModelError as error:

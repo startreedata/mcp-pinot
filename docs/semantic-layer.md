@@ -487,8 +487,9 @@ is the airline model in this format, and the tests load and query it.
 python scripts/semantic_author.py migrate airline_stats.psm.yaml --output airline_stats.draft.yaml
 ```
 
-It never replaces a file and never approves a model. It prints notes on what it changed or
-dropped, which also head the draft. What it can't move or check stays under
+It never replaces a file or approves a model. It prints migration notes and adds them
+as comments to YAML drafts. Use `--output draft.json` for JSON without comments.
+What it can't move or check stays under
 `unresolved_migration`, and the server refuses the draft until you have settled those
 entries and removed the key. Exit status 0 means that the draft loads offline, 2 that it
 doesn't yet, and 1 that nothing was written, as for a model for one tenant. Review the

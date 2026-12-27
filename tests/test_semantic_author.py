@@ -39,16 +39,17 @@ def run(tmp_path, document, name="draft.yaml"):
     return author.main(["migrate", str(source), "--output", str(output)]), output
 
 
-def test_a_clean_draft_loads_unapproved_and_is_never_overwritten(tmp_path):
-    code, output = run(tmp_path, proposal())
+@pytest.mark.parametrize("name", ["draft.yaml", "draft.json", "draft.JSON"])
+def test_a_clean_draft_loads_unapproved_and_is_never_overwritten(tmp_path, name):
+    code, output = run(tmp_path, proposal(), name)
     assert code == 0
-    model = load_models(output).models["draft.yaml"]
+    model = load_models(output).models[name]
     assert model.status == "draft"
     assert model.policy.read_query == "refuse"
     assert model.dimension["region"].lookup
 
     before = output.read_bytes()
-    assert run(tmp_path, proposal())[0] == 1
+    assert run(tmp_path, proposal(), name)[0] == 1
     assert output.read_bytes() == before
 
 
@@ -124,7 +125,8 @@ def test_a_model_for_one_tenant_is_not_migrated(tmp_path, extra):
     assert not output.exists()
 
 
-def test_describe_sends_names_only_and_keeps_the_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", ["yaml", "json"])
+def test_describe_sends_names_only_and_keeps_the_model(tmp_path, monkeypatch, suffix):
     document, _ = author.convert(
         proposal(
             columns={
@@ -159,12 +161,13 @@ def test_describe_sends_names_only_and_keeps_the_model(tmp_path, monkeypatch):
         return json.dumps({"items": [{**found, "expression": "1"}, invented]})
 
     monkeypatch.setattr(author, "ask", answer)
-    output = tmp_path / "suggestions.yaml"
+    output = tmp_path / f"suggestions.{suffix}"
     args = ["describe", str(source), "--output", str(output), "--model", "local"]
     assert author.main([*args, "--endpoint", "http://127.0.0.1:4000/v1"]) == 0
     assert {item["id"] for item in sent} == {"order_count", "region"}
     assert "SEKRIT" not in json.dumps(sent)
-    written = yaml.safe_load(output.read_text(encoding="utf-8"))
+    parse = json.loads if suffix == "json" else yaml.safe_load
+    written = parse(output.read_text(encoding="utf-8"))
     assert written["reviewed"] is False
     assert written["suggestions"] == [
         {

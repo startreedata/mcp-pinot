@@ -422,11 +422,13 @@ def _read(path: Path) -> object:
 
 
 def _write(path: Path, comments: Sequence[str], document: object) -> None:
-    """Write JSON, which is also YAML, below comments. Never replace a file."""
+    """Write JSON, below comments unless the file is .json. Never replace a file."""
     text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
     if _parsed_yaml(text) != document:
         raise Refused("some text can't be written safely")
     head = "".join(f"# {' '.join(line.split())}\n" for line in comments)
+    if path.suffix.lower() == ".json":
+        head = ""  # The loader reads this suffix as strict JSON.
     try:
         with path.open("x", encoding="utf-8") as file:
             file.write(head + text)

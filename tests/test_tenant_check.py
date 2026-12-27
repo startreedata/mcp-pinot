@@ -132,6 +132,11 @@ async def test_new_rows_of_b_leave_a_unchanged(tmp_path, monkeypatch, server_log
     assert failed("request id", reused)
 
 
+@pytest.mark.parametrize("answer", [{"time": None}, {"dataset": {"time": None}}])
+def test_a_null_time_is_preserved_for_comparison(answer):
+    assert check._stable(answer, "No time") == (answer, "No time")
+
+
 def test_the_clock_can_also_be_a_value_in_the_answer():
     instant = "2026-11-07T19:00:00-05:00"
     answer = {"time": {"now": instant, "end": instant}, "rows": [[instant]]}

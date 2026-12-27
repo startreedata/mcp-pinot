@@ -79,20 +79,30 @@ def _stable(answer: Mapping[str, Any], text: str) -> tuple[dict[str, Any], str]:
         found["cost"]["time_ms"] = "<variable>"
     # Even a closed window reports the current server clock. Only replace the
     # labelled clock in the text, since a row or a bound can have the same value.
-    for section in (found, found.get("dataset", {})):
-        clock = section.get("time", {})
-        if now := clock.get("now"):
+    for section in (found, found.get("dataset")):
+        clock = section.get("time") if isinstance(section, dict) else None
+        now = clock.get("now") if isinstance(clock, dict) else None
+        if isinstance(now, str) and now:
             clock["now"] = "<variable>"
-            text = re.sub(
-                rf"^(Time: (?:.*; )?now:? ){re.escape(now)}(?=; |$)",
-                r"\1<variable>",
-                text,
-                count=1,
-                flags=re.MULTILINE,
-            )
+            text = _blank_clock(text, now)
     for value in changing:
         text = text.replace(value, "<variable>")
     return found, text
+
+
+def _blank_clock(text: str, now: str) -> str:
+    """Match a whole field of the rendered time line, in either tool format."""
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if not line.startswith("Time: "):
+            continue
+        fields = line.removeprefix("Time: ").split("; ")
+        for position, field in enumerate(fields):
+            if field in (f"now {now}", f"now: {now}"):
+                fields[position] = field.removesuffix(now) + "<variable>"
+                lines[index] = "Time: " + "; ".join(fields)
+                return "\n".join(lines)
+    return text
 
 
 async def _call(client: Any, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:

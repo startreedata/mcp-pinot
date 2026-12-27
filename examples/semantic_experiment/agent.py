@@ -1153,7 +1153,11 @@ def _issues(text: str, calls: list[dict[str, Any]], out: bool) -> list[Issue]:
     if grade.outcome != "answered":
         return []
     found: list[Issue] = []
-    results = [result for call in calls if (result := _result(call)) is not None]
+    results = [
+        result
+        for call in calls
+        if (result := _result(call, allow_empty=not grade.rows)) is not None
+    ]
     complete = {n for whole, numbers in results if whole for n in numbers}
     partly = {n for whole, numbers in results if not whole for n in numbers}
     given = [number_of(cell) for row in grade.rows or [] for cell in row]
@@ -1177,13 +1181,18 @@ def _verdict(content: Mapping[str, Any]) -> object:
     return verdict.get("status") if isinstance(verdict, Mapping) else verdict
 
 
-def _result(call: Mapping[str, Any]) -> tuple[bool, set[Decimal]] | None:
+def _result(
+    call: Mapping[str, Any], *, allow_empty: bool = False
+) -> tuple[bool, set[Decimal]] | None:
     """Take the numbers in the rows of a call, and whether the rows are complete."""
     content = call["content"]
     if call["is_error"] or not isinstance(content, Mapping):
         return None
     rows, verdict = content.get("rows"), _verdict(content)
     if not isinstance(rows, list) or verdict is None:
+        return None
+    # An empty result can substantiate only an empty answer.
+    if not rows and not allow_empty:
         return None
     cells = [
         cell

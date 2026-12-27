@@ -438,12 +438,15 @@ def _study_gaps(loaded: Loaded) -> list[str]:
             f"{len(manifest.models)} models from {len(families)} families, the design"
             f" has at least {MIN_MODELS} from {MIN_FAMILIES}"
         )
-    allowed = sum(
-        entry.kind == "cost" and loaded.cases[entry.id].expect.rows is not None
+    costs = Counter(
+        loaded.cases[entry.id].expect.status
         for entry in manifest.cases
+        if entry.kind == "cost"
     )
-    if allowed:
+    if allowed := costs["complete"] + costs["truncated"]:
         gaps.append(f"{allowed} cost cases expect rows, so they test no refusal")
+    if clarify := costs["needs_clarification"]:
+        gaps.append(f"{clarify} cost cases expect clarification instead of refusal")
     return gaps
 
 
@@ -567,6 +570,17 @@ def build(
         for name in kinds
         if (why := _fit(kinds[name], cases[name]))
     ]
+    # Power and the bootstrap need distinct questions within a scope.
+    prompts: set[tuple[str, str]] = set()
+    for entry in manifest.cases:
+        if entry.kind not in ACCURACY_KINDS:
+            continue
+        question = entry.question or loaded.cases[entry.id].description
+        key = (entry.scope or "internal", " ".join(question.split()))
+        if key in prompts:
+            problems.append(f"duplicate accuracy question under another id: {entry.id}")
+            break
+        prompts.add(key)
     if problems:
         raise CasesError(problems)
     gaps = design_gaps(loaded, path.parent)

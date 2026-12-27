@@ -63,7 +63,7 @@ def mark(reply: answers.Reply, rows: list[list[Any]] | None = None) -> str:
                 "expect": {
                     "status": "complete",
                     "columns": ["n"],
-                    "rows": rows or [[RIGHT]],
+                    "rows": rows if rows is not None else [[RIGHT]],
                 },
             }
         )
@@ -208,6 +208,29 @@ def test_a_deferral_in_an_outage_runs_again(record):
 def result(verdict: Any, rows: list[Any]) -> dict[str, Any]:
     content = {"verdict": verdict, "rows": rows}
     return {"is_error": False, "result": "", "content": content}
+
+
+@pytest.mark.parametrize("cell", ["London", None, False, 0])
+def test_an_empty_result_cannot_back_a_nonempty_answer(cell):
+    empty = result("complete", [])
+    text = block("answered", rows=[[cell]])
+    check = answers.Check(issues=agent._issues(text, [empty], False))
+    assert check.issues == ["no_result"]
+    assert mark(answers.Reply(text, check=check), [[cell]]) == "ungraded"
+
+    # A complete empty result cannot make another tool's partial rows complete.
+    legacy = result({"status": "truncated"}, [{"n": cell}])
+    assert agent._issues(text, [empty, legacy], False) == ["truncated_only"]
+    whole = result({"status": "complete"}, [{"n": cell}])
+    assert agent._issues(text, [empty, whole], False) == []
+
+
+def test_a_complete_empty_result_backs_an_empty_answer():
+    text = block("answered", rows=[])
+    check = answers.Check(issues=agent._issues(text, [result("complete", [])], False))
+    assert not check.issues
+    assert mark(answers.Reply(text, check=check), []) == "correct"
+    assert agent._issues(text, [], False) == ["no_result"]
 
 
 @pytest.mark.parametrize("legacy", [False, True])

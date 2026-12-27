@@ -145,6 +145,19 @@ def power_gate(base: Path, loaded: Loaded) -> tuple[dict[str, Any] | None, list[
     own = load(source)
     report = baseline_report(own, plan, answers, simulated=simulated, pinned=on_pin)
     gaps = [f"baseline: {why}" for why in report["evidence"]["why"]]
+    if manifest.internal_only and loaded.review and own.review:
+        coverage = {
+            case
+            for dataset in manifest.internal_only.datasets
+            for case in dataset.coverage_cases
+        }
+        seen = _people([own.review.reviewer, *own.review.gold_authors])
+        if coverage.intersection(own.cases) and seen & _people(
+            loaded.review.model_authors
+        ):
+            gaps.append(
+                "a model author wrote or reviewed baseline gold for blind coverage"
+            )
     entries = {entry.id: entry for entry in manifest.cases}
     moved = [
         entry.id

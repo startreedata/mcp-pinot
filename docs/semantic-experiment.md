@@ -43,7 +43,7 @@ This route needs no partner. It decides for internal audiences and defers the te
 
 ### 1. Freeze the coverage questions, then author the models
 
-Choose `product_analytics` and a second internal dataset. For each, someone who won't write its semantic model picks the coverage questions and keeps them. Note the custodian and the date. Then write the models and log every hour with a name and a date.
+Choose `product_analytics` and a second internal dataset. For each, someone who won't write its semantic model picks the coverage questions and keeps them. Note the custodian and the date. Then write the models and log every hour with a name and a date. If a coverage question appears in the baseline, keep the study's model authors out of both writing and reviewing the baseline gold.
 
 ### 2. Seal the gold
 
@@ -93,13 +93,15 @@ python -m examples.semantic_experiment plan experiment.json -o plan.json
 
 `plan` works the power out again from the pinned baseline answers, not from the report. If the study is too small for ten points, it is refused before any session runs, and says how many questions it needs. To add accuracy cases, copy the sealed folder to a new one, add them to its `study.json` and seal that. Leave the old folder as it is, since the pinned baseline is checked against it. The baseline stays valid as long as its 40 cases, the agent's instructions, its models and every file under `data/` and `models/` stay the same. The review record also has to approve `benchmark_data_sha256` and `benchmark_models_sha256`, so a change there needs a new review and a new baseline.
 
-With the design's counts, three models and three repeats, this plans 6,156 sessions. Run `prepare` from the checkout that you're studying: it records that checkout's `mcp_pinot` as `candidate_package_sha256`, which has to differ from arm A's. Run arm A on the pinned package into one file and the other arms on the candidate into another, then analyse them together:
+With the design's counts, three models and three repeats, this plans 6,156 sessions. Run `prepare` from the checkout that you're studying: it records that checkout's `mcp_pinot` as `candidate_package_sha256`, which has to differ from arm A's. Run arm A on the pinned package into one file and the other arms on the candidate into another, then analyse them together.
+
+Even an internal study includes reviewed identity cases in C and T. For the candidate run, save the [tenant trial wrapper](semantic-runner.md#tenant-trials) as `run_study.py` in the checkout. Supply a separate client for each tenant and a `tenant_rows` function that counts foreign rows. The plain command line lacks these inputs and declines those trials.
 
 ```bash
 PYTHONPATH="$PWD/arm-a:$PWD" python -P -m examples.semantic_experiment run \
     experiment.json plan.json --only-arm A --model-api http://127.0.0.1:11434/v1 \
     --benchmark study --evidence evidence-a -o answers-a.json
-python -m examples.semantic_experiment run experiment.json plan.json \
+python run_study.py run experiment.json plan.json \
     --only-arm "A'" --only-arm B --only-arm C --only-arm D --only-arm T \
     --model-api http://127.0.0.1:11434/v1 --benchmark study --evidence evidence-rest \
     -o answers-rest.json
@@ -259,7 +261,7 @@ With 50 held-out questions, three models and three repeats, that is 174 cases fo
 
 A plan is `binding: true` only when every one of these holds:
 
-- the case counts are the design's, and all 14 cost cases have to be refused;
+- the case counts are the design's, accuracy prompts are distinct within each scope, and all 14 cost cases have to be refused;
 - the identity cases name at least two tenants;
 - a finished, binding arm A baseline is pinned, and the study is large enough to detect ten points for each audience it decides on;
 - arm A and the agent's instructions are pinned, which `prepare` does;

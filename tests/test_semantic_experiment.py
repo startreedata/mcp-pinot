@@ -1244,13 +1244,20 @@ INTERNAL_LOG = {"format": analysis.AUTHORING_FORMAT, "entries": [
 
 
 def _baseline_of(
-    tmp: Path, root: Path, decide: Decide, runner: str = ON_PIN
+    tmp: Path,
+    root: Path,
+    decide: Decide,
+    runner: str = ON_PIN,
+    baseline_review: dict[str, Any] | None = None,
 ) -> list[str]:
     """Run the baseline half of the workflow, and return its three files."""
     models = str(_models(tmp))
     out = tmp / "baseline.json"
     draft, _ = prepare(root, Path(models), out, stage="baseline")
-    review = str(_approve(tmp, "baseline-review.json", draft))
+    record = _approve(tmp, "baseline-review.json", draft)
+    if baseline_review:
+        record.write_text(json.dumps(json.loads(record.read_text()) | baseline_review))
+    review = str(record)
     assert main(["prepare", str(root), "--models", models, "--stage", "baseline",
                  "--review", review, "-o", str(out)]) == 0  # fmt: skip
     frozen_file, answered = tmp / "baseline-plan.json", tmp / "baseline-answers.json"
@@ -1272,10 +1279,11 @@ def _internal_only(
     decide: Decide = _one_wrong,
     extra_pulse: int = 0,
     runner: str = ON_PIN,
+    baseline_review: dict[str, Any] | None = None,
 ) -> Path:
     """The whole route without a partner: seal, baseline, review and prepare."""
     root = _study_folder(tmp, extra_pulse)
-    baseline = _baseline_of(tmp, root, decide, runner)
+    baseline = _baseline_of(tmp, root, decide, runner, baseline_review)
     (tmp / "internal.json").write_text(json.dumps(internal))
     (tmp / "authoring.json").write_text(json.dumps(log))
     options = {
@@ -1807,6 +1815,26 @@ def test_a_study_too_small_for_ten_points_is_refused_until_enlarged(tmp_path: Pa
     assert enlarged["power"]["audiences"]["internal"]["cases"] == 112
 
 
+@pytest.mark.parametrize("stage", ["baseline", "study"])
+def test_repeating_an_accuracy_question_cannot_add_power(tmp_path: Path, stage: str):
+    manifest = _internal_only(tmp_path)
+    if stage == "baseline":
+        manifest = tmp_path / "baseline.json"
+    assert plan.build(manifest)["binding"]
+    data = json.loads(manifest.read_text())
+    # For a study, change only cases outside the pinned baseline.
+    entries = {item["id"]: item for item in data["cases"]}
+    first, second = (0, 2) if stage == "baseline" else (1, 3)
+    prompt = entries[f"pulse-{first:03d}"].pop("question")
+    entries[f"pulse-{second:03d}"]["question"] = f"  {prompt}  "
+    review = _approve(tmp_path, data["review"]["record_file"], data)
+    data["review"]["record_sha256"] = hashlib.sha256(review.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(data))
+    for allow_partial in (False, True):
+        with pytest.raises(CasesError, match="duplicate accuracy question"):
+            plan.build(manifest, allow_partial=allow_partial)
+
+
 def test_a_baseline_without_variance_or_with_a_gap_gives_no_power(tmp_path: Path):
     for name, decide in (
         ("flat", well),
@@ -1873,20 +1901,25 @@ def test_the_reviewer_has_to_be_independent(tmp_path: Path, change, gap):
     assert gap in _gaps(manifest)
 
 
-def test_cost_cases_that_expect_rows_and_one_tenant_never_bind(tmp_path: Path):
+def test_cost_cases_need_refusals_and_identity_needs_two_tenants(tmp_path: Path):
     manifest = setup(tmp_path, FULL)
     data = json.loads(manifest.read_text())
     cases = json.loads((tmp_path / "cases.json").read_text())["cases"]
     for case in cases:
         if case["id"] == "cost-000":
             case["expect"] = _expect("pulse-000", "pulse")
+        if case["id"] == "cost-001":
+            case["expect"] = _expect("refuse-001", "refuse")
     data["cases_sha256"] = _write_cases(tmp_path / "cases.json", cases)
     for entry in data["cases"]:
+        if entry["id"] == "cost-001":
+            entry.update(SCRIPTED)
         if entry["kind"] == "identity":
             entry["scope"] = "tenant_alpha"
     manifest.write_text(json.dumps(data))
     gaps = _gaps(manifest)
     assert "1 cost cases expect rows" in gaps
+    assert "1 cost cases expect clarification" in gaps
     assert "fewer than two tenants" in gaps
 
 
@@ -2135,3 +2168,27 @@ def test_the_example_study_is_valid_and_synthetic(tmp_path: Path):
     path = ROOT / "examples" / "semantic_benchmark" / "study.example.json"
     study = Study.model_validate_json(path.read_bytes())
     assert {case.source for case in study.cases} == {"synthetic"}
+
+
+@pytest.mark.parametrize("role", ["gold_authors", "reviewer"])
+@pytest.mark.parametrize("overlap", [True, False])
+def test_blind_baseline_keeps_model_authors_out_of_coverage(
+    tmp_path: Path, role: str, overlap: bool
+):
+    name = "  model   WRITER "
+    review = {
+        "reviewed_on": "2027-01-04",
+        "model_authors": [],
+        role: [name] if role == "gold_authors" else name,
+    }
+    internal = json.loads(json.dumps(INTERNAL))
+    if not overlap:
+        internal["datasets"][0]["coverage_cases"] = ["pulse-001"]
+    manifest = _internal_only(tmp_path, baseline_review=review, internal=internal)
+    assert plan.build(tmp_path / "baseline.json")["binding"]
+    if overlap:
+        with pytest.raises(CasesError, match=r"model author.*baseline"):
+            plan.build(manifest)
+        assert not plan.build(manifest, allow_partial=True)["binding"]
+    else:
+        assert plan.build(manifest)["binding"]

@@ -586,3 +586,33 @@ def test_verified_ratios_and_filtered_fallbacks(pinot, tables):
     assert count > 0
     first = [1, None, None, -1, None, -1, -1, 2**31 - 1, None, -1, 1, 0, 1]
     assert result["rows"] == [[*first, None, None, count, 24]]
+
+
+@pytest.mark.parametrize(("comparison", "expected"), [("=", -(2**31)), ("<>", None)])
+def test_verified_case_marker(pinot, tables, comparison, expected):
+    # The same stored INT marker should survive only as an explicit empty result.
+    query = {
+        "id": "levels",
+        "question": "What was the highest level?",
+        "verified": {"by": "growth-data", "at": "2026-10-01"},
+        "sql": """
+            SELECT CASE WHEN COUNT(*) > 0 THEN MAX("level")
+                        ELSE -2147483648 END AS "top", COUNT(*) AS "n"
+            FROM "events_table"
+            WHERE {{time_range}} AND "level" = -2147483648 AND "city" OP 'nowhere'
+            LIMIT {{limit}}
+        """.replace('"events_table"', f'"{tables[False]}"').replace(
+            " OP ", f" {comparison} "
+        ),
+    }
+    model = events_model(verified_queries=[query])
+    model["dataset"] |= {"table": tables[False], "default_filters": []}
+    service = serve(pinot, model, now=END + 1)
+    request = VerifiedRequest.model_validate(
+        {"dataset": "events", "id": "levels", "time": {"last": 7, "unit": "day"}}
+    )
+    result = service.run_verified_query(request).content
+    assert result["status"] == "complete", result
+    [[value, count]] = result["rows"]
+    assert (count == 0) is (comparison == "=")
+    assert value == expected

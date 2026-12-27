@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Verified SQL preserves an explicit `CASE` result even when its value matches
+  the missing-value marker of a column returned by another branch.
+
 ## [6.4.0] - 2026-12-27
 
 ### Added

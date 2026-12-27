@@ -16,6 +16,8 @@ import sys
 from typing import Any
 from urllib.parse import urlsplit
 
+from sqlglot import exp
+
 from mcp_pinot.semantic.evaluation import (
     UNUSABLE,
     CasesError,
@@ -222,7 +224,11 @@ def _preflight(
             checks.items(), key=lambda item: item[0][1]
         ):
             try:
-                rows = pinot.execute_query(f'SELECT COUNT(*) FROM "{table}"')  # noqa: S608
+                # The table is one quoted identifier in the tree, never SQL text.
+                name = exp.to_identifier(table, quoted=True)
+                count_all = exp.select(exp.Count(this=exp.Star()))
+                statement = count_all.from_(exp.Table(this=name)).sql()
+                rows = pinot.execute_query(statement)
                 [count] = rows[0].values()
             except Exception as error:  # The client raises many kinds.
                 problems.append(f"can't count {table}: {type(error).__name__}")

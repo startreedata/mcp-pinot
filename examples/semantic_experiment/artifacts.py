@@ -9,6 +9,17 @@ from mcp_pinot.semantic.evaluation import CasesError, _parse, _read
 BENCHMARK_FORMAT = "pinot.semantic.benchmark/v1"
 
 
+def folder_sha(folder: Path) -> str:
+    """One SHA-256 over the relative path and content of every file of a folder."""
+    lines = "".join(
+        f"{path.relative_to(folder).as_posix()}\0"
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}\n"
+        for path in sorted(folder.rglob("*"), key=lambda p: p.as_posix())
+        if path.is_file()
+    )
+    return hashlib.sha256(lines.encode()).hexdigest()
+
+
 def benchmark_inputs(root: Path) -> tuple[dict[str, Any], dict[str, str]]:
     """Return the checked manifest and the two digests pinned by prepare."""
     data = _read(root / "manifest.json", 20_000_000)

@@ -3,9 +3,19 @@
 from typing import Any
 
 import pytest
-from semantic_pinot import FakePinot, events, events_model, events_pinot, events_table
+from semantic_pinot import (
+    FakePinot,
+    events,
+    events_model,
+    events_pinot,
+    events_table,
+    serve,
+)
 from test_agent_answers import GOOD, ask, execution
 from test_semantic_limits import reasons, run, sent, start
+
+from mcp_pinot.semantic import deadlines
+from mcp_pinot.semantic.request import QueryRequest
 
 # Templates for ``ask``, which fills in the conditions. No caller's text goes into them.
 _WHERE = "WHERE {range} AND {bots}"
@@ -192,6 +202,181 @@ def test_exact_distinct_is_class_c_despite_a_filter_index() -> None:
     answer, client = ask(sql, model=model, pinot=pinot)
     assert answer["reasons"][0]["code"] == "COST_CLASS_NOT_ALLOWED"
     assert not client.calls and not pinot.queries
+
+
+_TREE = {
+    "dimensionsSplitOrder": ["platform", "city", "is_bot", "ts"],
+    "functionColumnPairs": ["SUM__amount", "COUNT__*"],
+}
+_LARGE = "SUM(amount) FILTER (WHERE amount > 0)"
+
+
+def _covered(
+    *indexed: str, tree: dict[str, Any] = _TREE
+) -> tuple[FakePinot, dict[str, Any]]:
+    """Make events with a star-tree, and a model that allows no class C."""
+    pinot = events_pinot(
+        tableIndexConfig={
+            "nullHandlingEnabled": True,
+            "invertedIndexColumns": list(indexed),
+            "starTreeIndexConfigs": [tree],
+        }
+    )
+    model = events_model(policy={"allowed_cost_classes": ["A", "B"]})
+    model["dataset"]["default_filters"] = []
+    return pinot, model
+
+
+def _by_platform(total: str) -> str:
+    return (
+        f"SELECT platform, {total} AS total, COUNT(*) AS n FROM events "  # noqa: S608
+        "WHERE {range} AND city = 'city_01' "
+        "GROUP BY platform ORDER BY platform LIMIT 5"
+    )
+
+
+@pytest.mark.parametrize("indexed", [(), ("city",)])
+@pytest.mark.parametrize(
+    "total",
+    [
+        _LARGE,
+        "SUM(amount) FILTER (WHERE amount IS NOT NULL)",
+        f"ABS({_LARGE})",
+        f"{_LARGE} / COUNT(*)",
+    ],
+)
+def test_partly_covered_sql_is_refused_unsent(
+    total: str, indexed: tuple[str, ...]
+) -> None:
+    pinot, model = _covered(*indexed)
+    answer, client = ask(_by_platform(total), model=model, pinot=pinot)
+    assert answer["reasons"][0]["code"] == "COST_CLASS_NOT_ALLOWED"
+    assert "class C" in answer["reasons"][0]["message"]
+    assert not client.calls and not pinot.queries
+
+
+@pytest.mark.parametrize(
+    "total", ["SUM(amount)", "SUM(amount) FILTER (WHERE city = 'city_01')"]
+)
+def test_covered_sql_is_still_sent(total: str) -> None:
+    pinot, model = _covered("city")
+    rows = execution([["web", 100, 3]], ["platform", "total", "n"])
+    answer, client = ask(_by_platform(total), rows, model=model, pinot=pinot)
+    assert len(client.calls) == 1
+    assert answer["cost"]["prediction"]["class"] == "A"
+
+
+def test_indexed_sql_without_a_tree_is_still_class_b() -> None:
+    pinot, model = _covered("country")
+    sql = _by_platform("SUM(amount)").replace("city = 'city_01'", "country = 'US'")
+    rows = execution([["web", 100, 3]], ["platform", "total", "n"])
+    answer, client = ask(sql, rows, model=model, pinot=pinot)
+    assert len(client.calls) == 1
+    assert answer["cost"]["prediction"]["class"] == "B"
+
+
+@pytest.mark.parametrize("own", ["", '"events".'])
+@pytest.mark.parametrize(
+    ("total", "status"),
+    [
+        ('SUM("amount") FILTER (WHERE "amount" > 0) AS "total"', "refused"),
+        ('COUNT(*) FILTER (WHERE "city" = \'city_01\') AS "total"', "complete"),
+    ],
+)
+def test_partly_covered_verified_query_is_refused_unsent(
+    own: str, total: str, status: str
+) -> None:
+    pinot, model = _covered("city")
+    sql = (
+        f'SELECT {own}"platform", {total}, COUNT(*) AS "n"\nFROM "events"\n'
+        f"WHERE {{{{time_range}}}} AND {own}\"city\" = 'city_01'\n"
+        f'GROUP BY {own}"platform"\nORDER BY {own}"platform"\nLIMIT {{{{limit}}}}'
+    )
+    query = {
+        "id": "asked",
+        "question": "How much was it?",
+        "verified": {"by": "growth-data", "at": "2026-10-01"},
+        "sql": sql,
+    }
+    content = run(serve(pinot, model | {"verified_queries": [query]}))
+    assert content["status"] == status
+    assert sent(pinot, 'AS "total"') is (status == "complete")
+    if status == "refused":
+        assert reasons(content) == ["COST_CLASS_NOT_ALLOWED"]
+
+
+@pytest.mark.parametrize(
+    ("total", "status"),
+    [
+        ('PERCENTILETDIGEST("amount", 95, 200)', "refused"),
+        ('PERCENTILETDIGEST("amount", 95, 100)', "complete"),
+        ('DISTINCTCOUNTHLL("user_id", 10)', "refused"),
+        ('DISTINCTCOUNTHLL("user_id")', "refused"),
+        ('DISTINCTCOUNTHLL("user_id", 12)', "complete"),
+    ],
+)
+def test_verified_sketch_with_other_parameters_is_refused_unsent(
+    total: str, status: str
+) -> None:
+    pairs = [
+        ("amount", "PERCENTILETDIGEST", {"compressionFactor": "100"}),
+        ("user_id", "DISTINCTCOUNTHLL", {"log2m": "12"}),
+    ]
+    tree = _TREE | {
+        "dimensionsSplitOrder": [*_TREE["dimensionsSplitOrder"], "amount", "user_id"],
+        "aggregationConfigs": [
+            {
+                "columnName": name,
+                "aggregationFunction": function,
+                "functionParameters": parameters,
+            }
+            for name, function, parameters in pairs
+        ],
+    }
+    pinot, model = _covered("city", tree=tree)
+    # Leaves out the stored defaults, as verified SQL has to.
+    column = total.split('"')[1]
+    query = {
+        "id": "asked",
+        "question": "How much was it?",
+        "verified": {"by": "growth-data", "at": "2026-10-01"},
+        "sql": (
+            f'SELECT {total} FILTER (WHERE "city" = \'city_01\' AND "{column}" > 0) '
+            'AS "total", '
+            'COUNT(*) AS "n"\nFROM "events"\n'
+            "WHERE {{time_range}} AND \"city\" = 'city_01'\nLIMIT {{limit}}"
+        ),
+    }
+    content = run(serve(pinot, model | {"verified_queries": [query]}))
+    assert content["status"] == status
+    assert sent(pinot, 'AS "total"') is (status == "complete")
+    if status == "refused":
+        assert reasons(content) == ["COST_CLASS_NOT_ALLOWED"]
+
+
+@pytest.mark.parametrize("time", [{}, {"grain": "hour"}])
+@pytest.mark.parametrize(
+    ("metric", "status"), [("revenue", "refused"), ("event_count", "complete")]
+)
+def test_partly_covered_metric_is_refused_unsent(
+    metric: str, status: str, time: dict[str, str]
+) -> None:
+    pinot, model = _covered("city")
+    request = QueryRequest.model_validate(
+        {
+            "dataset": "events",
+            "metrics": [metric],
+            "dimensions": ["platform"],
+            "filters": [{"dimension": "city", "values": ["city_01"]}],
+            "time": {"range": {"last": 1, "unit": "day"}, **time},
+        }
+    )
+    with deadlines.agent_budget():
+        content = serve(pinot, model).query_metrics(request).content
+    assert content["status"] == status
+    assert sent(pinot, 'AS "platform"') is (status == "complete")
+    if status == "refused":
+        assert reasons(content) == ["COST_CLASS_NOT_ALLOWED"]
 
 
 def test_a_failed_probe_stops_the_answer_query() -> None:

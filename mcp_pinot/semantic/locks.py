@@ -64,6 +64,19 @@ class Drift:
         return f"{self.subject}: {self.text}"
 
 
+@dataclass(frozen=True, slots=True)
+class TableDrift:
+    """How the table of one approved model differs from its lock.
+
+    ``columns`` are the names, in small letters, of the columns whose facts differ, if
+    nothing else does. With None, the change can't be narrowed to columns, so all of
+    the model has to be taken as stale.
+    """
+
+    found: Sequence[Drift]
+    columns: frozenset[str] | None
+
+
 def lock_text(path: Path, pinot: Pinot, *, segment_stats: bool = False) -> str:
     """Write the lock of every model in a file or a folder, drafts included.
 
@@ -248,13 +261,14 @@ def check_drift(
         loaded = path if isinstance(path, Loaded) else load_models(path)
     except ModelError as error:
         return [Drift("models", line) for line in error.problems]
-    return _compare(loaded, entries, pinot, drafts)
+    definition = _definitions(pinot) if pinot is not None else None
+    return _compare(loaded, entries, definition, drafts)
 
 
 def _compare(
     loaded: Loaded,
     entries: Sequence[Mapping[str, Any]],
-    pinot: Pinot | None,
+    definition: Callable[[str], dict[str, Any] | None] | None,
     drafts: bool,
 ) -> list[Drift]:
     """List the drift of models from the entries of a lock that was read already."""
@@ -275,16 +289,13 @@ def _compare(
     }
     for key in sorted(locked.keys() - models.keys()):
         found.append(Drift(_subject(*key), "is in the lock, but there is no model"))
-    definition = _definitions(pinot) if pinot is not None else None
     for key in sorted(models):
         texts = _drift(models[key], locked.get(key), definition)
         found += [Drift(_subject(*key), text) for text in texts]
     return found
 
 
-def dependency_drift(
-    loaded: Loaded, lock: Path, pinot: Pinot
-) -> dict[str, list[Drift]]:
+def dependency_drift(loaded: Loaded, lock: Path, pinot: Pinot) -> dict[str, TableDrift]:
     """Return the table drift of each approved model that has any, by model id.
 
     Raises LockError for every other drift: a lock or a model file that can't be read,
@@ -296,15 +307,65 @@ def dependency_drift(
     entries = read_lock(lock)
     if unapproved := _compare(loaded, entries, None, drafts=False):
         raise LockError([str(item) for item in unapproved])
-    ids = {
-        _subject(model.id, model.status): model.id
+    approved = {
+        _subject(model.id, model.status): model
         for model in loaded.models.values()
         if model.status == "approved"
     }
+    locked = {_subject(entry["id"], entry["status"]): entry for entry in entries}
+    # Each table is read once, so that what is found and what it means can't differ.
+    definition = _definitions(pinot)
     found: dict[str, list[Drift]] = {}
-    for item in _compare(loaded, entries, pinot, drafts=False):
-        found.setdefault(ids[item.subject], []).append(item)
-    return found
+    for item in _compare(loaded, entries, definition, drafts=False):
+        found.setdefault(item.subject, []).append(item)
+    return {
+        approved[subject].id: TableDrift(
+            items,
+            _changed_columns(approved[subject], locked[subject]["table"], definition),
+        )
+        for subject, items in found.items()
+    }
+
+
+def _changed_columns(
+    model: Model,
+    old: Mapping[str, Any],
+    definition: Callable[[str], dict[str, Any] | None],
+) -> frozenset[str] | None:
+    """Name the columns that account for the whole drift of a table, if they can."""
+    try:
+        payload = definition(model.dataset.table)
+    except LockError:
+        return None
+    table = read_table(model.dataset.table, payload)
+    if table is None or bind(model, table, templates(model)).problem:
+        return None
+    now = _facts(model, table, payload or {}, old)
+    if any(old.get(key) != now.get(key) for key in (old.keys() | now) - {"columns"}):
+        return None
+    was, has = old["columns"], now["columns"]
+    changed = frozenset(
+        name.lower()
+        for name in was.keys() | has.keys()
+        if name not in was or name not in has or was[name] != has[name]
+    )
+    return changed or None
+
+
+def _facts(
+    model: Model,
+    table: Table,
+    payload: Mapping[str, Any],
+    old: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Describe the table as it is now, in the terms of an entry that was locked."""
+    now = _entry(model, table, payload)["table"]
+    # An older lock has no routing, and stays valid without it.
+    if "routing" not in old:
+        now.pop("routing", None)
+    else:
+        now.setdefault("routing", {part: _routing({}) for part in now["parts"]})
+    return now
 
 
 def _drift(
@@ -337,12 +398,7 @@ def _drift(
     if table is None:
         yield f"Pinot has no table {name}"
         return
-    now = _entry(model, table, payload or {})["table"]
-    # An older lock has no routing, and stays valid without it.
-    if "routing" not in entry["table"]:
-        now.pop("routing", None)
-    else:
-        now.setdefault("routing", {part: _routing({}) for part in now["parts"]})
+    now = _facts(model, table, payload or {}, entry["table"])
     yield from _differences(entry["table"], now)
     yield from (f"doesn't fit its table: {it}" for it in _misfits(model, table))
 

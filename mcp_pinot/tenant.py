@@ -17,8 +17,9 @@ tenant. It needs OAuth over HTTP, and nothing in a call can choose the tenant:
 * At load and every ten minutes a proof runs on two canary tenants against the real
   broker: their counts under their own credentials equal the server's counts with
   the predicate, another canary's rows can't be seen, a missing URL parameter and a
-  SET statement fail, and Pinot is at least the configured version. Until it passes,
-  tenants get ``MODEL_UNAVAILABLE``.
+  SET statement fail, and Pinot is at least the configured version. With the first
+  canary, the broker must also flag numGroupsLimit=1 and return max_rows + 1 rows.
+  Until it passes, tenants get ``MODEL_UNAVAILABLE``.
 
 Tenants get no SQL tool, no raw SQL, no table-wide statistics and no shared caches.
 docs/tenant-mode.md says how to stage it. Passing these checks against a staging
@@ -48,6 +49,7 @@ from sqlglot import exp
 
 from . import tenant_proof as proof
 from .pinot_client import PinotClient
+from .semantic.deadlines import COST_CLASSES
 from .semantic.engine import _FIXED_OPTIONS, Refused
 from .semantic.findings import Reason
 from .semantic.model import Model
@@ -122,12 +124,17 @@ class Credential:
 
 @dataclass(frozen=True, slots=True)
 class Tenant:
-    """One tenant: its value in the tenant column, its datasets and its credential."""
+    """One tenant: its value in the tenant column, its datasets and its credential.
+
+    A query also has to be of a class in ``allowed_cost_classes``, as well as in one
+    that its model allows.
+    """
 
     name: str
     value: int | str
     datasets: frozenset[str]
     credential: Credential
+    allowed_cost_classes: frozenset[str] = COST_CLASSES
 
 
 @dataclass(frozen=True, slots=True)
@@ -719,6 +726,7 @@ class Tenancy:
         versions: Versions,
         *,
         windows: Mapping[str, proof.Window],
+        capacity: Mapping[str, proof.Capacity],
         interval: float = PROOF_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         routes: Mapping[str, Connect] | None = None,
@@ -740,6 +748,7 @@ class Tenancy:
         self.routes = dict(routes) if routes else {"": connect}
         self.versions = versions
         self.windows = windows
+        self.capacity = capacity
         self.guard = Guard(self, interval=interval, clock=clock)
         self._clients: dict[str, TenantPinot] = {}
         self._lock = Lock()
@@ -834,6 +843,7 @@ class Tenancy:
                     failures += self._prove_canary(
                         column, window, one, other, route, connect
                     )
+                failures += self._prove_capacity(column, window, first, route, connect)
         if failures:
             return Report("failed", failures=tuple(failures), versions=versions)
         passed = set(self.canaries)
@@ -930,6 +940,49 @@ class Tenancy:
             failures.append(f"{place}: a SET statement isn't refused")
         return failures
 
+    def _prove_capacity(
+        self,
+        column: TenantColumn,
+        window: str,
+        canary: Tenant,
+        route: str,
+        connect: Connect,
+    ) -> list[str]:
+        """Prove that one route reports dropped groups and returns a full result."""
+        place = f"{column.dataset} as canary {canary.name}{_via(route)}"
+        broker = connect(canary, self._parameters(canary))
+        capacity, table = self.capacity[column.dataset], column.table
+        source = (
+            f"FROM {quote(table)} WHERE {window} AND {column.predicate(canary.value)}"
+        )
+        failures: list[str] = []
+        key = quote(capacity.group_by)
+        grouped = f'SELECT {key}, COUNT(*) AS "rows" {source} GROUP BY {key} LIMIT 2'
+        control = _ask(broker, grouped, table)
+        limited = _ask(broker, grouped, table, "numGroupsLimit=1")
+        if not (
+            rls_applied(control)
+            and rls_applied(limited)
+            and proof.group_limit_reported(control, limited)
+        ):
+            failures.append(
+                f"{place}: numGroupsLimit=1 wasn't flagged on two groups of "
+                f"{capacity.group_by}"
+            )
+        wanted = capacity.max_rows + 1
+        rows = f"SELECT {quote(column.column)} {source} LIMIT {wanted}"
+        full = _ask(broker, rows, table)
+        if not (
+            full is not None
+            and rls_applied(full)
+            and proof.all_rows_returned(full, wanted)
+            and all(list(row) == [canary.value] for row in full.rows)
+        ):
+            failures.append(
+                f"{place}: LIMIT {wanted} didn't return {wanted} of the canary's rows"
+            )
+        return failures
+
     def _own_count(
         self,
         column: TenantColumn,
@@ -963,20 +1016,22 @@ def _count_sql(table: str, window: str) -> str:
     return f'SELECT COUNT(*) AS "rows" FROM {quote(table)} WHERE {window}'  # noqa: S608
 
 
-def _send(client: Broker, sql: str, table: str) -> NativeQueryResult:
+def _send(client: Broker, sql: str, table: str, *options: str) -> NativeQueryResult:
     return client.run_generated_query(
         sql,
         table=table,
-        options=_FIXED_OPTIONS,
+        options=(*_FIXED_OPTIONS, *options),
         timeout_ms=_PROOF_TIMEOUT_MS,
         request_id=f"psm-proof-{uuid4().hex[:16]}",
     )
 
 
-def _ask(client: Broker, sql: str, table: str) -> NativeQueryResult | None:
+def _ask(
+    client: Broker, sql: str, table: str, *options: str
+) -> NativeQueryResult | None:
     """Run one statement of the proof. One that fails proves nothing."""
     try:
-        return _send(client, sql, table)
+        return _send(client, sql, table, *options)
     except Exception as error:
         logger.warning("A tenant proof statement failed: %s", type(error).__name__)
         return None
@@ -1084,6 +1139,7 @@ def load_tenancy(
     tenants = _tenants(content.get("tenants"), columns)
     bindings = _bindings(content.get("bindings"), tenants, issuers)
     canaries = _canaries(content.get("proof"), tenants, columns)
+    capacity = _capacity(content["proof"].get("group_by", {}), models, columns)
     ranges = content["proof"].get("windows", {})
     _only(ranges, set(columns), "proof.windows")
     try:
@@ -1161,6 +1217,7 @@ def load_tenancy(
         connect,
         versions,
         windows=windows,
+        capacity=capacity,
         interval=interval,
         clock=clock,
         routes=routes,
@@ -1267,7 +1324,7 @@ def _tenants(content: Any, columns: Mapping[str, TenantColumn]) -> dict[str, Ten
         place = f"tenants.{name}"
         if not _NAME.fullmatch(name):
             raise TenantError(f"{place}: write small letters, digits, - and _.")
-        _only(spec, {"value", "datasets", "credential"}, place)
+        _only(spec, {"value", "datasets", "credential", "allowed_cost_classes"}, place)
         names = spec.get("datasets")
         if (
             not isinstance(names, list)
@@ -1289,8 +1346,22 @@ def _tenants(content: Any, columns: Mapping[str, TenantColumn]) -> dict[str, Ten
                     f"{place}.value: tenant {values[key]} has the same value."
                 )
             values[key] = name
+        classes = spec.get("allowed_cost_classes", sorted(COST_CLASSES))
+        if (
+            not isinstance(classes, list)
+            or not classes
+            or not all(isinstance(it, str) and it in COST_CLASSES for it in classes)
+        ):
+            raise TenantError(
+                f"{place}.allowed_cost_classes: write a list of A, B or C, or leave "
+                "it out."
+            )
         found[name] = Tenant(
-            name, value, frozenset(names), _credential(spec.get("credential"), place)
+            name,
+            value,
+            frozenset(names),
+            _credential(spec.get("credential"), place),
+            frozenset(classes),
         )
     return found
 
@@ -1403,7 +1474,7 @@ def _bindings(
 def _canaries(
     content: Any, tenants: Mapping[str, Tenant], columns: Mapping[str, TenantColumn]
 ) -> tuple[str, str]:
-    _only(content, {"canaries", "windows"}, "proof")
+    _only(content, {"canaries", "windows", "group_by"}, "proof")
     names = content.get("canaries")
     if (
         not isinstance(names, list)
@@ -1419,6 +1490,29 @@ def _canaries(
                 "can't cover it."
             )
     return names[0], names[1]
+
+
+def _capacity(
+    content: Any, models: Mapping[str, Model], columns: Mapping[str, TenantColumn]
+) -> dict[str, proof.Capacity]:
+    """Choose what each capacity canary groups by: the time column unless named."""
+    _only(content, set(columns), "proof.group_by")
+    found: dict[str, proof.Capacity] = {}
+    for dataset, column in columns.items():
+        model = models[dataset]
+        assert model.dataset.time  # noqa: S101 - the proof window needs one.
+        key = content.get(dataset, model.dataset.time.column)
+        if (
+            not isinstance(key, str)
+            or not _COLUMN.fullmatch(key)
+            or key == column.column
+        ):
+            raise TenantError(
+                f"proof.group_by.{dataset}: name a column, not the tenant column, "
+                "with two or more values in the canary's rows."
+            )
+        found[dataset] = proof.Capacity(model.policy.max_rows, key)
+    return found
 
 
 def _audit(content: Any, environ: Mapping[str, str]) -> Audit:

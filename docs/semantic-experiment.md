@@ -54,7 +54,7 @@ The exit codes are as follows.
  "repeats": 3, "seed": 20270310}
 ```
 
-`--partner` takes `{"cases_file": "partner.json", "development": [...], "held_out": [...], "frozen_on": "2027-02-12"}`, with the path relative to that file. `prepare` adds the digests. `--review` pins the review record described below.
+`--partner` takes `{"cases_file": "partner.json", "development": [...], "held_out": [...], "frozen_on": "2027-02-12"}`, with the path relative to that file, and optionally `scopes` and `models_dir`, the folder of the partner's semantic models. `prepare` adds the digests. `--internal-only` takes the block of the [no-partner](#no-partner) route. `--review` pins the review record described below.
 
 ## The manifest
 
@@ -128,12 +128,13 @@ A case that expects `needs_clarification` carries the one scripted reply and the
 
 ### No partner
 
-When there is no partner, leave `partner` out and declare the internal-only route. Add this block to the manifest (by hand, after `prepare`):
+When there is no partner, leave `partner` out and declare the internal-only route. Pass this block as a file to `prepare --internal-only`:
+
 
 ```json
-"internal_only": {"datasets": [
-  {"id": "product_analytics", "coverage_cases": ["pulse.orders_by_day"]},
-  {"id": "<second dataset>", "coverage_cases": ["definition.net_revenue"]}
+{"datasets": [
+  {"id": "product_analytics", "coverage_cases": ["pulse.q01"]},
+  {"id": "<second dataset>", "coverage_cases": ["def.gmv_oct"]}
 ]}
 ```
 
@@ -188,7 +189,7 @@ python run_local.py run experiment.json plan.json --runner local -o real.json
 python run_local.py run experiment.json plan.json --runner local --resume real.json -o real.json
 ```
 
-Use a fresh file for real results. Resuming keeps prior answers and retries missing trials and `retry_later` outcomes. If the previous file or the selected runner is simulated, or the runner has a true `simulated` attribute, the combined file is simulated.
+Use a fresh file for real results. `run` saves the file after every session, won't overwrite one that you don't pass to `--resume`, and takes `--max-sessions`, `--only-arm`, `--only-case` and `--only-model` to run in bounded steps. Resuming keeps prior answers and retries missing trials and `retry_later` outcomes. If the previous file or the selected runner is simulated, or the runner has a true `simulated` attribute, the combined file is simulated.
 
 The function `answer(trial, question, tools) -> str` receives the trial's `arm`, `case`, `model`, `repeat` and `scope`, the question text and the names of available tools. The text defaults to the case description when the manifest omits the question. The function returns the agent's final answer. The harness limits socket connections to loopback and Unix sockets while the function runs. This guard cannot isolate untrusted code. If the runner raises, the harness records a failed answer with the error in its text.
 

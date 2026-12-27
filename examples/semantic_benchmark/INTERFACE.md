@@ -12,6 +12,7 @@ Run from the checkout root:
 python -m examples.semantic_benchmark build --output DIR   # write everything
 python -m examples.semantic_benchmark check DIR            # 0 if DIR is intact and current, else 2
 python -m examples.semantic_benchmark summary              # validate, print counts, write nothing
+python -m examples.semantic_benchmark load DIR             # add the tables to a local Pinot
 ```
 
 `build` is deterministic: the same checkout writes byte-identical files. It refuses a
@@ -23,9 +24,10 @@ folder with other files unless that folder holds an earlier build, or `--force` 
 | --- | --- |
 | `cases.json` | All 140 cases, `format: pinot.semantic.eval/v1`, in a fixed order. The scoring corpus: its SHA-256 is the `cases_sha256` that `python -m mcp_pinot.semantic.evaluation score RUNS DIR/cases.json --coverage-floor F` requires in a runs file. `description` is the question, word for word. |
 | `manifest.json` | `format: pinot.semantic.benchmark/v1`. Hashes, counts, arm lists and per-case metadata. |
-| `models/<scope>/shop_orders.yaml` | The model of each scope: `internal`, `tenant_alpha`, `tenant_beta`. Start the server for a case with `--semantic-models DIR/models/<scope>`. |
+| `models/<scope>/shop_orders.yaml` | The shop model of each scope: `internal`, `tenant_alpha`, `tenant_beta`. Start the server for a case with `--semantic-models DIR/models/<scope>`. |
+| `models/internal/pulse_events.json`, `models/internal/bench_ledger.json` | The internal models of the events and of the ledger. |
 | `replay/<scope>.json` | `pinot.semantic.eval/v1` files for a tool replay with `mcp-pinot semantic eval DIR/models/<scope> DIR/replay/<scope>.json`. They hold the cases of the scope with what the tools should return, plus `<id>.after` cases for the answers after a scripted reply. |
-| `data/<table>.jsonl`, `data/<table>.table.json` | The fixed rows of `bench_orders`, `bench_customers` and `pulse_events`, and a Pinot schema and OFFLINE table config for each. |
+| `data/<table>.jsonl`, `data/<table>.table.json` | The fixed rows of `bench_orders`, `bench_customers`, `pulse_events` and `bench_ledger`, and a Pinot schema and OFFLINE table config for each. |
 
 ## `manifest.json`
 
@@ -33,7 +35,7 @@ Top level:
 
 | Key | Meaning |
 | --- | --- |
-| `benchmark_version` | `1.0.0`. |
+| `benchmark_version` | `1.1.0`. |
 | `cases_sha256` | SHA-256 of `cases.json`. |
 | `corpus_sha256` | SHA-256 over `path\0sha256\n` lines of every file but the manifest, sorted by path. |
 | `files` | `{path: sha256}` for every file but the manifest. |

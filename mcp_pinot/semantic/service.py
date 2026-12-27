@@ -21,7 +21,7 @@ from .engine import Cache, Pinot
 from .findings import Findings, OpenItem, Reason
 from .findings import Path as Place
 from .guard import is_table, mistakes, parse
-from .loader import Loaded, ModelError, load_models, templates
+from .loader import Loaded, ModelError, StaleModel, load_models, templates
 from .lookup import look_up
 from .model import DefaultRange, Model, VerifiedQuery
 from .question import Outcome, Question
@@ -56,6 +56,7 @@ _FACTS_SECONDS = 10
 _MOST_FOLLOW_UPS = 3
 # How many tables the instructions of the server name.
 _NAMED = 20
+_STALE = "its table changed since the owner last checked it"
 # How many characters they have for the names of the tables that are closed to SQL.
 _CLOSED = 200
 
@@ -133,8 +134,16 @@ class Service:
         return service
 
     def session(self, dataset: str) -> Session:
-        """Start to work with the table of a dataset."""
-        return self._open(self.entries[dataset])
+        """Start to work with the table of a dataset, also for SQL of the caller.
+
+        If the table changed since the lock, the whole model has a problem here: only
+        what the server compiles can leave out the parts that are stale.
+        """
+        entry = self.entries[dataset]
+        session = self._open(entry)
+        if isinstance(entry.model, StaleModel):
+            session.bound = replace(session.bound, problem=_STALE)
+        return session
 
     def guide(self, with_names: bool = True) -> str:
         """Tell a client in its instructions what these tools are for.
@@ -177,7 +186,7 @@ class Service:
         closed = {
             model.dataset.table: None
             for model in models
-            if model.policy.read_query == "refuse"
+            if model.policy.read_query == "refuse" or isinstance(model, StaleModel)
         }
         if not closed:
             return True, ""
@@ -205,7 +214,10 @@ class Service:
         ]
 
     def _open(self, entry: Entry) -> Session:
-        return self.source.open(entry.model, entry.templates)
+        session = self.source.open(entry.model, entry.templates)
+        if isinstance(entry.model, StaleModel):
+            session.bound = _without(session.bound, entry.model.stale)
+        return session
 
     def _find(self, name: str, findings: Findings) -> Entry | None:
         """Find a dataset by its id, or by its table."""
@@ -610,6 +622,24 @@ class Service:
             done.follow_ups,
             executed=bool(session.ran),
         )
+
+
+def _without(bound: Bound, stale: frozenset[str]) -> Bound:
+    """Take out the stale parts, as binding does with those that don't fit."""
+    return replace(
+        bound,
+        dimensions={
+            name: item
+            for name, item in bound.dimensions.items()
+            if f"dimensions[{name}]" not in stale
+        },
+        measures={
+            name: item
+            for name, item in bound.measures.items()
+            if f"measures[{name}]" not in stale
+        },
+        problems={**bound.problems, **dict.fromkeys(stale, _STALE)},
+    )
 
 
 def _warn_unchecked(name: str, why: object) -> None:

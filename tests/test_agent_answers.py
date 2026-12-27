@@ -28,7 +28,7 @@ from mcp_pinot.agent_answers import (
 )
 from mcp_pinot.models import QueryExecutionMetadata, QueryExecutionResult
 from mcp_pinot.pinot_client import PinotBrokerQueryError, PinotClient
-from mcp_pinot.semantic.deadlines import agent_budget
+from mcp_pinot.semantic.deadlines import agent_budget, cost_scope, costs
 from mcp_pinot.semantic.findings import Choice, Findings
 from mcp_pinot.semantic.request import FindRequest
 from mcp_pinot.semantic.results import CONTRACT as LEGACY_CONTRACT
@@ -904,3 +904,31 @@ def test_the_text_never_has_rows_that_the_verdict_does_not_allow() -> None:
     assert "777" in render_answer(complete | {"columns": columns, "rows": rows})
     unanswered = render_answer({"verdict": "complete", "answered": False})
     assert unanswered.startswith("UNVERIFIED.")
+
+
+@pytest.mark.parametrize(
+    ("dataset", "granted", "allowed"),
+    [
+        (["A", "B", "C"], "AB", False),
+        (["A", "B", "C"], "C", True),
+        (["C"], "AB", False),
+        (["A"], "C", False),
+    ],
+)
+def test_governed_sql_needs_the_class_from_the_dataset_and_the_caller(
+    dataset: list, granted: str, allowed: bool
+) -> None:
+    """GROUPS is class C here, so both sides have to allow C."""
+    model = events_model(policy={"allowed_cost_classes": dataset})
+    with cost_scope(granted) as cost:
+        answer, client = ask(GROUPS, model=model)
+    assert cost.predicted == "C" and cost.model == "events@1.0.0"
+    assert bool(client.calls) is allowed
+    if not allowed:
+        assert answer["reasons"][0]["code"] == "COST_CLASS_NOT_ALLOWED"
+
+
+def test_a_cost_scope_can_only_narrow_and_ends_with_its_block() -> None:
+    with cost_scope("AB"), cost_scope("ABC") as inner:
+        assert inner.allowed == {"A", "B"}
+    assert costs() is None

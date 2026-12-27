@@ -7,7 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Agent grants and tenant bindings can narrow the model's cost classes. Audit
+  records include model, metric, cost and time information when available.
+  The server writes them under `mcp-pinot.audit` even when `MCP_LOG_LEVEL`
+  is above `INFO`. Update filters that require the old exact logger name.
+- The [benchmark](docs/semantic-benchmark.md) includes a local Pinot loader,
+  independent Pulse answers and a distributed top-ten fixture. Corpus 1.1.0
+  changes the plan hash. Start fresh runs with the new corpus.
+- [Scheduled drift checks](docs/semantic-operations.md) distinguish a live
+  example run from checks and verified answer replay on a configured target.
+
+### Changed
+- Before enabling or restarting tenant mode, provision the first canary with
+  `max_rows + 1` rows in the proof window and two group values in one segment.
+  See [capacity checks](docs/tenant-proof.md#prepare-the-capacity-canary).
+- [Selective startup](docs/semantic-lifecycle.md#serve-the-unaffected-parts)
+  can keep unaffected metrics and verified queries available. A changed table
+  blocks caller SQL and tenant startup. Review and refresh locks for verified
+  SQL where an output alias shadows a column used in a filter or function.
+
 ### Fixed
+- A mixed star-tree and scan plan for filtered aggregates now requires
+  cost class C even with an indexed predicate. Exact distinct counts also
+  require C. See [cost limits](docs/semantic-limits.md).
 - Verified SQL keeps decimal parameters such as `0.0` in functions like `NULLIF`
   even when the same parameter needs an integer literal in a filter.
 

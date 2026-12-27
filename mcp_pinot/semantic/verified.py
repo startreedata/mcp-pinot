@@ -731,6 +731,11 @@ class _Written:
         column = output.column
         if column is None:
             return None
+        if stored and column.hides_default:
+            self.findings.notice(
+                f"The schema doesn't tell what {output.spec.name} stores for a missing "
+                "value, so it may show that for rows without one."
+            )
         if not column.marks_missing and str(column.default) in map(str, stored):
             default = shown_value(column.default)
             self.findings.notice(

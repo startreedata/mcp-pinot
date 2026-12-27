@@ -17,6 +17,7 @@ from . import deadlines
 from .answers import is_total
 from .binding import Bound, BoundTime
 from .expressions import names
+from .loader import StaleModel
 from .model import (
     Dimension,
     Measure,
@@ -754,7 +755,7 @@ def describe(bound: Bound, time: Mapping[str, Any] | None) -> dict[str, Any]:
             **_part_of("verified_queries", queries, _ROOM),
             "rules": [*_shown_rules(model)],
             "sql": "This table isn't open to SQL."
-            if model.policy.read_query == "refuse"
+            if model.policy.read_query == "refuse" or isinstance(model, StaleModel)
             else "",
             "limits": {
                 "max_rows": model.policy.max_rows,

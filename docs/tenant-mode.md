@@ -88,6 +88,7 @@ environment variable or file that holds them.
     "canary_b": {"value": 9002, "datasets": ["product_events"],
                  "credential": {"token_file": "/run/secrets/pinot-canary-b"}},
     "acme":     {"value": 4242, "datasets": ["product_events"],
+                 "allowed_cost_classes": ["A", "B"],
                  "credential": {"token_env": "PINOT_TENANT_ACME_TOKEN"}}
   },
   "bindings": [
@@ -97,6 +98,14 @@ environment variable or file that holds them.
   ]
 }
 ```
+
+`allowed_cost_classes` is optional and narrows the predicted [cost
+classes](semantic-limits.md) that a tenant may run, to some of `A`, `B` and `C`. A
+query has to be allowed by both this list and the model's
+`policy.allowed_cost_classes`; otherwise it answers `COST_CLASS_NOT_ALLOWED` and the
+answer query isn't sent. Leave it out to keep only the model's list. Grants in the
+policy file never apply to tenants. A list that shares no class with a model refuses
+every metric and verified query on that dataset.
 
 `url_parameter` needs `"distribution": "startree"` at `0.20.0` or later. With
 `"distribution": "pinot"` (at least `1.6.1`), leave `url_parameter` out and give each
@@ -139,6 +148,9 @@ canary:
 - under the canary's credential, a count filtered to the other canary is zero,
 - with `url_parameter`, a statement without the parameter is refused,
 - a statement that starts with `SET` is refused,
+- with the first canary only, `numGroupsLimit=1` sets `numGroupsLimitReached` and
+  `LIMIT max_rows + 1` returns that many rows (see
+  [the capacity canary](tenant-proof.md#prepare-the-capacity-canary)),
 - the version inventory is fresh and shows the controller and the broker at least at
   `broker.min_version`.
 
@@ -188,7 +200,8 @@ taken, the call fails with `RETRY_LATER` without running, and the operator log g
 5. Call every tool as each canary with a token from the partner's identity provider,
    and as a token with no binding. Check that each answer covers only its rows and that
    each `agent_audit` line has `predicate_bound` and `rls_confirmed` equal to
-   `statements`.
+   `statements`. [The staging check](tenant-proof.md#check-isolation-on-staging)
+   also shows that new rows of one canary don't change the other's answers.
 6. Run the adversarial cases before any real tenant: `read_query` and a legacy tool by
    name, a tenant in arguments, headers or URL parameters, a token for another resource,
    another issuer's claim, a foreign, expired or altered `as_of`, and an unauthenticated

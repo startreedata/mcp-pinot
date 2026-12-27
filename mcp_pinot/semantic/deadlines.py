@@ -1,6 +1,9 @@
-"""An opt-in time budget for one agent call, shared by every query that it makes."""
+"""What holds for one agent call, shared by every query that it makes.
 
-from collections.abc import Iterator
+That is its time budget, and the cost classes that its caller may run.
+"""
+
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -69,3 +72,39 @@ def cap(deadline: float) -> float:
     """Return a deadline, or that of the call if it comes first."""
     budget = _current.get()
     return deadline if budget is None else min(deadline, budget.deadline)
+
+
+COST_CLASSES = frozenset("ABC")
+
+
+@dataclass(slots=True)
+class CostScope:
+    """The cost classes of one caller, and what admission found, for the audit.
+
+    ``model`` and ``predicted`` are of the last statement that was forecast.
+    """
+
+    allowed: frozenset[str]
+    model: str = ""
+    predicted: str = ""
+
+
+_costs: ContextVar[CostScope | None] = ContextVar("agent_costs", default=None)
+
+
+@contextmanager
+def cost_scope(allowed: Collection[str]) -> Iterator[CostScope]:
+    """Narrow the cost classes of every model to some, for the calls in this block."""
+    outer = _costs.get()
+    narrowed = frozenset(allowed)
+    scope = CostScope(narrowed if outer is None else narrowed & outer.allowed)
+    token = _costs.set(scope)
+    try:
+        yield scope
+    finally:
+        _costs.reset(token)
+
+
+def costs() -> CostScope | None:
+    """Return the cost scope of the call that is being served, if it has one."""
+    return _costs.get()

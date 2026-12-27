@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from collections.abc import Callable
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 
 from examples.semantic_benchmark.build import corpus_sha
 from examples.semantic_experiment import answers
-from examples.semantic_experiment.__main__ import _models, main
+from examples.semantic_experiment.__main__ import _models, _preflight, main
 from examples.semantic_experiment.agent import (
     INSTRUCTIONS,
     JSON_REMINDER,
@@ -25,6 +26,7 @@ from examples.semantic_experiment.agent import (
 from examples.semantic_experiment.artifacts import benchmark_inputs
 import httpx
 import pytest
+import requests
 from semantic_pinot import events_model, events_pinot, events_table
 
 from mcp_pinot import server
@@ -700,3 +702,195 @@ def test_the_command_refuses_a_remote_model(tmp_path, capsys):
     assert code == 2
     assert "loopback" in capsys.readouterr().err
     assert not (tmp_path / "answers.json").exists()
+
+
+def _reply(monkeypatch, content: dict[str, Any], status: int = 200) -> list[dict]:
+    """Make the model API answer with this, and keep what it was sent."""
+    sent: list[dict] = []
+
+    def post(self, url, json):
+        sent.append(json)
+        return httpx.Response(status, json=content)
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    return sent
+
+
+MESSAGE = {"choices": [{"message": {"content": "hi"}}]}
+
+
+def test_the_model_api_attributes_each_turn(monkeypatch):
+    usage = {"prompt_tokens": 7, "completion_tokens": 2}
+    sent = _reply(monkeypatch, {**MESSAGE, "model": "m:latest", "usage": usage})
+    model = LocalApiModel("http://localhost:1/v1", temperature=0, seed=5)
+
+    assert model.complete("m", [], []) == Turn("hi")
+    assert sent[0]["temperature"] == 0 and sent[0]["seed"] == 5
+    assert model.usage == usage
+    model.complete("m", [], [])
+    assert model.prompts == [7, 7]
+
+
+@pytest.mark.parametrize(
+    ("content", "status"),
+    [({**MESSAGE, "model": "another"}, 200), ({}, 404), ({}, 401)],
+)
+def test_another_model_or_a_broken_setup_is_not_the_agents_answer(
+    monkeypatch, models, content, status
+):
+    _reply(monkeypatch, content, status)
+    runner = AgentRunner(LocalApiModel("http://localhost:1/v1"), events_pinot(), models)
+
+    reply = runner(trial("C"), QUESTION, [])
+
+    assert answers.read_grade(reply.text).outcome == "retry_later"
+
+
+def test_a_session_that_cannot_reach_pinot_runs_again(models):
+    def refuse(sql, payload):
+        raise requests.ConnectionError("down")
+
+    pinot = events_pinot()
+    pinot.tamper = refuse
+    model = Scripted(call("query_metrics", **COUNT), Turn(block("failed")))
+
+    reply = AgentRunner(model, pinot, models)(trial("C"), QUESTION, [])
+
+    assert answers.read_grade(reply.text).outcome == "retry_later"
+
+
+def test_a_session_is_bounded_in_time(models):
+    model = Scripted()
+
+    reply = AgentRunner(model, events_pinot(), models, session_seconds=-1)(
+        trial("C"), QUESTION, []
+    )
+
+    assert answers.read_grade(reply.text).outcome == "failed"
+    assert not model.seen
+
+
+def test_partner_questions_use_the_partners_models(models, tmp_path):
+    partner = tmp_path / "partner"
+    partner.mkdir()
+    model = events_model()
+    model["description"] = "The partner's own events."
+    (partner / "events.json").write_text(json.dumps(model), encoding="utf-8")
+    scripted = Scripted(
+        call("describe_dataset", dataset="events"), Turn(block("refused"))
+    )
+
+    runner = AgentRunner(scripted, events_pinot(), models, partner_models=partner)
+    runner(trial("C", partner=True), QUESTION, [])
+
+    assert "partner's own events" in scripted.seen[1][0][-1]["content"]
+
+
+class Counting:
+    def __init__(self, count: int) -> None:
+        self.count = count
+
+    def execute_query(self, sql):
+        return [{"count(*)": self.count}]
+
+
+class Serving:
+    def served(self):
+        return ["m:latest"]
+
+
+def test_preflight_refuses_a_wrong_model_or_wrong_rows(models, tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "events.jsonl").write_text("{}\n{}\n")
+
+    _preflight(Serving(), Counting(2), models, [{"model": "m"}])
+    with pytest.raises(CasesError) as found:
+        _preflight(Serving(), Counting(1), models, [{"model": "other"}])
+
+    assert "doesn't serve other" in str(found.value)
+    assert "has 1 rows, the benchmark 2" in str(found.value)
+
+
+def test_a_run_checkpoints_each_session_and_resumes_in_bounded_steps(tmp_path):
+    plan = {
+        "plan_sha256": "0" * 64,
+        "cases": {"c": {"kind": "trap", "scope": None}},
+        "trials": [
+            {"id": f"{arm}|m|1|c", "arm": arm, "case": "c"} for arm in ("A", "B", "C")
+        ],
+    }
+    saved: list[list[str]] = []
+
+    def keep(content):
+        saved.append([item["trial"][0] for item in content["answers"]])
+
+    def runner(asked, question, tools):
+        return block("refused")
+
+    later = {"trial": "C|m|1|c", "text": block("refused")}
+    done = {later["trial"]: answers.Answer(**later)}
+    found = answers.run(plan, runner, {"c": "q"}, done, most=1, checkpoint=keep)
+
+    # The earlier answer of a later trial is in every checkpoint.
+    assert saved == [["A", "C"]]
+    assert [item["trial"][0] for item in found["answers"]] == ["A", "C"]
+
+
+def test_the_command_runs_a_selected_smoke_session_and_will_not_mix_setups(
+    tmp_path, monkeypatch, capsys
+):
+    source = Path(__file__).resolve().parents[1] / "examples"
+    cases = source / "semantic_eval" / "airline_stats.json"
+    manifest = json.loads(
+        (source / "semantic_experiment" / "manifest.example.json").read_text()
+    )
+    manifest["cases_file"] = str(cases)
+    manifest["cases_sha256"] = hashlib.sha256(cases.read_bytes()).hexdigest()
+    path, plan = tmp_path / "experiment.json", tmp_path / "plan.json"
+    path.write_text(json.dumps(manifest))
+    assert main(["plan", str(path), "--allow-partial", "-o", str(plan)]) == 0
+    _reply(
+        monkeypatch,
+        {"choices": [{"message": {"content": block("refused")}}]},
+    )
+    monkeypatch.setattr(server, "pinot_client", events_pinot())
+    out = tmp_path / "answers.json"
+    run = [
+        "run", str(path), str(plan), "--model-api", "http://localhost:1/v1",
+        "--semantic-models", str(source / "semantic_models"), "--skip-preflight",
+        "--only-arm", "C", "--only-model", "model-b-large", "--max-sessions", "1",
+        "-o", str(out),
+    ]  # fmt: skip
+
+    assert main(run) == 0
+    assert len(json.loads(out.read_text())["answers"]) == 1
+    assert main(run) == 2  # The file is there, and would be overwritten.
+    assert main([*run, "--resume", str(out)]) == 0
+    assert len(json.loads(out.read_text())["answers"]) == 2
+    assert main([*run, "--resume", str(out), "--temperature", "1"]) == 2
+    assert "another model setup" in capsys.readouterr().err
+
+    assert main([*run, "--resume", str(out), "--only-case", "nope"]) == 2
+    assert len(json.loads(out.read_text())["answers"]) == 2
+
+    # A restart on the same target resumes, whatever it signs in with.
+    config = server.pinot_config
+    monkeypatch.setattr(server, "pinot_client", events_pinot())
+    monkeypatch.setattr(
+        server, "pinot_config", replace(config, password="x", token="y")
+    )
+    assert main([*run, "--resume", str(out), "--max-sessions", "1"]) == 0
+    for change in (
+        {"controller_url": "http://localhost:9999"},
+        {"broker_port": config.broker_port + 1},
+        {"database": "other"},
+        {"use_msqe": not config.use_msqe},
+    ):
+        monkeypatch.setattr(server, "pinot_config", replace(config, **change))
+        assert main([*run, "--resume", str(out)]) == 2, change
+        assert "another model setup" in capsys.readouterr().err
+    monkeypatch.setattr(server, "pinot_config", config)
+    own = Namespace(config=replace(config, database="tenant"), broker_parameters={})
+    resume = [*run, "--resume", str(out)]
+    assert main(resume, tenant_clients={"tenant_alpha": own}) == 2
+    assert "another model setup" in capsys.readouterr().err

@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 from fastmcp import Client, FastMCP
 from fastmcp.tools import Tool
 import httpx
+import requests
 
 from mcp_pinot import server
 from mcp_pinot.agent_answers import sql_answer
@@ -64,6 +65,13 @@ INSTRUCTIONS = (
     "which exist. Don't guess names, and if one isn't found, look up the right one "
     "before you give up. Ask for totals, counts and other aggregates directly "
     "instead of adding up rows yourself.\n"
+    "In the rows, put group and time columns first, then the values in the order the "
+    "question names them. Unless it asks for another order, sort by the group and "
+    "time columns. Don't round. Give shares and rates as fractions of 1 and money in "
+    "dollars, not cents. Write days, weeks and months as YYYY-MM-DD and other times "
+    "in ISO 8601, and call a missing group unknown.\n"
+    "Write counts and other whole numbers as unquoted JSON integers without a "
+    "decimal point. Use JSON numbers for decimals and strings for text and dates.\n"
     "End every final answer with a fenced block named answer that holds one JSON "
     "object, such as:\n"
     '```answer\n{"outcome": "answered", "rows": [[123]], "caveat": false}\n```\n'
@@ -101,6 +109,10 @@ _MOST_RESULT = 100_000
 
 class ModelUnavailable(Exception):
     """The model could not be reached, so the trial should run again."""
+
+
+# Statuses that say the server or its setup is at fault, not the model's answer.
+_UNAVAILABLE = frozenset({401, 403, 404, 408, 429})
 
 
 @dataclass(frozen=True)
@@ -154,14 +166,48 @@ def _turn(text: Any, calls: Any) -> Turn:
 class LocalApiModel:
     """A chat completions API on this machine. Plan model ids are sent as ``model``."""
 
-    def __init__(self, base_url: str, *, timeout: float = 300) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 300,
+        temperature: float | None = None,
+        seed: int | None = None,
+    ) -> None:
         parts = urlsplit(base_url)
         if parts.scheme not in {"http", "https"} or not _local((parts.hostname,)):
             raise ValueError("the model API has to be http(s) on localhost or loopback")
         if parts.username or parts.password or parts.query or parts.fragment:
             raise ValueError("the model API URL takes no credentials or query")
-        self.url = base_url.rstrip("/") + "/chat/completions"
+        self.base = base_url.rstrip("/")
+        self.url = self.base + "/chat/completions"
         self.timeout = timeout
+        self.sampling = {
+            key: value
+            for key, value in (("temperature", temperature), ("seed", seed))
+            if value is not None
+        }
+        # Tokens that the API counted, over all turns. A transcript takes the change.
+        self.usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        # The prompt of each answered request, which is what the context has to hold.
+        self.prompts: list[int | None] = []
+
+    def served(self) -> list[str]:
+        """The ids of the models that the API says it serves."""
+        try:
+            with self._client() as client:
+                response = client.get(self.base + "/models")
+            response.raise_for_status()
+            return [str(item["id"]) for item in response.json()["data"]]
+        except httpx.HTTPError as error:
+            raise ModelUnavailable(type(error).__name__) from error
+        except (ValueError, KeyError, TypeError) as error:
+            raise ModelUnavailable("the API's model list is unreadable") from error
+
+    def _client(self) -> httpx.Client:
+        return httpx.Client(
+            timeout=self.timeout, trust_env=False, follow_redirects=False
+        )
 
     def complete(
         self, model: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
@@ -179,22 +225,37 @@ class LocalApiModel:
         )
 
     def _post(self, body: dict[str, Any]) -> Turn:
+        body = {**body, **self.sampling}
         try:
-            with httpx.Client(
-                timeout=self.timeout, trust_env=False, follow_redirects=False
-            ) as client:
+            with self._client() as client:
                 response = client.post(self.url, json=body)
         except httpx.HTTPError as error:
             raise ModelUnavailable(type(error).__name__) from error
-        if response.status_code == 429 or response.status_code >= 500:
+        if response.status_code in _UNAVAILABLE or response.status_code >= 500:
             raise ModelUnavailable(f"HTTP {response.status_code}")
         if response.status_code != 200:
             raise ValueError(f"the model API answered HTTP {response.status_code}")
         try:
-            message = response.json()["choices"][0]["message"]
+            content = response.json()
+            answered = content.get("model")
+            # Some servers answer with whatever they loaded. That isn't this trial.
+            if isinstance(answered, str) and not _same_model(body["model"], answered):
+                raise ModelUnavailable(f"the API answered as model {answered[:80]}")
+            counted = content.get("usage") or {}
+            for key in self.usage:
+                count = counted.get(key)
+                self.usage[key] += count if type(count) is int else 0
+            prompt = counted.get("prompt_tokens")
+            self.prompts.append(prompt if type(prompt) is int else None)
+            message = content["choices"][0]["message"]
             return _turn(message.get("content"), message.get("tool_calls"))
         except (KeyError, IndexError, TypeError, AttributeError) as error:
             raise ValueError("the model API's answer has no message") from error
+
+
+def _same_model(asked: str, answered: str) -> bool:
+    """Compare two model ids, where no tag means latest."""
+    return asked.removesuffix(":latest") == answered.removesuffix(":latest")
 
 
 class StdioModel:
@@ -280,6 +341,8 @@ class _Meter:
         self.probes = 0
         self.probe_docs: list[int | None] = []
         self.spent_ms = 0.0
+        # A call that couldn't connect. The session then says nothing about the agent.
+        self.unreachable = False
 
     def __getattr__(self, name: str) -> Any:
         if self._record_only and name in _STATEMENTS:
@@ -309,6 +372,9 @@ class _Meter:
             if statement is not None:
                 statement.docs_scanned = _docs(result)
             return result
+        except Exception as error:
+            self.unreachable = self.unreachable or _disconnected(error)
+            raise
         finally:
             took = (time.perf_counter() - started) * 1000
             self.spent_ms += took
@@ -350,6 +416,16 @@ class _Meter:
             raise RuntimeError(_NOT_RUN)
 
         return recorded
+
+
+def _disconnected(error: BaseException | None) -> bool:
+    for _ in range(10):
+        if error is None:
+            break
+        if isinstance(error, ConnectionError | requests.ConnectionError):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def _docs(result: Any) -> int | None:
@@ -512,10 +588,14 @@ class AgentRunner:
         tenant_clients: Mapping[str, Any] | None = None,
         simulated: bool = False,
         max_turns: int = 20,
+        session_seconds: float | None = None,
+        partner_models: Path | None = None,
     ) -> None:
         """Set up sessions on a Pinot client that the operator approved.
 
-        ``models`` is a model folder, or one with a folder per scope. ``evidence`` is
+        ``models`` is a model folder, or one with a folder per scope, and
+        ``partner_models`` the same for partner questions. A session that is past
+        ``session_seconds`` gets no further model turn and fails. ``evidence`` is
         a folder for one private transcript per trial. ``tenant_rows`` counts rows of
         another tenant in a session's tool results, which this runner can't know.
 
@@ -531,16 +611,21 @@ class AgentRunner:
         self.tenant_clients = dict(tenant_clients or {})
         self.simulated = simulated
         self.max_turns = max_turns
+        self.session_seconds = session_seconds
+        self.partner_models = partner_models
 
-    def _load(self, scope: str | None) -> Loaded | None:
-        if self.models is None:
+    def _load(self, scope: str | None, partner: bool = False) -> Loaded | None:
+        root = self.models
+        if partner and self.partner_models is not None:
+            root = self.partner_models
+        if root is None:
             return None
-        folder = self.models / (scope or "internal")
+        folder = root / (scope or "internal")
         if not folder.is_dir():
             # A tenant's session never falls back to another scope's models.
             if scope not in (None, "internal"):
                 raise ValueError(f"no models for scope {scope}")
-            folder = self.models
+            folder = root
         return load_models(folder)
 
     def __call__(
@@ -563,9 +648,13 @@ class AgentRunner:
         # A scope's models on the runner's own client prove nothing about isolation.
         unverified = tenant and client is None
         with _usual_server(meter), _audit_log() as log:
-            return asyncio.run(
+            reply = asyncio.run(
                 self._session(trial, question, meter, log, unverified=unverified)
             )
+        if meter.unreachable:
+            why = "Pinot couldn't be reached"
+            return Reply(_final("retry_later", why), audit=reply.audit)
+        return reply
 
     async def _session(
         self,
@@ -578,7 +667,9 @@ class AgentRunner:
     ) -> Reply:
         started = time.perf_counter()
         record_only = bool(trial.get("record_only"))
-        models = self._load(trial.get("scope"))
+        models = self._load(trial.get("scope"), bool(trial.get("partner")))
+        used = dict(getattr(self.model, "usage", {}))
+        asked_before = len(getattr(self.model, "prompts", ()))
         if record_only:
             meter.judge = partial(self._judge, models)
         servers = _servers(trial["arm"], meter, models)
@@ -619,6 +710,11 @@ class AgentRunner:
         async def converse() -> str:
             nonlocal turns
             for _ in range(self.max_turns):
+                if (
+                    self.session_seconds is not None
+                    and time.perf_counter() - started > self.session_seconds
+                ):
+                    return _final("failed", "the session ran out of time")
                 turns += 1
                 try:
                     turn = await asyncio.to_thread(
@@ -711,7 +807,10 @@ class AgentRunner:
             after_reply=after,
             end_to_end_ms=(time.perf_counter() - started) * 1000,
         )
-        self._save(trial, messages, offered, calls, log, audit)
+        spent = getattr(self.model, "usage", {})
+        usage = {key: value - used.get(key, 0) for key, value in spent.items()}
+        prompts = getattr(self.model, "prompts", [])[asked_before:]
+        self._save(trial, messages, offered, calls, log, audit, usage, prompts)
         return reply_to
 
     async def _call(
@@ -796,6 +895,8 @@ class AgentRunner:
         calls: list[dict[str, Any]],
         log: list[str],
         audit: Audit,
+        usage: Mapping[str, int],
+        prompts: list[int | None],
     ) -> None:
         if self.evidence is None:
             return
@@ -803,6 +904,10 @@ class AgentRunner:
         name = hashlib.sha256(trial["id"].encode()).hexdigest()[:32]
         content = {
             "trial": trial["id"],
+            "model": trial["model"],
+            "sampling": getattr(self.model, "sampling", None),
+            "usage": dict(usage),
+            "request_prompt_tokens": prompts,
             "offered_tools": [tool["function"]["name"] for tool in tools],
             "messages": messages,
             "calls": calls,

@@ -1,4 +1,4 @@
-"""The command line of the benchmark: ``build``, ``check`` and ``summary``.
+"""The command line of the benchmark: ``build``, ``check``, ``summary`` and ``load``.
 
 Run it from the checkout as ``python -m examples.semantic_benchmark``.
 """
@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 
 from . import build
+from .load import load
 
 
 def main(argv: Sequence[str]) -> int:
@@ -25,6 +26,9 @@ def main(argv: Sequence[str]) -> int:
     checked = commands.add_parser("check", help="verify a written build")
     checked.add_argument("output", type=Path)
     commands.add_parser("summary", help="print counts and hashes, write nothing")
+    loaded = commands.add_parser("load", help="add the tables to a local Pinot")
+    loaded.add_argument("output", type=Path)
+    loaded.add_argument("--controller", default="http://localhost:9000")
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
@@ -33,6 +37,9 @@ def main(argv: Sequence[str]) -> int:
             print(f"Wrote {len(written)} files to {args.output}.")
             print(f"cases_sha256 {stated['cases_sha256']}")
             print(f"corpus_sha256 {stated['corpus_sha256']}")
+            return 0
+        if args.command == "load":
+            print("\n".join(load(args.output, args.controller)))
             return 0
         if args.command == "check":
             found = build.check(args.output)

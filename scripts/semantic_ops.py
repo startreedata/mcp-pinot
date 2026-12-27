@@ -14,7 +14,8 @@ All commands are opt-in and read-only:
 
 ``replay``
     Replay the verified cases of $SEMANTIC_VERIFIED_CASES on the configured target,
-    once ``drift`` against it is clean. It prints only a status.
+    once ``drift`` against it is clean and every approved verified query has a case
+    with expected rows. It prints only a status; ``--report`` adds counts and hashes.
 
 ``distributed``
     For each case of a cases file, plan the SQL of one fixed time window with the
@@ -33,7 +34,8 @@ masked in what is printed.
 Exit codes: 0 when the checks pass, 1 when drift or a mismatch is found, 2 when a
 command is refused, used wrongly or configured incompletely, and 3 when the result is
 inconclusive: Pinot couldn't be reached, an answer was incomplete, rows couldn't be
-compared, the control didn't apply, or a configured environment names no target.
+compared, the control didn't apply, a configured environment names no target, or
+there is no approved model or verified query that a target check could cover.
 """
 
 import argparse
@@ -41,6 +43,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
 import io
@@ -60,9 +63,10 @@ from sqlglot.errors import SqlglotError
 
 from mcp_pinot.semantic.deadlines import agent_budget
 from mcp_pinot.semantic.engine import Pinot, run
+from mcp_pinot.semantic.findings import Findings
 from mcp_pinot.semantic.loader import Loaded, ModelError, load_models
 from mcp_pinot.semantic.locks import Drift, check_drift
-from mcp_pinot.semantic.request import TOOLS
+from mcp_pinot.semantic.request import TOOLS, VerifiedRequest
 from mcp_pinot.semantic.service import QUERY, UNREACHABLE, VERIFIED, Service
 
 PASSED, FOUND, REFUSED, INCONCLUSIVE = 0, 1, 2, 3
@@ -148,7 +152,21 @@ def main(
     args = _parser().parse_args(argv)
     try:
         if args.command == "replay":
-            status, code = replay(os.environ, within=args.within, connect=connect)
+            evidence: dict[str, Any] = {}
+            status, code = replay(
+                os.environ, within=args.within, connect=connect, evidence=evidence
+            )
+            if args.report is not None:
+                _write(
+                    args.report,
+                    {
+                        "format": REPORT_FORMAT,
+                        "check": "replay",
+                        "status": status,
+                        "exit_code": code,
+                    }
+                    | evidence,
+                )
             print(f"replay: {status}\nexit code {code}")
             return code
         if args.command == "scheduled":
@@ -197,15 +215,19 @@ def main(
 def _emit(report: dict[str, Any], target: str | None, args: Any) -> int:
     report = {"format": REPORT_FORMAT, "target": target, **report}
     if args.report is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(
-            json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        _write(args.report, report)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print("\n".join(_lines(report)))
     return int(report["exit_code"])
+
+
+def _write(path: Path, report: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -271,6 +293,9 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         required=True,
         help="refuse models, lock or cases outside this folder",
+    )
+    replayed.add_argument(
+        "--report", type=Path, help="write status, counts and hashes here as JSON"
     )
     for command in (drift_, checks, planned):
         command.add_argument(
@@ -369,12 +394,20 @@ def drift(
         found = [item for item in found if not _unnamed(item, names)]
     unreached = [item for item in found if item.text.startswith(_UNREACHED)]
     drifted = [item for item in found if item not in unreached]
+    covered = [
+        model
+        for model in loaded.models.values()
+        if not approved_only or model.status == "approved"
+    ]
     if drifted:
         status, code = "drift", FOUND
     elif unreached:
         status, code = "unreachable", INCONCLUSIVE
     elif pinot is None:
         status, code = "no_drift_offline", PASSED
+    elif not covered:
+        # No table was compared, so this is not a clean target.
+        status, code = "nothing_to_check", INCONCLUSIVE
     else:
         status, code = "no_drift", PASSED
     return {
@@ -383,6 +416,10 @@ def drift(
         "exit_code": code,
         "pinot_checked": pinot is not None,
         "models": sorted({model.id for model in loaded.models.values()}),
+        "checked_models": sorted({model.id for model in covered}),
+        "verified_queries": sum(len(model.verified_queries) for model in covered),
+        "lock_sha256": _sha256(lock),
+        "checked_at": _checked_at(),
         "differences": [_drift_line(item) for item in drifted],
         "unreachable": [_drift_line(item) for item in unreached],
         "note": (
@@ -392,6 +429,17 @@ def drift(
             else "The tables were read from the target's controller."
         ),
     }
+
+
+def _sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _checked_at() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def scheduled(
@@ -458,13 +506,19 @@ def scheduled(
 
 
 def replay(
-    environ: Mapping[str, str], *, within: Path, connect: Connect | None = None
+    environ: Mapping[str, str],
+    *,
+    within: Path,
+    connect: Connect | None = None,
+    evidence: dict[str, Any] | None = None,
 ) -> tuple[str, int]:
     """Replay the verified cases on the configured target, and tell only how it went.
 
-    The models are compared with their lock and the target's tables first, and nothing
-    is asked if that finds anything. All that the replay writes and logs is dropped,
-    because it holds rows. Returns a fixed status and the exit code.
+    The models are compared with their lock and the target's tables first, and no query
+    runs if that finds anything, or if an approved verified query has no case with
+    expected rows. All that the replay writes and logs is dropped, because it holds
+    rows. Returns a fixed status and the exit code. ``evidence`` is filled with counts
+    and hashes only.
     """
     names = (*PATH_VARIABLES, ENVIRONMENT_VARIABLE, TARGET_VARIABLE, CASES_VARIABLE)
     values = [environ.get(name, "").strip() for name in names]
@@ -477,6 +531,8 @@ def replay(
     if not Path(cases).is_file():
         raise Refusal(f"{CASES_VARIABLE} is not a file")
     target = _target(named)
+    evidence = {} if evidence is None else evidence
+    evidence |= {"target": target, "checked_at": _checked_at()}
     disabled = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
@@ -484,26 +540,83 @@ def replay(
             pinot = _client(target, connect)
             if pinot is None:  # Not for a named target.
                 return "not_validated", INCONCLUSIVE
-            checked = drift(Path(models), Path(lock), pinot, approved_only=True)
-            if checked["status"] != "no_drift":
-                return "not_validated", checked["exit_code"]
-            # Only here, so that the other commands don't need the evaluation.
-            from mcp_pinot.semantic import cli
-
-            code = cli.main(
-                ["eval", models, cases, "--require-verified", "--json"], pinot
-            )
+            return _replay(Path(models), Path(lock), Path(cases), pinot, evidence)
     except Refusal:
         raise
     except Exception:  # A message or a traceback can hold values.
         return "error", INCONCLUSIVE
     finally:
         logging.disable(disabled)
-    if code == PASSED:
-        return "passed", PASSED
-    if code == REFUSED:
+
+
+def _replay(
+    models: Path, lock: Path, cases: Path, pinot: Pinot, evidence: dict[str, Any]
+) -> tuple[str, int]:
+    checked = drift(models, lock, pinot, approved_only=True)
+    evidence |= {
+        "drift_status": checked["status"],
+        "approved_models": len(checked["checked_models"]),
+        "approved_verified_queries": checked["verified_queries"],
+        # Those whose rows matched in this run, so none until the cases have run.
+        "covered_verified_queries": 0,
+        "lock_sha256": checked["lock_sha256"],
+    }
+    if checked["status"] != "no_drift":
+        return "not_validated", checked["exit_code"]
+    # Only here, so that the other commands don't need the evaluation.
+    from mcp_pinot.semantic.evaluation import CasesError, check, load_cases
+
+    service = Service.load(models, pinot)
+    wanted = {
+        (f"{entry.model.id}@{entry.model.version}", query.id)
+        for entry in service.entries.values()
+        for query in entry.model.verified_queries
+    }
+    if not wanted:
+        return "nothing_to_replay", INCONCLUSIVE
+    try:
+        corpus, digest = load_cases(cases)
+    except CasesError:
         return "invalid_cases", REFUSED
-    return "failed", FOUND
+    evidence["cases_sha256"] = digest
+    # A case that expects no rows would also match a table that lost its data.
+    proving = [case for case in corpus.cases if case.expect.rows]
+    others = [case for case in corpus.cases if not case.expect.rows]
+    if wanted - {_asked(service, case.tool, case.arguments) for case in proving}:
+        return "incomplete_coverage", FOUND
+    # Filled from the provenance of the answers whose rows match.
+    matched: set[tuple[str, str]] = set()
+    failures = check(service, corpus.model_copy(update={"cases": proving}), matched)
+    failures += check(service, corpus.model_copy(update={"cases": others}))
+    total = len(corpus.cases)
+    evidence |= {
+        "covered_verified_queries": len(wanted & matched),
+        "total": total,
+        "passed": total - len(failures),
+        "failed": len(failures),
+    }
+    if failures:
+        return "failed", FOUND
+    if wanted - matched:
+        return "incomplete_coverage", FOUND
+    return "passed", PASSED
+
+
+def _asked(
+    service: Service, tool: str, arguments: Mapping[str, Any]
+) -> tuple[str, str] | None:
+    """Name the model and the verified query that a case would run, if it runs one."""
+    if tool != VERIFIED:
+        return None
+    try:
+        request = VerifiedRequest.model_validate(arguments)
+    except ValueError:
+        return None
+    # As the service does, so that a dataset can also be named by its table.
+    entry = service._find(request.dataset, Findings())
+    if entry is None or request.dry_run:
+        return None
+    return f"{entry.model.id}@{entry.model.version}", request.id
 
 
 def _unnamed(item: Drift, names: Sequence[str]) -> bool:

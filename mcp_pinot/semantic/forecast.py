@@ -9,17 +9,24 @@ C: assume a bounded scan.
 
 An exact distinct count is always class C: no star-tree can answer it, and a filter
 index does not bound the values that it has to keep.
+
+Pinot chooses a star-tree for each FILTER of a query on its own, and once more for the
+group keys and the aggregates without a FILTER. If that part can use a tree and an
+aggregate with a FILTER can't, the query is mixed. It is class C, whatever the indexes.
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+import re
 from typing import Any
 
 import sqlglot
 from sqlglot import exp
 
 from ..sql_text import read_statement
-from .budget import call_name
+from .budget import call_arguments, call_name
 from .physical import Table
+from .syntax import literal_value
 
 # The functions that count distinct values exactly. COUNT(DISTINCT x) is one, too.
 _EXACT_COUNTS = {
@@ -37,9 +44,36 @@ _AGGREGATES: dict[type[exp.Expr], str] = {
     exp.Max: "MAX",
     exp.Avg: "AVG",
 }
+# The aggregates that SQLGlot doesn't know, or that are written with a quoted name.
+_AGGREGATE = re.compile(
+    r"(COUNT|SUM|MIN|MAX|AVG|MODE|MINMAXRANGE|SUMPRECISION)(MV)?"
+    r"|(DISTINCT|PERCENTILE|FIRSTWITHTIME|LASTWITHTIME|EXPRM|VAR|STDDEV|COVAR|CORR"
+    r"|SKEWNESS|KURTOSIS|HISTOGRAM|IDSET|ARRAYAGG|LISTAGG|FASTHLL|BOOLAND|BOOLOR).*"
+)
 _FILTERING = {"inverted", "range", "sorted", "bloom_filter", "json"}
 _NUMBERS = {"INT", "LONG", "FLOAT", "DOUBLE", "BIG_DECIMAL", "TIMESTAMP"}
 _WHOLE = {"INT", "LONG", "TIMESTAMP"}
+# The sketches that need a pair with the same parameter: its name in a tree, the place
+# of the argument in a query, and Pinot's default.
+_SKETCHES = {
+    "DISTINCTCOUNTHLL": ("log2m", 1, 8),
+    "DISTINCTCOUNTHLLPLUS": ("p", 1, 14),
+    "DISTINCTCOUNTULL": ("p", 1, 12),
+    "PERCENTILETDIGEST": ("compressionFactor", 2, 100),
+}
+# What a condition on one column may consist of for Pinot to look it up in a star-tree.
+_LOOKUPS = (
+    exp.Column,
+    exp.Paren,
+    exp.And,
+    exp.Or,
+    exp.Not,
+    exp.EQ,
+    exp.NEQ,
+    exp.In,
+    exp.Between,
+    *_RANGES,
+)
 
 
 class _Unsupported(Exception):
@@ -61,33 +95,25 @@ def predict(sql: str, table: Table) -> dict[str, Any]:
         return _answer("C", "none", ["the table config has no part to read"])
 
     filtered = _filtered_columns(select)
-    reasons: list[str] = []
-    fits: dict[str, bool] = {}
-    inside = False
-    shape: _Shape | None = None
+    indexed = all(_has_filter_index(part, filtered) for part in parts.values())
     try:
         shape = _shape(select, table)
     except _Unsupported as error:
-        reasons.append(str(error))
-    for name, part in parts.items():
-        found = _part_reasons(shape, part) if shape else ["the query shape"]
-        # Pinot can drop a time predicate on a segment wholly within the
-        # requested range. The time key must have a dictionary even then.
-        time = part.get("time_column")
-        if (
-            found
-            and shape
-            and isinstance(time, str)
-            and time in shape.ranges
-            and "no_dictionary" not in part["indexes"].get(time, ())
-            and not _part_reasons(shape, part, omit=time)
-        ):
-            found = []
-            inside = True
-        fits[name] = not found
-        reasons.extend(f"{name}: {why}" for why in found if shape)
+        return _answer("B" if indexed else "C", "none", [str(error)])
 
-    if all(fits.values()):
+    reasons = list(shape.doubts)
+    fits: list[bool] = []
+    inside = mixed = False
+    for name, part in parts.items():
+        judged = [(scan, _judge(scan, shape, part)) for scan in shape.scans.values()]
+        fits.append(all(found.fits for _, found in judged))
+        inside |= any(found.inside for _, found in judged)
+        mixed |= _is_mixed(judged)
+        for scan, found in judged:
+            label = f"{name}: a filtered aggregate" if scan.condition else name
+            reasons.extend(f"{label}: {why}" for why in found.why_not)
+
+    if all(fits):
         if inside:
             exclusions = ["segments crossing either time boundary may scan"]
             if "realtime" in parts:
@@ -99,9 +125,10 @@ def predict(sql: str, table: Table) -> dict[str, Any]:
             "completed_segments" if "realtime" in parts else "all_segments_in_range",
             [],
         )
-    predicted = "mixed" if any(fits.values()) else "none"
-    indexed = all(_has_filter_index(part, filtered) for part in parts.values())
-    return _answer("B" if indexed else "C", predicted, list(dict.fromkeys(reasons)))
+    predicted = "mixed" if mixed or any(fits) else "none"
+    # An index on the common filter doesn't make up for an aggregate that scans.
+    kind = "B" if indexed and not mixed else "C"
+    return _answer(kind, predicted, list(dict.fromkeys(reasons)))
 
 
 def _answer(kind: str, predicted: str, why_not: list[str]) -> dict[str, Any]:
@@ -128,12 +155,19 @@ def _select(sql: str, table: Table) -> exp.Select:
     for physical in table.columns:
         key = physical.lower()
         names[key] = physical if key not in names else None
+    # A verified query may write the table or its alias in front of a column.
+    own = {name.name.lower(), name.alias_or_name.lower()}
     for column in statement.find_all(exp.Column):
-        resolved = names.get(column.name.lower(), column.name)
+        if column.table.lower() in own and not column.db:
+            column.set("table", None)
+        key = column.name.lower()
+        if key not in names:
+            continue
+        resolved = names[key]
         if resolved is None:
             raise _Unsupported(f"column {column.name!r} has ambiguous spelling")
-        if resolved != column.name:
-            column.set("this", exp.to_identifier(resolved))
+        # Equal columns have to look equal, whether or not the query quotes them.
+        column.set("this", exp.to_identifier(resolved, quoted=True))
     return statement
 
 
@@ -164,37 +198,144 @@ def _has_filter_index(part: Mapping[str, Any], columns: set[str]) -> bool:
     return any(_FILTERING & set(indexes.get(column) or ()) for column in columns)
 
 
+@dataclass(frozen=True)
+class _Loose:
+    """An aggregate that may use a pair, although the forecast doesn't rely on it."""
+
+    function: str
+    column: str
+    # The parameter that the pair must have, and its value if that can be read.
+    key: str = ""
+    value: int | None = None
+    # Whether neither the query nor the pair may have parameters. If the query has some
+    # that are not read here, this is False and ``certain`` is, too.
+    plain: bool = False
+    # Whether Pinot surely can't use a pair that doesn't match.
+    certain: bool = True
+
+    def can_use(self, item: Mapping[str, Any], *, guess: bool) -> bool:
+        """Tell whether a pair fits. A guess lets one pass that may or may not."""
+        if (item.get("function"), item.get("column")) != (self.function, self.column):
+            return False
+        # A broker override can make an omitted log2m match or miss any
+        # tree. Count it as possible coverage, never as a guaranteed match.
+        if not self.certain and (guess or self.key == "log2m"):
+            return guess
+        given = item.get("parameters") or {}
+        if self.key:
+            default = _SKETCHES[self.function][2]
+            return str(given.get(self.key, default)) == str(self.value)
+        return self.certain or (self.plain and not given)
+
+
+@dataclass
+class _Scan:
+    """The aggregates that Pinot reads together, because they have the same FILTER."""
+
+    condition: str
+    dimensions: set[str] = field(default_factory=set)
+    pairs: set[tuple[str, str]] = field(default_factory=set)
+    loose: set[_Loose] = field(default_factory=set)
+    # Why the forecast can't vouch for a tree, although Pinot may use one.
+    doubts: list[str] = field(default_factory=list)
+    # Why no tree can serve these aggregates.
+    never: list[str] = field(default_factory=list)
+
+
+@dataclass
 class _Shape:
     """What a query asks of a star-tree."""
 
-    def __init__(self) -> None:
-        self.dimensions: set[str] = set()
-        self.pairs: set[tuple[str, str]] = set()
-        self.ranges: set[str] = set()
+    dimensions: set[str] = field(default_factory=set)
+    scans: dict[str, _Scan] = field(default_factory=dict)
+    doubts: list[str] = field(default_factory=list)
+    # The columns with nothing but range conditions, and whether they are ">=" and "<".
+    ranges: dict[str, bool] = field(default_factory=dict)
+
+    def scan(self, condition: str = "") -> _Scan:
+        return self.scans.setdefault(condition, _Scan(condition))
+
+
+@dataclass
+class _Judged:
+    """How one part of a table serves the aggregates of one FILTER."""
+
+    fits: bool = False
+    scans: bool = False
+    # Whether Pinot may use a tree. If it isn't certain that it scans, both are true.
+    usable: bool = True
+    inside: bool = False
+    why_not: Sequence[str] = ()
+
+
+def _judge(
+    scan: _Scan, shape: _Shape, part: Mapping[str, Any], *, guess: bool = False
+) -> _Judged:
+    if scan.never:
+        return _Judged(scans=True, usable=False, why_not=scan.never)
+    dimensions = shape.dimensions | scan.dimensions
+    found = _part_reasons(scan, dimensions, part, guess=guess)
+    doubts = list(scan.doubts)
+    inside = False
+    # Pinot can drop a time predicate on a segment wholly within the requested
+    # range. The time key must have a dictionary even then.
+    time = part.get("time_column")
+    if (
+        found
+        and isinstance(time, str)
+        and time in shape.ranges
+        and time not in scan.dimensions
+        and not _part_reasons(scan, dimensions, part, omit=time, guess=guess)
+    ):
+        found, inside = [], True
+        if not shape.ranges[time]:
+            doubts.append(f"the range of {time!r} is not one '>=' and one '<'")
+    if found:
+        usable = not guess and _judge(scan, shape, part, guess=True).usable
+        return _Judged(scans=True, usable=usable, why_not=found)
+    return _Judged(not doubts and not shape.doubts, inside=inside, why_not=doubts)
+
+
+def _is_mixed(judged: Sequence[tuple[_Scan, _Judged]]) -> bool:
+    """Tell whether only aggregates with a FILTER may keep a query from a star-tree."""
+    if any(not scan.condition and not found.usable for scan, found in judged):
+        return False
+    usable = [scan for scan, found in judged if found.usable]
+    return any(
+        scan.condition and found.scans and any(other is not scan for other in usable)
+        for scan, found in judged
+    )
 
 
 def _shape(select: exp.Select, table: Table) -> _Shape:
     if table.is_upsert:
         raise _Unsupported("star-trees don't apply to upsert tables")
-    for key in ("having", "qualify", "distinct", "windows"):
+    for key in ("qualify", "distinct", "windows"):
         if select.args.get(key):
             raise _Unsupported(f"{key.upper()} is not answered from a star-tree")
     shape = _Shape()
-    group = select.args.get("group")
+    keys = _group_keys(select, table)
     grouped: set[str] = set()
-    for key in group.expressions if group else []:
-        if not isinstance(key, exp.Column):
-            raise _Unsupported("GROUP BY needs plain columns")
-        grouped.add(_dimension(key, table))
-    shape.dimensions |= grouped
-    for item in select.expressions:
-        item = item.this if isinstance(item, exp.Alias) else item
-        if isinstance(item, exp.Column):
-            if _dimension(item, table) not in grouped:
-                raise _Unsupported("a selected column is not grouped")
+    for group_key in keys:
+        if isinstance(group_key, exp.Column):
+            grouped.add(_dimension(group_key, table))
         else:
-            shape.pairs.add(_pair(item, shape, table))
-    if not shape.pairs:
+            shape.doubts.append("GROUP BY needs plain columns")
+            columns = group_key.find_all(exp.Column)
+            shape.dimensions |= {_dimension(column, table) for column in columns}
+    if keys:
+        # Pinot reads the groups even if every aggregate has a FILTER.
+        shape.scan()
+    shape.dimensions |= grouped
+    found = False
+    for item in select.expressions:
+        item = item.unalias().unnest()
+        if isinstance(item, exp.Column):
+            if item not in keys and _dimension(item, table) not in grouped:
+                raise _Unsupported("a selected column is not grouped")
+        elif item not in keys:
+            found |= _add_aggregates(item, shape, table)
+    if not found:
         raise _Unsupported("the query has no aggregate")
     if order := select.args.get("order"):
         # ORDER BY can aggregate a column that isn't in the select list.
@@ -214,21 +355,91 @@ def _shape(select: exp.Select, table: Table) -> _Shape:
                 and (key.name in grouped or key.name.lower() in aliases)
             ):
                 continue
-            shape.pairs.add(_pair(key, shape, table))
+            if key not in keys:
+                _add_aggregates(key, shape, table)
+    if having := select.args.get("having"):
+        shape.doubts.append("HAVING is not answered from a star-tree")
+        _add_aggregates(having.this, shape, table)
     where = select.args.get("where")
     bounds: dict[str, list[type[exp.Expr]]] = {}
     for leaf in _leaves(where.this) if where else ():
-        name = _predicate(leaf, table)
-        bounds.setdefault(name, []).append(type(leaf))
+        names, doubt = _condition(leaf, table)
+        if doubt:
+            shape.doubts.append(doubt)
+        for name in names:
+            bounds.setdefault(name, []).append(type(leaf))
     shape.ranges = {
-        name
+        name: len(ops) == 2 and set(ops) == {exp.GTE, exp.LT}
         for name, ops in bounds.items()
         if name not in shape.dimensions
-        and len(ops) == 2
-        and set(ops) == {exp.GTE, exp.LT}
+        and all(issubclass(op, (*_RANGES, exp.Between)) for op in ops)
     }
     shape.dimensions.update(bounds)
     return shape
+
+
+def _group_keys(select: exp.Select, table: Table) -> list[exp.Expr]:
+    """List what a query groups by, with positions and aliases resolved."""
+    items = [item.unalias().unnest() for item in select.expressions]
+    aliases = {
+        item.alias.lower(): item.unalias().unnest()
+        for item in select.expressions
+        if item.alias
+    }
+    group = select.args.get("group")
+    keys: list[exp.Expr] = []
+    for key in group.expressions if group else []:
+        key = key.unnest()
+        if isinstance(key, exp.Literal) and key.name.isdigit():
+            place = int(key.name)
+            if not 0 < place <= len(items):
+                raise _Unsupported("GROUP BY needs plain columns")
+            key = items[place - 1]
+        elif isinstance(key, exp.Column) and key.name not in table.columns:
+            key = aliases.get(key.name.lower(), key)
+        keys.append(key)
+    return keys
+
+
+def _add_aggregates(item: exp.Expr, shape: _Shape, table: Table) -> bool:
+    """Add the aggregates of an expression, and tell whether it has one."""
+    if _is_aggregate(item):
+        _add_aggregate(item, shape, table)
+        return True
+    shape.doubts.append("an expression is not a plain aggregate")
+    found = False
+    for node in item.walk(prune=_is_aggregate):
+        if _is_aggregate(node):
+            _add_aggregate(node, shape, table)
+            found = True
+    return found
+
+
+def _is_aggregate(node: exp.Expr) -> bool:
+    if isinstance(node, exp.Anonymous):
+        return _AGGREGATE.fullmatch(call_name(node)) is not None
+    return isinstance(node, (exp.Filter, exp.AggFunc))
+
+
+def _add_aggregate(item: exp.Expr, shape: _Shape, table: Table) -> None:
+    if not isinstance(item, exp.Filter):
+        scan = shape.scan()
+    else:
+        condition, item = item.expression.this.unnest(), item.this
+        # Pinot compares the FILTER clauses without their parentheses.
+        scan = shape.scan(" AND ".join(leaf.sql() for leaf in _leaves(condition)))
+        try:
+            for leaf in _leaves(condition):
+                names, doubt = _condition(leaf, table)
+                scan.dimensions |= names
+                if doubt:
+                    scan.doubts.append(doubt)
+        except _Unsupported as error:
+            scan.never.append(str(error))
+    try:
+        _add_pair(item, scan, table)
+    except _Unsupported as error:
+        scan.never.append(str(error))
 
 
 def _dimension(column: exp.Column, table: Table) -> str:
@@ -238,23 +449,54 @@ def _dimension(column: exp.Column, table: Table) -> str:
     return column.name
 
 
-def _pair(item: exp.Expr, shape: _Shape, table: Table) -> tuple[str, str]:
-    condition = None
-    if isinstance(item, exp.Filter):
-        condition, item = item.expression.this, item.this
-        for leaf in _leaves(condition):
-            shape.dimensions.add(_predicate(leaf, table))
-    if isinstance(item, exp.Count):
-        if isinstance(item.this, exp.Star):
-            return "COUNT", "*"
-        raise _Unsupported("only COUNT(*) is a star-tree pair, not COUNT(column)")
+def _add_pair(item: exp.Expr, scan: _Scan, table: Table) -> None:
+    if isinstance(item, exp.Count) and isinstance(item.this, exp.Star):
+        scan.pairs.add(("COUNT", "*"))
+        return
     function = _AGGREGATES.get(type(item))
-    argument = item.this
-    if function is None or not isinstance(argument, exp.Column):
+    if isinstance(item, exp.Anonymous):
+        name, arguments = call_name(item), call_arguments(item)
+    else:
+        name, arguments = type(item).__name__.upper(), [item.this]
+    argument = arguments[0] if arguments else None
+    if name == "COUNT" and isinstance(argument, (exp.Column, exp.Star)):
+        scan.loose.add(_Loose("COUNT", "*"))
+        scan.doubts.append("only COUNT(*) is a star-tree pair, not COUNT(column)")
+        return
+    if not isinstance(argument, exp.Column):
         raise _Unsupported("an aggregate has no star-tree pair")
     if table.columns.get(argument.name) is None or argument.table:
         raise _Unsupported(f"column {argument.name!r} is not a plain known column")
-    return function, argument.name
+    if function:
+        scan.pairs.add((function, argument.name))
+        return
+    scan.loose.add(_sketch(name, argument.name, arguments))
+    scan.doubts.append("the forecast doesn't rely on the pair of a sketch")
+
+
+def _sketch(name: str, column: str, arguments: Sequence[exp.Expr]) -> _Loose:
+    """Tell which pair a sketch needs, as canUseStarTree of its function in Pinot."""
+    # PERCENTILETDIGEST95 and the RAW variants use the pair of the plain function.
+    stored = name.replace("RAW", "")
+    function = stored.rstrip("0123456789")
+    if function not in _SKETCHES:
+        if function.endswith("SKETCH"):
+            # The parameters of theta, tuple and CPC sketches are not read here.
+            plain = len(arguments) == 1
+            return _Loose(function, column, plain=plain, certain=False)
+        return _Loose(function, column)
+    key, place, default = _SKETCHES[function]
+    if function != stored:
+        # The percentile is in the name, so it is not an argument.
+        place -= 1
+    if len(arguments) <= place:
+        # A broker can have another default for log2m.
+        certain = function != "DISTINCTCOUNTHLL"
+        return _Loose(function, column, key, default, certain=certain)
+    value = literal_value(arguments[place])
+    if isinstance(value, float) and value.is_integer():
+        return _Loose(function, column, key, int(value))
+    return _Loose(function, column, key, certain=False)
 
 
 def _leaves(node: exp.Expr) -> Iterator[exp.Expr]:
@@ -287,6 +529,24 @@ def _predicate(node: exp.Expr, table: Table) -> str:
     return name
 
 
+def _condition(node: exp.Expr, table: Table) -> tuple[set[str], str]:
+    """Return the columns of a condition, and why the forecast can't vouch for it.
+
+    A condition that no star-tree can look up, such as IS NOT NULL, is unsupported.
+    """
+    try:
+        return {_predicate(node, table)}, ""
+    except _Unsupported as error:
+        columns = {column.name: column for column in node.find_all(exp.Column)}
+        if len(columns) > 1 or not all(
+            isinstance(part, _LOOKUPS)
+            for part in node.walk(prune=lambda part: not part.find(exp.Column))
+            if part.find(exp.Column)
+        ):
+            raise
+        return {_dimension(column, table) for column in columns.values()}, str(error)
+
+
 def _typed(node: object, kind: str) -> bool:
     if isinstance(node, exp.Boolean):
         return kind == "BOOLEAN"
@@ -302,12 +562,17 @@ def _typed(node: object, kind: str) -> bool:
 
 
 def _part_reasons(
-    shape: _Shape, part: Mapping[str, Any], *, omit: str = ""
+    scan: _Scan,
+    dimensions: set[str],
+    part: Mapping[str, Any],
+    *,
+    omit: str = "",
+    guess: bool = False,
 ) -> list[str]:
     indexes = part.get("indexes") or {}
     raw = sorted(
         column
-        for column in shape.dimensions
+        for column in dimensions
         if "no_dictionary" in (indexes.get(column) or ())
     )
     if raw:
@@ -317,16 +582,21 @@ def _part_reasons(
         return ["no star-tree is configured"]
     best: list[str] | None = None
     for tree in trees:
+        items = [i for i in tree.get("aggregations") or [] if isinstance(i, dict)]
         have = {
             (str(item.get("function")), str(item.get("column")))
-            for item in tree.get("aggregations") or []
-            if isinstance(item, dict) and not item.get("parameters")
+            for item in items
+            if not item.get("parameters")
         }
-        missing = sorted(shape.dimensions - {omit} - set(tree.get("dimensions") or []))
-        lacking = sorted(f"{f}__{c}" for f, c in shape.pairs - have)
+        missing = sorted(dimensions - {omit} - set(tree.get("dimensions") or []))
+        lacking = [f"{f}__{c} pair" for f, c in scan.pairs - have]
+        for need in scan.loose:
+            if not any(need.can_use(item, guess=guess) for item in items):
+                same = f" with the {need.key} of the query" if need.key else ""
+                lacking.append(f"{need.function}__{need.column} pair{same}")
         found = [
             *(f"{column} is not a dimension of the star-tree" for column in missing),
-            *(f"the star-tree has no {pair} pair" for pair in lacking),
+            *(f"the star-tree has no {pair}" for pair in sorted(lacking)),
         ]
         if not found:
             return []

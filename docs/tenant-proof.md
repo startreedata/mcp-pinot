@@ -79,6 +79,38 @@ throughout the lifetime of the chosen window. The controller must report a
 physical table, the modeled time column, and a scalar tenant column matching
 the configured type.
 
+## Prepare the capacity canary
+
+Each proof also shows that the broker reports dropped groups and returns a full
+result. For each tenant-bound dataset, it uses the **first** name in
+`proof.canaries`, on every route:
+
+- A `GROUP BY` with `numGroupsLimit=1` must set `numGroupsLimitReached`. The
+  same statement without the option must return two groups with no flag.
+- A selection with `LIMIT max_rows + 1`, where `max_rows` comes from the model's
+  policy (1000 by default), must return exactly that many rows of the canary.
+
+So the first canary needs at least `max_rows + 1` rows in the proof window, with
+two or more values of the group column in the same segment. Distinct values on
+separate segments alone may never trip the group limit. The group column is the model's time
+column. If that has one value in the window, such as a day-granularity clock
+over one day, name another scalar column:
+
+```json
+"proof": {
+  "canaries": ["canary_a", "canary_b"],
+  "group_by": {"events": "platform"}
+}
+```
+
+These probes don't measure broker memory, and they cover only the single-stage
+path that tenant traffic uses.
+
+**Upgrading from 6.3.0.** The tenant file needs no change, but the data may.
+Load the rows before you upgrade, or lower the model's `max_rows`. Otherwise the
+server starts, internal callers are served, and every tenant gets
+`MODEL_UNAVAILABLE`. The `tenant_proof` log names the failed probe.
+
 ## Supply live version evidence
 
 The deployment operator supplies a read-only JSON file. The deployment must
@@ -134,3 +166,57 @@ startup.
 The server refreshes before the ten-minute deadline. Failed or expired proof
 disables tenant answers with `MODEL_UNAVAILABLE`. Check the proof state in
 `whoami` and the operator's `tenant_proof` log. Internal callers remain available.
+
+## Check isolation on staging
+
+`scripts/semantic_tenant_check.py` compares what canary A sees before and after
+rows are added for canary B. It only calls MCP tools; you add the rows through
+your own ingestion. Run it from a source checkout against a staging server, with
+an OAuth access token of each canary in the environment.
+
+The case file holds the arguments of five tools (`whoami` takes none). Use a
+closed time window with `start` and `end`, no `as_of`, a dimension without a
+stored value list, and queries that return rows:
+
+```json
+{
+  "find_metrics": {"query": "events"},
+  "describe_dataset": {"dataset": "events"},
+  "lookup_values": {"dataset": "events", "dimension": "country",
+                    "time": {"start": "2026-10-28", "end": "2026-11-04"}},
+  "query_metrics": {"dataset": "events", "metrics": ["event_count"],
+                    "dimensions": ["platform"], "limit": 10,
+                    "time": {"start": "2026-10-28", "end": "2026-11-04"}},
+  "run_verified_query": {"id": "your_verified_id", "dataset": "events",
+                         "time": {"start": "2026-10-28", "end": "2026-11-04"}}
+}
+```
+
+1. Restart the server, so no cached lookup or count can stand in for a read.
+   Wait for `tenant_proof state=passed`.
+2. `python scripts/semantic_tenant_check.py capture --url https://staging.example/mcp --case case.json --out before.json`
+3. Ingest new rows for canary B inside that window, such that its
+   `query_metrics` rows change. Wait until Pinot serves them.
+4. Restart the server again and run `capture` with `--out after.json`.
+5. `python scripts/semantic_tenant_check.py compare --before before.json --after after.json --audit-log server.log`
+
+`capture` reads the tokens from `TENANT_A_TOKEN` and `TENANT_B_TOKEN`
+(`--token-env`, `--other-token-env`), needs `https` except on localhost, never
+overwrites a file and writes it readable by its owner only. The files hold the
+canaries' answers, so keep them with the other evidence.
+
+`compare` passes only if canary A's six answers have the same keys and values,
+apart from the values of `cost.time_ms`, `provenance.request_id` and `as_of`
+tokens, canary B's rows changed, and every captured call has one `agent_audit`
+line with a passed proof, `predicate_bound` and `rls_confirmed` equal to
+`statements`, one `client_query_ids` value per statement, and no refusal or
+missing RLS. Request ids and client query ids must not repeat across the two
+captures. A and B must have different, non-empty `tenant_id` pseudonyms.
+`server.log` must cover both captures. With `--broker-log broker.log`, every
+`client_query_ids` value must also appear in the broker log. It exits 0 on a
+pass, 1 on a failed check and 2 when the input or a call can't be used.
+
+A pass covers only the routes, window and arguments you ran. With several pinned
+brokers, statements take turns, so these calls don't compare every tool on every
+broker; the startup proof is what checks each one. The script's tests use
+stand-ins, and it hasn't been run against a live cluster.

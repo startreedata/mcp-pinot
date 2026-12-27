@@ -262,21 +262,92 @@ the approved models against the live tables and serves that same snapshot.
 Any difference stops startup. Without this option the server loads models as usual.
 For changes after startup, schedule `semantic drift` separately.
 
-### Serve the unaffected models
+### Serve the unaffected parts
 
 Add `--semantic-lock-selective` so that one changed table doesn't stop every dataset.
-It is off by default. At startup, a model whose table differs from the lock (or is
-missing, hidden or can't be read) is held back and logged, and the rest are served:
+It is off by default; without it, any difference stops startup.
 
-- A held model is not loaded, so none of its compiled or verified SQL runs. Models that
-  share its table are held too.
-- If its `policy.read_query` is `check` or `refuse`, `read_query` on its table is
-  refused. With `allow`, raw SQL runs as before.
-- Everything else still stops startup: an unreadable lock or model file, a model that
-  changed since the lock was written, a model that isn't locked, a locked model that is
-  gone, and no approved model left.
-- In tenant mode, a held dataset that the tenant file names stops startup, because
-  tenants are never served without their full configuration.
+```bash
+mcp-pinot --semantic-models models/ --semantic-lock models.lock --semantic-lock-selective
+```
 
-A held model comes back after you fix the table, or review the model and run `sync`,
-and restart the server.
+At startup, the server compares each approved model with the lock. What it does with a
+difference depends on what changed:
+
+| What differs from the lock | What is held back |
+| --- | --- |
+| Facts of columns (type, default, null handling, time unit, indexes, partitioning, or a column that is gone) | The dimensions on them, the measures on them or filtered by them, the metrics that use those measures, and the verified queries that read or ask for any of these |
+| The time column or a bucket column, or a column of a default filter | The whole model |
+| A tagged column that is gone | The whole model |
+| Upsert, table parts, segment time column, star-trees or routing | The whole model |
+| The table is missing, hidden or can't be read | The whole model |
+
+For example, if the type of `city` changes, a verified query that reads `city` is
+refused as `STALE_MODEL`, and `event_count` without `city` still answers.
+`describe_dataset` lists what is left out under `unavailable`, and the log names it at
+startup. An index that was added counts as a change too. A new column that no model
+uses isn't in the lock, so it is no difference at all.
+
+For every table with a difference, however narrow:
+
+- SQL that a caller writes is refused, both `read_query` and the governed SQL of the
+  agent profile, also with `policy.read_query: allow`. Before 6.4.0, a held model with
+  `allow` kept its raw SQL open.
+- Other models of the table keep their compiled answers, unless one of its models is
+  held as a whole. Then all of them are held.
+- In tenant mode, a tenant file that names a dataset of that table stops startup. A
+  tenant is never served from a table that changed since its lock.
+
+Everything else still stops startup: an unreadable lock or model file, a model that
+changed since the lock was written, a model that isn't locked, a locked model that is
+gone, and no approved model left.
+
+#### What the owner does
+
+1. Run `mcp-pinot semantic drift models/ --lock models.lock` to see each difference.
+2. Fix the table. Or check what the change means for the numbers, change the model and
+   its version if needed, run `validate` and your `eval` cases, and then `sync`.
+3. Review the diff of the lock, commit it with the models, and restart the server.
+
+Don't run `sync` only to clear a warning: the new lock says that the owner accepts the
+table as it is. Earlier lock files use the same format. Review the migration notes
+below if a verified query reuses a physical column name as an alias.
+
+#### Limits
+
+- The check runs at startup only. Nothing is reloaded: a part comes back, or becomes
+  stale, at the next restart. Keep running `drift` on a schedule.
+- Dependencies are those of columns that the lock records. If verified SQL has an output
+  column with the name of a table column, that name can mean either. In `WHERE`, also in
+  that of a `FILTER`, and inside an aggregate, as in `ORDER BY MAX("x")`, it is always
+  the table column. On its own in `GROUP BY`, `HAVING` or `ORDER BY`, as in
+  `ORDER BY "x" DESC` or `HAVING "x" > 5`, it is the output column. The two exceptions
+  are about outputs that are aggregates, such as `COUNT(*) AS "x"`: in `GROUP BY` the name
+  is the table column, and in `ORDER BY ABS("x")` it is the output column.
+- Inside any other function or calculation, as in `ORDER BY UPPER("x")`, the name counts
+  as the table column. If the table has no such column, the query is refused. Repeat the
+  expression of the output there, as in `ORDER BY UPPER(TRIM("city"))`.
+
+#### Locks that lack a column with the name of an output
+
+Before 6.4.0, a column that verified SQL read only after the select list, such as in
+`WHERE` or `ORDER BY MAX("amount")`, was left out of the lock if an output column had its
+name, as `amount` here:
+
+```sql
+SELECT COUNT(*) AS "amount" FROM "events"
+WHERE {{time_range}} AND {{default_filters}} AND "amount" > 5 LIMIT {{limit}}
+```
+
+If nothing else in the model uses that column, `drift` now reports
+`columns.amount: is ..., and isn't in the lock`, although the table may not have changed.
+It can also report a star-tree that holds the column. The server treats this as any other
+difference: it stops, or with `--semantic-lock-selective` holds back what reads the
+column, or the whole model for a star-tree.
+
+The old lock can't tell whether the column changed since the approval. So check its
+type, default, null handling and indexes, run your `eval` cases, then `sync`, review the
+diff of the lock, and restart. The model and its version don't have to change.
+
+A `WHERE` that was meant to name an output column, and not a table column, is now refused
+because the table has no such column. Write the expression itself in `WHERE`.

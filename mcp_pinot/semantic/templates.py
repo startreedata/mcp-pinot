@@ -12,13 +12,14 @@ import re
 
 from sqlglot import exp
 
-from ..query_shape import needs_multi_stage
+from ..query_shape import _AGGREGATION, _aggregates, needs_multi_stage
 from ..sql_text import _tokens, _words, bound_rows, read_statement
 from .physical import Value
 from .syntax import (
     GIVEN,
     RANGES,
     columns_in,
+    function_name,
     group_conditions,
     is_call,
     literal_value,
@@ -43,6 +44,8 @@ _SIGNS: Mapping[type[exp.Expr], str] = {
     exp.Mul: "*",
     exp.Div: "/",
 }
+# What can be around a name in HAVING or ORDER BY that isn't a part of an expression.
+_KEEPS_DIRECT = (exp.Paren, exp.Ordered, exp.Predicate, exp.Connector, exp.Not)
 _STAND_IN = re.compile(rf"\bSLOT__([A-Za-z0-9_]+?)__END\b|\b{_LIMIT_NUMBER}\b")
 
 
@@ -457,16 +460,48 @@ def _check_shape(select: exp.Select, table: str) -> None:
 def _sources(select: exp.Select) -> frozenset[str]:
     """List the columns of the table that a SELECT reads.
 
-    After the select list, a name is the output column with that name, if there is one.
+    After the select list, a name can stand for the output column with that name. If
+    that isn't sure, it counts as a column of the table, so that the lock has it.
     """
     listed = {id(column) for item in select.expressions for column in columns_in(item)}
-    aliases = {item.alias for item in select.expressions if isinstance(item, exp.Alias)}
+    outputs = {
+        item.alias: item.this
+        for item in select.expressions
+        if isinstance(item, exp.Alias)
+    }
     return frozenset(
         column.name
         for column in columns_in(select)
         if not _STAND_IN.fullmatch(column.name)
-        and (id(column) in listed or column.name not in aliases)
+        and (
+            id(column) in listed
+            or column.table
+            or column.name not in outputs
+            or _may_read_table(column, _aggregates([outputs[column.name]]))
+        )
     )
+
+
+def _may_read_table(column: exp.Column, is_total: bool) -> bool:
+    """Tell whether a name after the select list can be a column despite an output.
+
+    ``is_total`` says that the output with that name is computed from many rows. No
+    aggregate or GROUP BY can use such an output, and outside of them, a column that
+    isn't grouped can't be read.
+    """
+    is_direct = True
+    node = column.parent
+    while node and not isinstance(node, exp.Group | exp.Having | exp.Order):
+        # A WHERE, also that of a FILTER, chooses rows before there is any output.
+        if isinstance(node, exp.Where) or (
+            isinstance(node, exp.Anonymous) and _AGGREGATION.match(function_name(node))
+        ):
+            return True
+        is_direct &= isinstance(node, _KEEPS_DIRECT)
+        node = node.parent
+    if is_total:
+        return isinstance(node, exp.Group)
+    return not is_direct
 
 
 def _is_special(select: exp.Select) -> bool:

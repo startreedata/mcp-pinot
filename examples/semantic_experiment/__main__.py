@@ -6,11 +6,15 @@ See docs/semantic-experiment.md.
 """
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import partial
+import hashlib
 import json
 from pathlib import Path
 import sys
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp_pinot.semantic.evaluation import (
     UNUSABLE,
@@ -22,9 +26,9 @@ from mcp_pinot.semantic.evaluation import (
 
 from . import stub_runner
 from .analysis import DECISIONS, analyse, load_authoring
-from .answers import Runner, load_answers, run
-from .artifacts import benchmark_inputs
-from .plan import build, check_plan, load, questions, split_digest
+from .answers import Runner, load_answers, offline, recorded_runner, run
+from .artifacts import benchmark_inputs, folder_sha
+from .plan import build, check_plan, digest, load, questions, split_digest
 from .prepare import prepare
 
 type Runners = Mapping[str, tuple[Runner, bool]]
@@ -48,6 +52,13 @@ def _write(value: Any, path: Path | None) -> None:
         sys.stdout.write(text)
     else:
         path.write_text(text, encoding="utf-8")
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("has to be at least 1")
+    return value
 
 
 def _freeze(args: argparse.Namespace) -> int:
@@ -101,42 +112,290 @@ def _models(args: argparse.Namespace, plan: Mapping[str, Any]) -> Path:
     return models
 
 
-def _agent(args: argparse.Namespace, plan: Mapping[str, Any]) -> Runner:
-    """Build the opt-in real agent on a local model API and the configured Pinot."""
-    # The command line has no tenant's client, so it can't stand in for a tenant.
-    tenants = sum(
+@dataclass(frozen=True)
+class _Tenants:
+    """What only a Python wrapper can give: tenant clients and a foreign-row count."""
+
+    clients: Mapping[str, Any]
+    rows: Callable[..., int | None] | None
+
+
+def _partner_models(
+    args: argparse.Namespace, plan: Mapping[str, Any], trials: Sequence[Mapping]
+) -> Path | None:
+    given = args.partner_models
+    pin = plan["inputs"]["artifacts"].get("partner_models_sha256")
+    cases = plan["cases"]
+    needed = any(
+        cases[t["case"]]["kind"] == "partner" and t["arm"] not in {"A", "A'"}
+        for t in trials
+    )
+    if given is None:
+        # The benchmark's models don't describe a partner's data.
+        if needed and (pin or args.benchmark or "benchmark_corpus_sha256" in
+                       plan["inputs"]["artifacts"]):  # fmt: skip
+            raise CasesError(["partner trials need --partner-models"])
+        return None
+    if not given.is_dir():
+        raise CasesError(["--partner-models isn't a folder"])
+    if pin and folder_sha(given) != pin:
+        raise CasesError(["--partner-models isn't what the plan pins"])
+    return given
+
+
+def _preflight(
+    model: Any,
+    client: Any,
+    models: Path,
+    trials: Sequence[Mapping],
+    partner_models: Path | None = None,
+) -> None:
+    """Fail before any session on a setup that every arm would be blamed for."""
+    from mcp_pinot.semantic.loader import load_models
+
+    from .agent import ModelUnavailable
+
+    problems = []
+    with offline():
+        try:
+            served = {name.removesuffix(":latest") for name in model.served()}
+        except ModelUnavailable as error:
+            raise CasesError(
+                [f"the model API can't list its models: {error}"]
+            ) from None
+        problems += [
+            f"the model API doesn't serve {name}"
+            for name in sorted({t["model"] for t in trials})
+            if name.removesuffix(":latest") not in served
+        ]
+        tables: set[str] = set()
+        for root in filter(None, (models, partner_models)):
+            folder = root / "internal" if (root / "internal").is_dir() else root
+            loaded = load_models(folder)
+            if loaded.problems or not loaded.models:
+                problems.append(f"{folder} has no models, or some that don't load")
+            tables |= {m.dataset.table for m in loaded.models.values()}
+        for table in sorted(tables):
+            try:
+                found = client.execute_query(f'SELECT COUNT(*) FROM "{table}"')  # noqa: S608
+                [count] = found[0].values()
+            except Exception as error:  # The client raises many kinds.
+                problems.append(f"can't count {table}: {type(error).__name__}")
+                continue
+            # A built benchmark has the rows it expects next to its models.
+            rows = models.parent / "data" / f"{table}.jsonl"
+            if rows.is_file():
+                want = len(rows.read_bytes().splitlines())
+                if count != want:
+                    problems.append(f"{table} has {count} rows, the benchmark {want}")
+    if problems:
+        raise CasesError(problems)
+
+
+# What says where a Pinot client reads. An allow-list, so that no credential, nor a
+# digest of one, gets into an answers file.
+_TARGET = (
+    "broker_scheme",
+    "broker_host",
+    "broker_port",
+    "database",
+    "use_msqe",
+    "request_timeout",
+    "connection_timeout",
+    "query_timeout",
+    "included_tables",
+)
+
+
+def _target(config: Any, parameters: Mapping[str, str] | None) -> dict[str, Any]:
+    url = urlsplit(config.controller_url)
+    host = url.netloc.rpartition("@")[2]
+    return {
+        "controller": f"{url.scheme}://{host}{url.path}",
+        **{name: getattr(config, name) for name in _TARGET},
+        # A tenant's row-filter parameters, which the server sets.
+        "broker_parameters": None if parameters is None else dict(parameters),
+    }
+
+
+def _targets(server: Any, tenants: _Tenants) -> dict[str, Any]:
+    """The Pinot that each client of a run reads, without how it signs in."""
+    client = server.pinot_client
+    found = {
+        "internal": _target(
+            getattr(client, "config", server.pinot_config),
+            getattr(client, "broker_parameters", None),
+        ),
+        "tenants": {},
+    }
+    for scope, client in tenants.clients.items():
+        if getattr(client, "config", None) is None:
+            raise CasesError(
+                [f"the client of {scope} has no config that says where it reads"]
+            )
+        found["tenants"][scope] = _target(
+            client.config, getattr(client, "broker_parameters", None)
+        )
+    return found
+
+
+def _code_sha() -> str:
+    """The runner protocol, and the server whose tools every arm calls."""
+    import mcp_pinot
+
+    found = []
+    for folder in (Path(__file__).parent, Path(mcp_pinot.__file__).parent):
+        found += [
+            (
+                f"{folder.name}/{path.relative_to(folder).as_posix()}",
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+            for path in folder.rglob("*.py")
+        ]
+    return digest(sorted(found))
+
+
+def _agent(
+    args: argparse.Namespace,
+    plan: Mapping[str, Any],
+    trials: Sequence[Mapping[str, Any]],
+    tenants: _Tenants,
+) -> tuple[Runner, str]:
+    """Build the opt-in real agent on a local model API and the configured Pinot.
+
+    Returns the runner and the line that attributes its answers.
+    """
+    # Without a tenant's own client, the runner's can't stand in for a tenant.
+    lacking = sum(
         bool(trial.get("requires_tenant_scope"))
         and plan["cases"][trial["case"]].get("source") != "synthetic"
-        for trial in plan["trials"]
+        and (trial.get("scope") or plan["cases"][trial["case"]].get("scope"))
+        not in tenants.clients
+        for trial in trials
     )
-    if tenants and not args.simulated:
+    if lacking and not args.simulated:
         raise CasesError(
             [
-                f"{tenants} trials of partner or reviewed tenant cases need the "
-                "tenant's own Pinot client. Register an AgentRunner with "
-                "tenant_clients (docs/semantic-runner.md)."
+                f"{lacking} trials of partner or reviewed tenant cases need the "
+                "tenant's own Pinot client. Pass tenant_clients to main "
+                "(docs/semantic-runner.md)."
             ]
         )
     models = _models(args, plan)
+    partner_models = _partner_models(args, plan, trials)
     # Imported here, so that the other commands never load the server's settings.
     from mcp_pinot import server
 
-    from .agent import AgentRunner, LocalApiModel
+    from . import agent
 
     try:
-        model = LocalApiModel(args.model_api)
+        model = agent.LocalApiModel(
+            args.model_api,
+            timeout=args.request_timeout,
+            temperature=args.temperature,
+            seed=args.model_seed,
+        )
     except ValueError as error:
         raise CasesError([str(error)]) from error
-    return AgentRunner(
+    if not args.skip_preflight:
+        _preflight(model, server.pinot_client, models, trials, partner_models)
+    # What could change an answer. Resuming under another of these is refused.
+    settings = [
+        args.model_api,
+        args.temperature,
+        args.model_seed,
+        args.max_turns,
+        args.session_timeout,
+        args.request_timeout,
+        folder_sha(models),
+        folder_sha(partner_models) if partner_models else None,
+        _code_sha(),
+        _targets(server, tenants),
+    ]
+    spec = (
+        f"model-api temperature={args.temperature} seed={args.model_seed} "
+        f"max_turns={args.max_turns} session_s={args.session_timeout:g} "
+        f"settings={digest(settings)[:16]}"
+    )
+    runner = agent.AgentRunner(
         model,
         server.pinot_client,
         models,
         evidence=args.evidence,
         simulated=args.simulated,
+        max_turns=args.max_turns,
+        session_seconds=args.session_timeout,
+        partner_models=partner_models,
+        tenant_clients=tenants.clients,
+        tenant_rows=tenants.rows,
     )
+    return runner, spec
 
 
-def _command(args: argparse.Namespace, runners: Runners) -> int:
+def _run(
+    args: argparse.Namespace,
+    plan: Mapping[str, Any],
+    runners: Runners,
+    tenants: _Tenants,
+) -> int:
+    known = {
+        "--only-arm": (args.only_arm, {t["arm"] for t in plan["trials"]}),
+        "--only-case": (args.only_case, set(plan["cases"])),
+        "--only-model": (args.only_model, {t["model"] for t in plan["trials"]}),
+    }
+    for option, (given, found) in known.items():
+        if unknown := sorted(set(given) - found):
+            raise CasesError([f"{option}: not in the plan: {', '.join(unknown)}"])
+
+    def wanted(trial: Mapping[str, Any]) -> bool:
+        return (
+            (not args.only_arm or trial["arm"] in args.only_arm)
+            and (not args.only_case or trial["case"] in args.only_case)
+            and (not args.only_model or trial["model"] in args.only_model)
+        )
+
+    done, earlier = load_answers(args.resume, plan) if args.resume else ({}, False)
+    if args.model_api:
+        selected = [t for t in plan["trials"] if wanted(t)]
+        runner, spec = _agent(args, plan, selected, tenants)
+        simulated = args.simulated
+        if args.resume and recorded_runner(args.resume) != spec:
+            raise CasesError(
+                ["--resume has answers of another model setup; start a new file"]
+            )
+    else:
+        spec, (runner, simulated) = args.runner, runners[args.runner]
+        simulated = simulated or args.simulated
+    if args.output.exists() and (
+        args.resume is None or args.output.resolve() != args.resume.resolve()
+    ):
+        raise CasesError([f"{args.output} exists; pass it to --resume to continue it"])
+    asked = questions(load(args.manifest), plan["cases"])
+    found = run(
+        plan,
+        runner,
+        asked,
+        done,
+        simulated=simulated or earlier,
+        spec=spec,
+        wanted=wanted,
+        most=args.max_sessions,
+        checkpoint=partial(_replace, path=args.output),
+    )
+    _replace(found, args.output)
+    left = plan["sessions"] - len(found["answers"])
+    print(f"wrote {args.output}, {left} trials unanswered", file=sys.stderr)
+    return 0
+
+
+def _replace(value: Any, path: Path) -> None:
+    """Write through a temporary file, so that an interrupted write loses nothing."""
+    temporary = path.with_name(path.name + ".partial")
+    _write(value, temporary)
+    temporary.replace(path)
+
+
+def _command(args: argparse.Namespace, runners: Runners, tenants: _Tenants) -> int:
     if args.command == "freeze":
         return _freeze(args)
     if args.command == "prepare":
@@ -146,6 +405,7 @@ def _command(args: argparse.Namespace, runners: Runners) -> int:
             args.output,
             partner=args.partner,
             review=args.review,
+            internal_only=args.internal_only,
         )
         print(f"wrote {args.output}, manifest_sha256 {sha}", file=sys.stderr)
         return 0
@@ -161,18 +421,7 @@ def _command(args: argparse.Namespace, runners: Runners) -> int:
         return 0
     plan = check_plan(_parse(_read(args.plan, 64_000_000)), args.manifest)
     if args.command == "run":
-        if args.model_api:
-            spec, runner, simulated = "model-api", _agent(args, plan), args.simulated
-        else:
-            spec, (runner, simulated) = args.runner, runners[args.runner]
-            simulated = simulated or args.simulated
-        done, earlier = load_answers(args.resume, plan) if args.resume else ({}, False)
-        asked = questions(load(args.manifest), plan["cases"])
-        found = run(
-            plan, runner, asked, done, simulated=simulated or earlier, spec=spec
-        )
-        _write(found, args.output)
-        return 0
+        return _run(args, plan, runners, tenants)
     extended = [part for part in args.extended.split(",") if part]
     if unknown := set(extended) - set(DECISIONS):
         raise CasesError([f"--extended takes {', '.join(DECISIONS)}, not {unknown}"])
@@ -192,8 +441,18 @@ def _command(args: argparse.Namespace, runners: Runners) -> int:
     return 1 if report["unproven_or_failed"] else 0
 
 
-def main(argv: Sequence[str], *, runners: Runners = _RUNNERS) -> int:
-    """Run the CLI with approved labels mapped to (callable, simulated) pairs."""
+def main(
+    argv: Sequence[str],
+    *,
+    runners: Runners = _RUNNERS,
+    tenant_clients: Mapping[str, Any] | None = None,
+    tenant_rows: Callable[..., int | None] | None = None,
+) -> int:
+    """Run the CLI with approved labels mapped to (callable, simulated) pairs.
+
+    ``tenant_clients`` and ``tenant_rows`` go to the ``--model-api`` runner, as in
+    ``AgentRunner``.
+    """
     parser = argparse.ArgumentParser(prog="python -m examples.semantic_experiment")
     commands = parser.add_subparsers(dest="command", required=True)
     zero = commands.add_parser("prepare", help="a manifest from a built benchmark")
@@ -201,6 +460,7 @@ def main(argv: Sequence[str], *, runners: Runners = _RUNNERS) -> int:
     zero.add_argument("--models", type=Path, required=True, help="local models spec")
     zero.add_argument("--partner", type=Path, help="controlled partner split")
     zero.add_argument("--review", type=Path, help="the review record of the gold")
+    zero.add_argument("--internal-only", type=Path, help="the two internal datasets")
     zero.add_argument("-o", "--output", type=Path, required=True)
     one = commands.add_parser("plan", help="freeze the trials of a manifest")
     one.add_argument("manifest", type=Path)
@@ -222,6 +482,16 @@ def main(argv: Sequence[str], *, runners: Runners = _RUNNERS) -> int:
     two.add_argument("--evidence", type=Path, help="with --model-api: transcripts")
     two.add_argument("--simulated", action="store_true", help="never binding")
     two.add_argument("--resume", type=Path, help="answers to keep")
+    two.add_argument("--partner-models", type=Path, help="with --model-api")
+    two.add_argument("--temperature", type=float, default=0.0, help="with --model-api")
+    two.add_argument("--model-seed", type=int, help="with --model-api")
+    two.add_argument("--max-turns", type=_positive, default=20)
+    two.add_argument("--session-timeout", type=float, default=900, help="seconds")
+    two.add_argument("--request-timeout", type=float, default=300, help="seconds")
+    two.add_argument("--skip-preflight", action="store_true")
+    two.add_argument("--max-sessions", type=_positive, help="stop after this many")
+    for name in ("--only-arm", "--only-case", "--only-model"):
+        two.add_argument(name, action="append", default=[], help="repeatable")
     two.add_argument("-o", "--output", type=Path, required=True)
     three = commands.add_parser("analyze", help="score answers and apply the rule")
     three.add_argument("manifest", type=Path)
@@ -238,7 +508,8 @@ def main(argv: Sequence[str], *, runners: Runners = _RUNNERS) -> int:
     if getattr(args, "resamples", 1) < 1:
         parser.error("--resamples needs at least 1")
     try:
-        return _command(args, runners)
+        tenants = _Tenants(dict(tenant_clients or {}), tenant_rows)
+        return _command(args, runners, tenants)
     except CasesError as error:
         print("\n".join(error.problems), file=sys.stderr)
     except OSError as error:

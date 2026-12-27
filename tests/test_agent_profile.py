@@ -1,9 +1,11 @@
 """The opt-in agent profile: who sees which tools and datasets, and what is logged."""
 
 from contextlib import contextmanager
+import io
 import json
 import logging
 import re
+import sys
 from typing import Any
 
 from fastmcp import Client
@@ -11,8 +13,11 @@ from fastmcp.server.auth.auth import AccessToken
 import httpx
 import pytest
 from semantic_pinot import events_model, events_pinot, serve
+from test_agent_answers import Client as SqlClient
+from test_agent_answers import execution
 
 from mcp_pinot import agent_profile, server
+from mcp_pinot.agent_audit import AuditSlots
 from mcp_pinot.agent_profile import (
     OUTPUT_SCHEMA,
     AgentProfile,
@@ -23,6 +28,7 @@ from mcp_pinot.agent_profile import (
     load_policy,
 )
 from mcp_pinot.agent_sql import MAX_CHARS
+from mcp_pinot.config import AUDIT_LOGGER, setup_logging
 from mcp_pinot.semantic.deadlines import STATEMENT_MS, TOTAL_MS
 from mcp_pinot.semantic.request import DescribeRequest, FindRequest
 
@@ -401,7 +407,190 @@ def test_a_tenant_in_a_principals_name_is_only_a_name(tmp_path: Any) -> None:
     assert policy.principals == {"sub:tenant-reports": Grant(frozenset({"events"}))}
 
 
+# Cost classes of a principal.
+
+# Exact distinct counts are class C. The verified query of the model counts one.
+EXACT = {
+    "dataset": "events",
+    "metrics": ["active_users"],
+    "exactness": "exact",
+    "time": WEEK,
+}
+VERIFIED = {"dataset": "events", "id": "users", "time": {"last": 7, "unit": "day"}}
+SQL = {
+    "query": (
+        "SELECT DISTINCTCOUNT(user_id) AS n FROM events "
+        "WHERE ts >= 1793491200000 AND ts < 1793577600000 AND is_bot = false "
+        "AND is_bot IS NOT NULL "
+        "AND user_id <> -9223372036854775808 LIMIT 5"
+    )
+}
+
+
+def costly(*dataset: str) -> tuple[Any, Any]:
+    """Serve one model with a verified query, on a Pinot of its own."""
+    query = {
+        "id": "users",
+        "question": "How many users were there?",
+        "verified": {"by": "growth-data", "at": "2026-10-01"},
+        "sql": (
+            'SELECT DISTINCTCOUNT("user_id") AS "n" FROM "events" '
+            "WHERE {{time_range}} AND {{default_filters}} "
+            'AND "user_id" <> -9223372036854775808 LIMIT {{limit}}'
+        ),
+    }
+    policy = {"allowed_cost_classes": list(dataset or "ABC")}
+    pinot = events_pinot()
+    model = events_model(verified_queries=[query], policy=policy)
+    return pinot, serve(pinot, model)
+
+
+def main_queries(pinot: Any) -> list[str]:
+    """List the statements that would have computed an exact distinct answer."""
+    return [
+        item.sql
+        for item in pinot.queries
+        if item.sql.startswith("SELECT") and "DISTINCTCOUNT(" in item.sql
+    ]
+
+
+def granting(**classes: str) -> Policy:
+    grants = {
+        f"client:{name}": Grant(None, sql=True, allowed_cost_classes=frozenset(it))
+        for name, it in classes.items()
+    }
+    return Policy(principals=grants, default=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("query_metrics", EXACT),
+        ("query_metrics", {**EXACT, "dry_run": True}),
+        ("run_verified_query", VERIFIED),
+        ("run_verified_query", {**VERIFIED, "dry_run": True}),
+        ("read_query", SQL),
+    ],
+)
+async def test_a_principal_narrows_the_cost_classes_of_every_query_path(
+    signed_in: Any, audit_log: Any, tool: str, arguments: dict
+) -> None:
+    pinot, service = costly()
+    # Governed SQL goes out through another method of the client.
+    governed = SqlClient(pinot, execution([[1]], ("n",)))
+    profile = AgentProfile(
+        service, governed, granting(low="AB", high="ABC"), allow_local=False
+    )
+    mcp = build_agent_server(profile, middleware=server._agent_middleware())
+
+    def dispatched() -> int:
+        return len(main_queries(pinot)) + len(governed.calls)
+
+    signed_in(token("pinot:semantic", "pinot:sql", client="low"))
+    answer = (await call(mcp, tool, arguments)).structured_content
+    [reason] = answer["reasons"]
+    assert answer["status"] == "refused" and reason["code"] == "COST_CLASS_NOT_ALLOWED"
+    assert "This caller may run A, B here." in reason["message"]
+    assert not dispatched()
+    assert "model=events@1.0.0" in audit_log.text and "cost_class=C" in audit_log.text
+    # The restriction is of that call and principal only, on the same server.
+    signed_in(token("pinot:semantic", "pinot:sql", client="high"))
+    answer = (await call(mcp, tool, arguments)).structured_content
+    assert answer["status"] == "complete" or answer.get("planned")
+    assert bool(dispatched()) is not arguments.get("dry_run", False)
+
+
+@pytest.mark.asyncio
+async def test_a_principal_cant_widen_what_the_dataset_allows(signed_in: Any) -> None:
+    pinot, service = costly("A", "B")
+    mcp = agent(service, granting(high="ABC"), local=False)
+    signed_in(token("pinot:semantic", client="high"))
+    answer = (await call(mcp, "query_metrics", EXACT)).structured_content
+    [reason] = answer["reasons"]
+    assert reason["code"] == "COST_CLASS_NOT_ALLOWED"
+    assert "The dataset allows A, B." in reason["message"]
+    assert not main_queries(pinot)
+
+
+@pytest.mark.asyncio
+async def test_whoami_tells_a_narrowed_caller_its_classes(service: Any) -> None:
+    grant = Grant(allowed_cost_classes=frozenset("BA"))
+    answer = await call(agent(service, Policy(local=grant)), "whoami")
+    assert answer.structured_content["allowed_cost_classes"] == ["A", "B"]
+    answer = await call(agent(service), "whoami")
+    assert "allowed_cost_classes" not in answer.structured_content
+
+
+def test_a_policy_file_can_narrow_cost_classes(tmp_path: Any) -> None:
+    content = {
+        "local": {"datasets": ["*"], "allowed_cost_classes": ["A"]},
+        "principals": {
+            "sub:a": {"datasets": ["events"], "allowed_cost_classes": ["B", "A"]}
+        },
+        "default": {"datasets": ["*"]},
+    }
+    policy = load_policy(write(tmp_path, content), {"events"})
+    assert policy.local == Grant(allowed_cost_classes=frozenset("A"))
+    assert policy.principals["sub:a"] == Grant(
+        frozenset({"events"}), allowed_cost_classes=frozenset("AB")
+    )
+    assert policy.default == Grant()
+
+
+@pytest.mark.parametrize("classes", [[], ["D"], ["a"], "A", None, [["A"]]])
+def test_cost_classes_that_cant_be_kept_stop_the_server(
+    tmp_path: Any, classes: Any
+) -> None:
+    content = {"default": {"datasets": ["*"], "allowed_cost_classes": classes}}
+    with pytest.raises(PolicyError, match="allowed_cost_classes"):
+        load_policy(write(tmp_path, content), {"events"})
+
+
 # The log.
+
+
+def audit_lines(log: Any) -> list[str]:
+    found = (record.getMessage() for record in log.records)
+    return list(dict.fromkeys(x for x in found if x.startswith("agent_audit ")))
+
+
+@pytest.mark.asyncio
+async def test_the_log_says_what_was_asked_in_the_ids_of_the_model(
+    audit_log: Any,
+) -> None:
+    _, service = costly()
+    mcp = agent(service)
+    asked = {**COUNT, "metrics": ["event_count"]}
+    first = (await call(mcp, "query_metrics", asked)).structured_content
+    await call(mcp, "query_metrics", {**asked, "as_of": first["as_of"]})
+    await call(mcp, "run_verified_query", VERIFIED)
+    await call(mcp, "query_metrics", {**asked, "metrics": ["SECRET-metric"]})
+    await call(mcp, "describe_dataset", {"dataset": "SECRET-dataset"})
+    await call(mcp, "run_verified_query", {**VERIFIED, "id": "SECRET-id"})
+    lines = audit_lines(audit_log)
+    plain, replayed, verified, metric, dataset, query = lines
+    anchor = re.search(r" as_of=(\S+) ", plain)[1]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d[T0-9:.+Z-]*", anchor)
+    # The record has the time that the handle stands for, not the handle.
+    assert f" as_of={anchor} " in replayed and first["as_of"] not in audit_log.text
+    assert " model=events@1.0.0 metrics=event_count verified_query=- " in plain
+    assert re.search(r" cost_class=[ABC] as_of=", plain)
+    assert re.search(r" latency_ms=\d+ result_bytes=[1-9]\d*$", plain)
+    assert " metrics=- verified_query=users cost_class=C " in verified
+    assert " model=events@1.0.0 metrics=- " in metric
+    assert " model=- metrics=- " in dataset
+    assert " verified_query=- " in query
+    assert "SECRET" not in "\n".join(lines)
+
+
+@pytest.mark.asyncio
+async def test_a_budget_refusal_is_logged_as_class_d(audit_log: Any) -> None:
+    pinot = events_pinot()
+    service = serve(pinot, events_model(policy={"max_time_range": "P1D"}))
+    await call(agent(service), "query_metrics", COUNT)
+    [line] = audit_lines(audit_log)
+    assert " outcome=refused " in line and " cost_class=D " in line
 
 
 @pytest.mark.asyncio
@@ -420,6 +609,43 @@ async def test_the_log_has_decisions_but_no_values(
     # Principals are named by a hash of their name.
     for line in lines:
         assert re.search(r"principal_id=[0-9a-f]{16} via=local ", line)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["INFO", "WARNING", "ERROR", "CRITICAL"])
+async def test_the_server_writes_audit_records_at_every_log_level(
+    service: Any, monkeypatch: pytest.MonkeyPatch, level: str
+) -> None:
+    app, audit = (logging.getLogger(n) for n in ("mcp-pinot", AUDIT_LOGGER))
+    written = io.StringIO()
+    monkeypatch.setattr(app, "handlers", [])
+    monkeypatch.setattr(app, "propagate", app.propagate)
+    monkeypatch.setattr(sys, "stderr", written)
+    monkeypatch.setenv("MCP_LOG_LEVEL", level)
+    before = app.level, audit.level
+    try:
+        setup_logging()
+        mcp = agent(service)
+        await call(mcp, "whoami")
+        await call(mcp, "read_query", {"query": "SELECT 1 FROM events"})
+        # Only tenant mode has slots, and one that is taken refuses the next call.
+        profile = AgentProfile(
+            service, service.source.pinot, Policy(), allow_local=True
+        )
+        profile.audit_slots = AuditSlots(1)
+        with profile.audit_slots.admitted():
+            refused = await call(build_agent_server(profile), "whoami")
+    finally:
+        app.setLevel(before[0])
+        audit.setLevel(before[1])
+    assert refused.is_error
+    lines = written.getvalue().splitlines()
+    allowed, denied, full = (x for x in lines if " mcp-pinot.audit " in x)
+    assert " INFO agent_audit " in allowed and " tool=whoami decision=allow " in allowed
+    assert " tool=read_query decision=deny:not_permitted " in denied
+    assert full.endswith(" WARNING agent_audit_full slots=1")
+    # The usual lines still follow the level.
+    assert any(" mcp_audit " in x for x in lines) == (level == "INFO")
 
 
 # How the server starts.

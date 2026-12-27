@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any, get_args, get_origin
 
-from pydantic import ValidationError
+from pydantic import PrivateAttr, ValidationError
 import yaml
 
 from . import expressions
@@ -71,6 +71,31 @@ class Loaded:
             for name, found in self.problems.items()
             for problem in found
         ]
+
+
+class StaleModel(Model):
+    """A model whose table changed since its lock was written.
+
+    ``stale`` are the parts that depend on what changed, written as ``kind[id]``. It can
+    be empty, for a model that only shares its table with one that has such parts. SQL
+    that a caller wrote is closed for all of them. A copy of the model keeps this, so a
+    narrower view of it can't lose it.
+    """
+
+    _stale: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @property
+    def stale(self) -> frozenset[str]:
+        """The parts that can't be used until the owner has checked them."""
+        return self._stale
+
+    @classmethod
+    def of(cls, model: Model, stale: Iterable[str]) -> "StaleModel":
+        """Copy a model with its stale parts. It keeps its fingerprint."""
+        fields = {name: getattr(model, name) for name in Model.model_fields}
+        found = cls.model_construct(model.model_fields_set, **fields)
+        found._stale = frozenset(stale)
+        return found
 
 
 def load_models(path: Path) -> Loaded:

@@ -4,7 +4,8 @@
 production. `drift` compares trusted models with their lock file and, for a named
 target, with the tables in Pinot. `scheduled` runs `drift` as the deployment configures
 it, and is what the hourly workflow
-[`semantic-drift.yml`](../.github/workflows/semantic-drift.yml) runs. `distributed` is a
+[`semantic-drift.yml`](../.github/workflows/semantic-drift.yml) runs. `replay` replays the
+verified queries on that target. `distributed` is a
 repeatable validation that an operator runs by hand on a cluster: it compares star-tree
 on and off for fixed time windows and keeps the evidence of how the cluster answered.
 
@@ -16,9 +17,9 @@ tokens are masked in anything that is printed.
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The checks passed. Without a target, only the files were checked, and the report says so. A scheduled check with nothing configured at all is skipped with 0 and says so. |
-| 1 | Drift, or rows that differ between star-tree on and off. |
+| 1 | Drift, a replay that fails or doesn't cover every approved verified query, or rows that differ between star-tree on and off. |
 | 2 | Refused: a wrong argument, a target that the deployment doesn't name, a path outside `--within`, a cases file that doesn't fit, or a scheduled check whose paths are configured only in part. |
-| 3 | Inconclusive: Pinot couldn't be reached, an answer was partial, rows couldn't be compared, the control didn't apply, or a configured environment names no target. Nothing can be said either way. |
+| 3 | Inconclusive: Pinot couldn't be reached, an answer was partial, rows couldn't be compared, the control didn't apply, a configured environment names no target, or a target check has no approved model or verified query to cover. Nothing can be said either way. |
 
 ## Naming a target
 
@@ -53,6 +54,10 @@ table definitions are read from its controller as `mcp-pinot semantic drift` doe
 column types, null handling, time units, indexes and star-trees are compared too. Only
 table definitions are read for drift, never rows.
 
+With a target and no model to compare, for example only drafts with `--approved-only`,
+the status is `nothing_to_check` with exit code 3. The report lists `checked_models`,
+counts their `verified_queries`, and has the time of the check and a SHA-256 of the lock.
+
 A definition that can't be read is reported as `unreachable` with exit code 3, not as
 drift. Fix the access or the address, and run it again. Drift is fixed by the model's
 owner: either change the model and run `mcp-pinot semantic sync` to write a new lock, or
@@ -70,7 +75,9 @@ names on the command line:
 | `SEMANTIC_OPS_TARGET` | The target of that environment. |
 | `SEMANTIC_APPROVED_ONLY` | `false` to include drafts; anything else leaves them out. |
 
-It never passes on a configuration that is only partly there:
+It never passes on a configuration that is only partly there. Exit 0 for
+`skipped_unconfigured` means only that there was nothing to do; read `status` and
+`pinot_checked` before calling anything clean.
 
 | Configured | Status | Exit |
 | --- | --- | --- |
@@ -85,20 +92,72 @@ SEMANTIC_MODELS_PATH=models SEMANTIC_LOCK_PATH=models/semantic.lock \
   python scripts/semantic_ops.py scheduled --offline --within .
 ```
 
+## Replay
+
+`replay` needs both paths, `SEMANTIC_DRIFT_ENVIRONMENT`, `SEMANTIC_OPS_TARGET` and
+`SEMANTIC_VERIFIED_CASES`, an [eval cases file](semantic-evaluation.md). It first runs the
+drift check against the target's tables. It then requires, for every verified query of
+every approved model, a `run_verified_query` case with at least one expected row that is
+not a dry run, and only then runs the cases. A case can name the dataset by its id or its
+table. Write the expected rows from a source you have checked, over a
+fixed time window whose data is retained and no longer changes. A window that expires or
+gets late data fails the replay. Every case in the file runs, so keep the file small and
+bounded, since it runs against your cluster.
+
+```bash
+python scripts/semantic_ops.py replay --within . --report reports/replay.json
+```
+
+| Status | Meaning | Exit |
+| --- | --- | --- |
+| `passed` | Every case matched, and every approved verified query is covered. | 0 |
+| `failed` | A case didn't match, or raised an error. | 1 |
+| `incomplete_coverage` | A verified query has no case that could show its rows, and then no query ran, or no answer came from it. | 1 |
+| `nothing_to_replay` | The approved models have no verified query. | 3 |
+| `invalid_cases` | The cases file doesn't fit. | 2 |
+| `not_validated` | The drift check wasn't clean. No query ran. | 1 or 3 |
+| `error` | Something else failed. Details are dropped, since they can hold values. | 3 |
+
+It prints only the status. The report adds the time, the target, the drift status, counts
+of models, verified queries and cases, and SHA-256 hashes of the lock and the cases file.
+`covered_verified_queries` counts the approved verified queries whose expected rows
+matched in this run, by the provenance of the answers, so it is 0 if no query ran.
+It has no rows, parameters, case ids or SQL. To find a failing case, run
+`mcp-pinot semantic eval models/ cases.json --require-verified` yourself, where its
+output is allowed to be seen.
+
 ## Drift in CI
 
 The workflow runs hourly, on pull requests to `main`, and by manual dispatch, with
-`contents: read` only. It has two jobs.
+`contents: read` only.
 
-`offline` runs for every event and never sees a secret. It first compares
-`examples/semantic_models` with each `*.lock` file there, and says so when there is none.
-It then runs `scheduled --offline` on the repository variables `SEMANTIC_MODELS_PATH` and
-`SEMANTIC_LOCK_PATH`, with paths relative to the repository. On a pull request this is
-the only check, since the code of a pull request must not run next to the secrets.
+| Job | Runs on | What a green job shows |
+| --- | --- | --- |
+| `offline` | every event, without secrets | The files agree with their locks. Nothing about Pinot. |
+| `target` | schedule and dispatch, when an environment is named | The deployment's tables have no drift; in the replay slot, its verified queries matched. |
+| `status` ("What this run verified") | schedule and dispatch | The jobs that had to run succeeded. Its text says whether that was a deployment or only the example. |
+| `example` ("Example only: local QuickStart (not production)") | pull requests, and schedule and dispatch when no environment is named | The tooling and the bundled airline example work on a throwaway Pinot. Nothing about a deployment. |
 
-`target` runs on the schedule and on manual dispatch, never on a pull request, and only
-when `SEMANTIC_DRIFT_ENVIRONMENT` names a GitHub deployment environment, or a manual run
-names one. Protect that environment with required reviewers or a branch rule. It holds:
+Until an environment is configured, every scheduled and manual run does the drift check
+and the replay on the example instead, and passes if they do. The run summary then says
+"Production target: NOT CONFIGURED" and "EXAMPLE ONLY". **Such a green run says nothing
+about a deployment.**
+
+If a deployment has to be checked, set the repository variable `SEMANTIC_TARGET_REQUIRED`
+to `true`. A scheduled or manual run without an environment then fails with exit 3, so a
+variable that gets lost can't turn into an example-only success. It also fails if the
+repository sets `SEMANTIC_OPS_TARGET` or `SEMANTIC_VERIFIED_CASES` but no environment,
+since only a target uses them.
+
+`offline` first compares `examples/semantic_models` with each `*.lock` file there, and
+says so when there is none. It then runs `scheduled --offline` on the repository variables
+`SEMANTIC_MODELS_PATH` and `SEMANTIC_LOCK_PATH`, with paths relative to the repository.
+On a pull request, no job sees a secret or a deployment environment.
+
+`target` never runs on a pull request. `SEMANTIC_DRIFT_ENVIRONMENT` names a GitHub
+deployment environment. Protect it with a branch rule, so that only trusted code runs
+next to its secrets; a manual run uses the code of the branch it is started on. Note that
+required reviewers would also hold every hourly run until someone approves it. It holds:
 
 | Name | Kind | Purpose |
 | --- | --- | --- |
@@ -107,11 +166,55 @@ names one. Protect that environment with required reviewers or a branch rule. It
 | `PINOT_TOKEN`, `PINOT_CONTROLLER_TOKEN` | secrets | Only if the cluster needs them. Use a read-only identity. |
 | `PINOT_DATABASE` | variable | Only for a database other than the default. |
 
+The repository variable `SEMANTIC_VERIFIED_CASES` names the cases file. The 02:17 UTC
+run and manual runs replay it after a clean comparison, and fail if it is unset. The
+other hourly runs only compare tables, so a green hourly run says nothing about answers.
+Runs of the same ref don't overlap.
+
 A manual run can override the models, the lock and the environment, and can include
-drafts. Scheduled runs and pull requests leave drafts out, as a server does. Each job
-keeps its JSON reports as an artifact for 14 days and adds the text to the run summary.
-The log of a failed job says whether it was drift (exit 1), a configuration that is
+drafts in the drift check; replay always takes approved models only. Scheduled runs and
+pull requests leave drafts out, as a server does. Each job keeps its JSON reports as an
+artifact for 14 days and adds the text to the run summary. Reports name models, columns
+and the target, so treat access to them like access to the repository's operations. The
+log of a failed job says whether it was drift (exit 1), a configuration that is
 incomplete (exit 2), or an inconclusive run (exit 3).
+
+GitHub can delay or drop scheduled runs, and pauses schedules of inactive public
+repositories, so alert on the age of the last successful run too.
+
+### Activating the production check
+
+1. Commit the approved models, their lock and the cases file.
+2. Set the repository variables `SEMANTIC_MODELS_PATH`, `SEMANTIC_LOCK_PATH`,
+   `SEMANTIC_DRIFT_ENVIRONMENT` and `SEMANTIC_VERIFIED_CASES`.
+3. Create the environment with the values above, using a read-only identity.
+4. Set `SEMANTIC_TARGET_REQUIRED` to `true`.
+5. Start the workflow by hand, and check that `target` compared the tables and replayed
+   with `passed`, and that the reports name your target.
+
+The job runs on a GitHub-hosted runner, so the runner must be able to reach the cluster.
+
+## Verifying on a local Pinot
+
+This runs the same checks on the bundled example. It needs Docker, and shows nothing about
+a deployment.
+
+```bash
+docker run -d --name pinot-quickstart -p 127.0.0.1:9000:9000 -p 127.0.0.1:8000:8000 \
+  apachepinot/pinot:1.5.1 QuickStart -type batch
+.github/scripts/setup_python_test_env.sh   # waits for the tables; needs jq
+
+export SEMANTIC_MODELS_PATH=examples/semantic_models
+export SEMANTIC_LOCK_PATH=examples/semantic_models/airline_stats.lock
+export SEMANTIC_VERIFIED_CASES=examples/semantic_eval/airline_verified.json
+export SEMANTIC_DRIFT_ENVIRONMENT=local-quickstart-example
+export SEMANTIC_OPS_TARGET=local-quickstart-example
+export PINOT_CONTROLLER_URL=http://localhost:9000 PINOT_BROKER_URL=http://localhost:8000
+
+python scripts/semantic_ops.py scheduled --within .   # expect: no_drift
+python scripts/semantic_ops.py replay --within .      # expect: passed
+docker rm -f pinot-quickstart
+```
 
 ## Distributed validation
 

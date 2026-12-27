@@ -1,22 +1,30 @@
-"""Serve the models that still fit their lock, and hold back the others.
+"""Serve what still fits its lock, and hold back the rest.
 
 This is the opt-in alternative to stopping at the first drift. Only a change in a table
-can be set aside: a lock or a model that can't be trusted still stops the server. A held
-model is not loaded at all, so none of its SQL runs until a restart finds it sound.
+can be set aside: a lock or a model that can't be trusted still stops the server.
+
+A change that is confined to columns makes stale only what depends on them: dimensions,
+measures, metrics and verified queries. Every other change, and one in the time or in a
+filter that the model always applies, holds back the whole model, which then isn't
+loaded at all. Either way, SQL that a caller wrote is closed for the table until a
+restart finds it sound.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import logging
 from pathlib import Path
+
+from sqlglot import exp
 
 from .engine import Pinot
 from .findings import Findings
 from .guard import is_table, parse
-from .loader import Loaded
+from .loader import Loaded, StaleModel, templates
 from .locks import LockError, dependency_drift
-from .model import Model
+from .model import Model, VerifiedQuery
 from .resolver import shown
 from .service import Entry, Service
+from .templates import Template, slot_of
 from .terms import words
 
 logger = logging.getLogger("mcp-pinot.semantic")
@@ -59,26 +67,34 @@ class SelectiveService(Service):
         return entry
 
     def objections(self, sql: str, is_multi_stage: bool = False) -> list[str]:
-        """Also refuse SQL on the table of a held model that asks for checks.
+        """Also refuse SQL on a table that changed since its lock.
 
-        Its checks can't be trusted now, so unlike a healthy model it fails closed.
+        The checks of its models can't be trusted now, so unlike for a healthy table
+        this fails closed, whatever their ``policy.read_query`` says.
         """
-        closed = [
-            model
-            for model in self.quarantined.values()
-            if model.policy.read_query != "allow"
+        changed = [
+            *self.quarantined.values(),
+            *(
+                entry.model
+                for entry in self.entries.values()
+                if isinstance(entry.model, StaleModel)
+            ),
         ]
-        parsed = parse(sql) if closed else None
-        if parsed is not None:
-            database = self.source.pinot.database
-            for model in closed:
-                table = model.dataset.table
-                if any(is_table(name, table, database) for name in parsed[1]):
-                    return [
-                        f"{table} isn't open to SQL while its model is out of date.",
-                        "Tell the user that there is no answer until its owner has "
-                        "checked the model.",
-                    ]
+        parsed = parse(sql) if changed else None
+        database = self.source.pinot.database
+        for model in changed:
+            table = model.dataset.table
+            if (
+                any(is_table(name, table, database) for name in parsed[1])
+                if parsed is not None
+                # SQL that can't be read, but names the table.
+                else table.lower().rpartition(".")[2] in sql.lower()
+            ):
+                return [
+                    f"{table} isn't open to SQL while its model is out of date.",
+                    "Use find_metrics to see what can still be answered, and tell the "
+                    "user if nothing can until the owner has checked the model.",
+                ]
         return super().objections(sql, is_multi_stage)
 
 
@@ -88,36 +104,126 @@ def load_selectively(
     pinot: Pinot,
     call_id: Callable[[], str | None] = lambda: None,
 ) -> SelectiveService:
-    """Check the approved models against a lock, and serve those without drift.
+    """Check the approved models against a lock, and serve what has no drift.
 
-    A model is also held if it shares its table with one that drifted, because SQL on
-    that table would otherwise lose the rules of the held one. Raises LockError for a
-    drift that isn't in a table, and if no approved model is left.
+    A model is also held if it shares its table with one that is held, because it can
+    lack the rules of that one. Raises LockError for a drift that isn't in a table, and
+    if no approved model is left.
     """
     drifted = dependency_drift(loaded, lock, pinot)
     approved = [m for m in loaded.models.values() if m.status == "approved"]
-    broken = [m.dataset.table for m in approved if m.id in drifted]
+    broken: list[str] = []
+    changed: list[str] = []
+    stale: dict[str, frozenset[str]] = {}
+    for model in approved:
+        if drift := drifted.get(model.id):
+            for item in drift.found:
+                logger.warning("Model %s has drifted: %s", model.id, item)
+            parts = (
+                None
+                if drift.columns is None
+                else _stale_parts(model, templates(model), drift.columns)
+            )
+            if parts is None:
+                broken.append(model.dataset.table)
+            else:
+                stale[model.id] = parts
+                changed.append(model.dataset.table)
     database = pinot.database
-    held = {
-        model.id: model
-        for model in approved
-        if any(
-            is_table(model.dataset.table, table, database)
-            or is_table(table, model.dataset.table, database)
-            for table in broken
-        )
-    }
-    for model_id, found in drifted.items():
-        for item in found:
-            logger.warning("Model %s is held back: %s", model_id, item)
-    for model_id in sorted(held.keys() - drifted.keys()):
-        logger.warning(
-            "Model %s is held back: it shares a table with a drifted model", model_id
-        )
+    held = {m.id: m for m in approved if _on(m, broken, database)}
     if len(held) == len(approved):
-        lines = [str(item) for found in drifted.values() for item in found]
+        lines = [str(item) for drift in drifted.values() for item in drift.found]
         raise LockError(lines or ["there is no approved model"])
+    for model_id in sorted(held):
+        logger.warning("Model %s is held back as a whole", model_id)
+    for model_id in sorted(stale.keys() - held.keys()):
+        logger.warning(
+            "Model %s is served without: %s",
+            model_id,
+            ", ".join(sorted(stale[model_id])) or "nothing, but SQL on it is closed",
+        )
     kept = {
-        name: model for name, model in loaded.models.items() if model.id not in held
+        name: StaleModel.of(model, stale.get(model.id, ()))
+        if model.status == "approved" and _on(model, changed, database)
+        else model
+        for name, model in loaded.models.items()
+        if model.id not in held
     }
     return SelectiveService(Loaded(kept, {}), pinot, held, call_id)
+
+
+def _on(model: Model, tables: Iterable[str], database: str) -> bool:
+    own = model.dataset.table
+    return any(
+        is_table(own, table, database) or is_table(table, own, database)
+        for table in tables
+    )
+
+
+def _stale_parts(
+    model: Model, prepared: Mapping[str, Template], columns: frozenset[str]
+) -> frozenset[str] | None:
+    """List what depends on some columns, or None if that is all of the model."""
+    dimensions = {d.id for d in model.dimensions if d.column.lower() in columns}
+    # Every answer depends on the time, and on the filters that are always applied.
+    if time := model.dataset.time:
+        times = (time.column, *(item.column for item in time.bucket_columns))
+        if any(name.lower() in columns for name in times):
+            return None
+    if any(item.dimension in dimensions for item in model.dataset.default_filters):
+        return None
+    measures = {
+        measure.id
+        for measure in model.measures
+        if (measure.column or "").lower() in columns
+        or any(item.dimension in dimensions for item in measure.filters)
+    }
+    metrics = {
+        metric.id
+        for metric in model.metrics
+        # One stale measure is enough, whether it is the usual or the exact one.
+        if not measures.isdisjoint(
+            [
+                *model.measures_of(metric),
+                *(item.exact_measure for item in model.metrics_of(metric)),
+            ]
+        )
+    }
+    queries = {
+        query.id
+        for query in model.verified_queries
+        if _depends(query, prepared.get(query.id), columns, dimensions, metrics)
+    }
+    return frozenset(
+        f"{kind}[{name}]"
+        for kind, found in (
+            ("dimensions", dimensions),
+            ("measures", measures),
+            ("metrics", metrics),
+            ("verified_queries", queries),
+        )
+        for name in found
+    )
+
+
+def _depends(
+    query: VerifiedQuery,
+    template: Template | None,
+    columns: frozenset[str],
+    dimensions: set[str],
+    metrics: set[str],
+) -> bool:
+    """Tell whether a verified query reads or asks for something that is stale."""
+    used = {item.dimension for item in query.parameters}
+    if request := query.request:
+        used |= {*request.dimensions, *(item.dimension for item in request.filters)}
+        return bool(used & dimensions or metrics.intersection(request.metrics))
+    # Every name in the SQL counts, also one that may only stand for an output column.
+    return (
+        bool(used & dimensions)
+        or template is None
+        or any(
+            slot_of(column) is None and column.name.lower() in columns
+            for column in template.select.find_all(exp.Column)
+        )
+    )

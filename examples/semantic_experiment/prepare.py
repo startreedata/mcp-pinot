@@ -19,12 +19,13 @@ from pydantic import Field
 
 from mcp_pinot.semantic.evaluation import (
     CasesError,
+    _parse,
     _read,
     _validated,
     load_cases,
 )
 
-from .artifacts import benchmark_inputs
+from .artifacts import benchmark_inputs, folder_sha
 from .plan import (
     ACCURACY_KINDS,
     ARMS,
@@ -63,6 +64,8 @@ class PartnerInput(_Frozen):
     held_out: list[str] = Field(min_length=1)
     frozen_on: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     scopes: dict[str, TenantScope] = Field(default_factory=dict)
+    # The partner's approved semantic models, pinned so that a run can check them.
+    models_dir: str | None = None
 
 
 def _sha(path: Path) -> str:
@@ -151,8 +154,7 @@ def _consistent(stated: dict[str, Any], entries: list[dict[str, Any]]) -> list[s
     return found
 
 
-def _partner(spec: Path, output: Path) -> dict[str, Any]:
-    given = _validated(PartnerInput, _read(spec, 2_000_000))
+def _partner(spec: Path, given: PartnerInput, output: Path) -> dict[str, Any]:
     cases = spec.parent / given.cases_file
     return {
         "cases_file": _relative(cases, output),
@@ -172,6 +174,7 @@ def prepare(
     *,
     partner: Path | None = None,
     review: Path | None = None,
+    internal_only: Path | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Write the experiment manifest of a built benchmark, and return it and its
     SHA-256. Nothing is written when a check fails."""
@@ -195,7 +198,15 @@ def prepare(
         "notes": notes,
     }
     if partner:
-        manifest["partner"] = _partner(partner, output)
+        given = _validated(PartnerInput, _read(partner, 2_000_000))
+        manifest["partner"] = _partner(partner, given, output)
+        if given.models_dir:
+            folder = partner.parent / given.models_dir
+            if not folder.is_dir():
+                raise CasesError([f"{folder} isn't a folder of partner models"])
+            artifacts["partner_models_sha256"] = folder_sha(folder)
+    if internal_only:
+        manifest["internal_only"] = _parse(_read(internal_only, 200_000))
     if review:
         manifest["review"] = {
             "record_file": _relative(review, output),

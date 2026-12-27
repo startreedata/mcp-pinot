@@ -7,9 +7,11 @@ import httpx
 from pinotdb.native import decode_query_response
 import pytest
 from semantic_pinot import DAY, events_table, ms
+from test_agent_tenants import VALUES, Broker, World, config
 
 from mcp_pinot import tenant_proof as proof
 from mcp_pinot.config import PinotConfig
+from mcp_pinot.tenant import TenantError
 
 
 def test_inventory_covers_the_exact_live_route(tmp_path):
@@ -121,3 +123,85 @@ def test_probes_require_the_specific_broker_errors():
             {"exceptions": [{"errorCode": code, "message": message}]}
         )
         assert proof.rejected_set(response) is expected
+
+
+def test_a_group_limit_needs_the_flag_and_a_control_with_two_groups():
+    two = native(resultTable=grouped(2))
+    flagged = native(numGroupsLimitReached=True, resultTable=grouped(1))
+    assert proof.group_limit_reported(two, flagged)
+    # The broker ignored the option, or nothing could have been dropped.
+    assert not proof.group_limit_reported(two, native(resultTable=grouped(2)))
+    assert not proof.group_limit_reported(
+        native(resultTable=grouped(1)), native(numGroupsLimitReached=True)
+    )
+    assert not proof.group_limit_reported(flagged, flagged)
+    assert not proof.group_limit_reported(two, None)
+
+
+def test_a_capped_or_incomplete_result_is_not_all_rows():
+    assert proof.all_rows_returned(native(resultTable=grouped(3)), 3)
+    assert not proof.all_rows_returned(native(resultTable=grouped(2)), 3)
+    for flags in ({"partialResult": True}, {"numServersResponded": 1}):
+        assert not proof.all_rows_returned(native(resultTable=grouped(3), **flags), 3)
+
+
+def grouped(rows):
+    return {
+        "dataSchema": {"columnNames": ["key"], "columnDataTypes": ["LONG"]},
+        "rows": [[index] for index in range(rows)],
+    }
+
+
+class IgnoresGroupLimit(Broker):
+    def run_generated_query(self, sql, *, options, **kwargs):
+        kept = [item for item in options if not item.startswith("numGroupsLimit")]
+        return super().run_generated_query(sql, options=kept, **kwargs)
+
+
+def capped_world(tmp_path, lowers_limit_to=None, broker=Broker):
+    def make(world, tenant, parameters):
+        world.own[tenant.name].lowers_limit_to = lowers_limit_to
+        return broker(world.own[tenant.name], parameters)
+
+    return World(tmp_path, acme=make)
+
+
+@pytest.mark.parametrize(
+    ("changes", "says"),
+    [
+        ({"broker": IgnoresGroupLimit}, "numGroupsLimit=1 wasn't flagged"),
+        # A broker response limit of max_rows returns one row too few.
+        ({"lowers_limit_to": 1000}, "LIMIT 1001 didn't return 1001"),
+    ],
+)
+def test_a_failed_capacity_canary_stops_all_tenants(tmp_path, changes, says):
+    world = capped_world(tmp_path, **changes)
+    tenancy = world.tenancy()
+    report = tenancy.guard.prove()
+    assert report.state == "failed"
+    assert [says in failure for failure in report.failures] == [True]
+    assert not any(tenancy.guard.serving(name) for name in VALUES)
+
+
+def test_capacity_is_checked_again_on_renewal(tmp_path):
+    world = World(tmp_path)
+    tenancy = world.tenancy()
+    assert tenancy.guard.prove().state == "passed"
+    world.own["acme"].lowers_limit_to = 1000
+    assert tenancy.guard.prove().state == "failed"
+    assert not tenancy.guard.serving("globex")
+
+
+def test_the_group_column_can_be_named(tmp_path):
+    world = World(tmp_path)
+    content = config()
+    content["proof"]["group_by"] = {"events": "platform"}
+    world.path.write_text(json.dumps(content))
+    tenancy = world.tenancy()
+    assert tenancy.guard.prove().state == "passed"
+    assert tenancy.capacity["events"] == proof.Capacity(1000, "platform")
+    for wrong in ({"events": "account_id"}, {"events": 'a"b'}, {"other": "ts"}):
+        content["proof"]["group_by"] = wrong
+        world.path.write_text(json.dumps(content))
+        with pytest.raises(TenantError, match=r"proof\.group_by"):
+            world.tenancy()

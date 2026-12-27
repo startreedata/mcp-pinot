@@ -240,10 +240,10 @@ def _targets(server: Any, tenants: _Tenants) -> dict[str, Any]:
 
 def _code_sha() -> str:
     """The runner protocol, and the server whose tools every arm calls."""
-    import mcp_pinot
+    from mcp_pinot import __file__ as package
 
     found = []
-    for folder in (Path(__file__).parent, Path(mcp_pinot.__file__).parent):
+    for folder in (Path(__file__).parent, Path(package).parent):
         found += [
             (
                 f"{folder.name}/{path.relative_to(folder).as_posix()}",

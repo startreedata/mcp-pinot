@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from sqlglot import exp
 
@@ -151,6 +152,30 @@ def _partner_models(
     return given
 
 
+def _count_table(pinot: Any, table: str) -> int:
+    """Count with the same broker row filters as the session's semantic queries."""
+    from mcp_pinot.semantic import engine
+    from mcp_pinot.semantic.deadlines import STATEMENT_MS
+
+    name = exp.to_identifier(table, quoted=True)
+    statement = exp.select(exp.Count(this=exp.Star())).from_(exp.Table(this=name)).sql()
+    if getattr(pinot, "broker_parameters", None) is None:
+        [count] = pinot.execute_query(statement)[0].values()
+    else:
+        # Only the generated-query transport carries the tenant's broker parameters.
+        answer = engine.run(
+            pinot,
+            statement,
+            table=table,
+            timeout_ms=STATEMENT_MS,
+            request_id=f"psm-preflight-{uuid4().hex[:16]}",
+        )
+        if answer.reason:
+            raise ValueError("the preflight count was incomplete")
+        [[count]] = answer.rows
+    return count
+
+
 def _preflight(
     model: Any,
     client: Any,
@@ -224,12 +249,7 @@ def _preflight(
             checks.items(), key=lambda item: item[0][1]
         ):
             try:
-                # The table is one quoted identifier in the tree, never SQL text.
-                name = exp.to_identifier(table, quoted=True)
-                count_all = exp.select(exp.Count(this=exp.Star()))
-                statement = count_all.from_(exp.Table(this=name)).sql()
-                rows = pinot.execute_query(statement)
-                [count] = rows[0].values()
+                count = _count_table(pinot, table)
             except Exception as error:  # The client raises many kinds.
                 problems.append(f"can't count {table}: {type(error).__name__}")
                 continue

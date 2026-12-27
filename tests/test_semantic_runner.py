@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
 import json
@@ -40,6 +41,7 @@ from semantic_pinot import events_model, events_pinot, events_table
 
 from mcp_pinot import server
 from mcp_pinot.models import QueryExecutionMetadata, QueryExecutionResult
+from mcp_pinot.pinot_client import PinotClient
 from mcp_pinot.semantic.evaluation import CasesError
 
 QUESTION = "How many events happened from 2026-10-28 to 2026-11-03?"
@@ -1007,6 +1009,41 @@ def benchmark(models, tmp_path) -> Path:
     for table in ("events", "bench_customers"):
         (tmp_path / "data" / f"{table}.jsonl").write_text("{}\n{}\n")
     return models
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_tenant_preflight_uses_generated_queries(benchmark, monkeypatch, partial):
+    scope = benchmark / "tenant_alpha"
+    scope.mkdir()
+    (scope / "events.json").write_bytes((benchmark / "events.json").read_bytes())
+    asked = {"model": "m", "scope": "tenant_alpha", "requires_tenant_scope": True}
+    own = PinotClient(server.pinot_config, broker_parameters={"tenant_id": "42"})
+    seen = []
+
+    def post(cursor, sql, options, *, parameters, **kwargs):
+        seen.append((sql, parameters, options))
+        fake = events_pinot()
+        fake.tamper = lambda _, payload: payload.update(partialResult=partial)
+        payload = fake.run_generated_query(
+            sql, table="events", options=options, timeout_ms=4000, request_id="mock"
+        ).raw_response
+        return SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(own, "_connect_for_one_query", nullcontext)
+    monkeypatch.setattr(own, "_post_sql", post)
+    monkeypatch.setattr(own, "http_request", lambda *_: pytest.fail("plain transport"))
+    shared = Counting(2)
+    with (
+        pytest.raises(CasesError, match="can't count events")
+        if partial
+        else nullcontext()
+    ):
+        _preflight(Serving(), shared, benchmark, [asked], None, {"tenant_alpha": own})
+    assert not shared.asked
+    [(sql, parameters, options)] = seen
+    assert sql == 'SELECT COUNT(*) FROM "events"'
+    assert parameters == {"tenant_id": "42"}
+    assert "workloadName=agents-tenant" in options
 
 
 def test_preflight_counts_a_tenants_view_through_its_own_client(benchmark):

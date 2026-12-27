@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.4.0] - 2026-12-27
+
 ### Added
 - Agent grants and tenant bindings can narrow the model's cost classes. Audit
   records include model, metric, cost and time information when available.

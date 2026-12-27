@@ -5,10 +5,9 @@ The ledger of the top-ten trap goes in as one segment per half.
 """
 
 from collections.abc import Iterator
-import ipaddress
 import json
 from pathlib import Path
-from urllib.parse import urlsplit
+import re
 
 import requests
 
@@ -17,12 +16,28 @@ from . import data, ledger, pulse
 TABLES = (data.ORDERS, data.CUSTOMERS, pulse.TABLE, ledger.TABLE)
 
 
-def _local(url: str) -> bool:
-    host = urlsplit(url).hostname or ""
-    try:
-        return host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+# No part of a given URL is sent: an origin is one of these, plus the port as a number.
+_ORIGINS = {
+    ("http", "localhost"): "http://127.0.0.1",
+    ("http", "127.0.0.1"): "http://127.0.0.1",
+    ("http", "[::1]"): "http://[::1]",
+    ("https", "localhost"): "https://127.0.0.1",
+    ("https", "127.0.0.1"): "https://127.0.0.1",
+    ("https", "[::1]"): "https://[::1]",
+}
+_CONTROLLER = re.compile(r"(https?)://(localhost|127\.0\.0\.1|\[::1\]):([0-9]{1,5})/?")
+
+
+def _base(url: str) -> str:
+    """The loopback origin that a controller URL names."""
+    match = _CONTROLLER.fullmatch(url)
+    port = int(match[3]) if match else 0
+    if not match or not 1 <= port <= 65535:
+        raise ValueError(
+            "the controller has to be http or https on localhost, 127.0.0.1 or "
+            "[::1] (loopback), with a port from 1 to 65535 and nothing else"
+        )
+    return f"{_ORIGINS[match[1], match[2]]}:{port}"
 
 
 def segments(table: str, lines: list[bytes]) -> Iterator[bytes]:
@@ -36,9 +51,7 @@ def segments(table: str, lines: list[bytes]) -> Iterator[bytes]:
 
 def load(built: Path, controller: str) -> list[str]:
     """Create and fill the tables that are missing. Returns a line for each table."""
-    if not _local(controller):
-        raise ValueError("the controller has to be on localhost or loopback")
-    base = controller.rstrip("/")
+    base = _base(controller)
     session = requests.Session()
     session.trust_env = False
 

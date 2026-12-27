@@ -15,7 +15,7 @@ python -m examples.semantic_benchmark check DIR
 
 The output is described field by field in [`examples/semantic_benchmark/INTERFACE.md`](../examples/semantic_benchmark/INTERFACE.md). In short, `cases.json` is the scoring corpus, `manifest.json` has per-case metadata, arms and hashes, `models/<scope>/` has the models of each scope, `replay/<scope>.json` the tool replay of each scope, and `data/` the rows and Pinot table definitions.
 
-`load DIR [--controller http://localhost:9000]` creates the four tables on a Pinot on this machine and ingests their rows, with the two halves of the ledger as two segments. It refuses a controller that isn't on loopback and never changes a table that's already there. It sends no credentials. Segments can take a few seconds to come online; the runner's preflight counts the rows before a study.
+`load DIR [--controller http://localhost:9000]` creates the four tables on a Pinot on this machine and ingests their rows, with the two halves of the ledger as two segments. The controller URL has to be `http` or `https` on `localhost`, `127.0.0.1` or `[::1]`, with an explicit port and no user, path (a trailing `/` is fine), query or fragment. `localhost` is reached as `127.0.0.1`, so an HTTPS certificate has to cover the loopback address. `load` never changes a table that's already there. It sends no credentials. Segments can take a few seconds to come online; the runner's preflight counts the rows before a study.
 
 ## The mix
 

@@ -64,6 +64,12 @@ An operator probed `maxServerResponseSizeBytes` and `maxQueryResponseSizeBytes` 
 
 Error 503 otherwise means that the broker is unavailable. Semantic queries and governed SQL report `RESOURCE_LIMIT_REACHED` only if every exception has this message form, and they don't pass the message on. The legacy `read_query` classification is unchanged.
 
+When both options are present, check which one takes effect. On a local two-server
+Pinot 1.6.1 fixture, grouped HLL and t-digest queries returned all 286 groups with
+`maxQueryResponseSizeBytes=1000` and `maxServerResponseSizeBytes=1000000`.
+Reversing the values or setting either option alone to 1000 produced zero rows,
+`partialResult: true` and error 503. Don't assume the smaller value wins.
+
 The server sends neither option. How they rank against table and cluster settings has not been checked, so the deployment's defaults apply.
 
 To repeat the probes:
@@ -74,6 +80,44 @@ To repeat the probes:
 4. Repeat with a `GROUP BY` and a sketch aggregation.
 
 A cap is useful only if every response that it cuts short carries an exception or `partialResult`. A cut answer without either is a silent wrong answer, and the option must not be relied on.
+
+## Missing values and null vectors
+
+### The decision
+
+Semantic queries always send `enableNullHandling=false`, also for a table with null vectors. This differs from rule C17 of the design, which turns the option on for such tables. The compiled SQL says what it means instead, with `IS NULL`, `IS NOT NULL` or a comparison with the stored default. Turning the option on would change how Pinot groups and filters SQL that already runs, including verified SQL, and the design found that it returns a `NULL` key as an empty text and can lose a star-tree index. Don't turn it on without comparing every answer again.
+
+| Case | What the semantic layer does |
+| --- | --- |
+| `sum`, `avg`, `min`, `max`, percentile or distinct count with null vectors | Leaves out marked rows and keeps real values that equal the default. A measure with `missing: keep` counts both. A sum over a default of 0 with `on_empty: zero` needs no condition. |
+| Filter on a dimension | `eq` and `in` don't match missing rows unless they name `null`. `ne` and `not_in` keep them unless they name `null`, which SQL with null handling would not. |
+| Group by a column whose default can be a real value | Missing rows are in the group of the default, such as `false` or `0`. There is no separate `null` group, and a notice says so. Filter with `null` to count them alone. |
+| Default that can only mean missing, such as `null` in a `STRING` column | The comparison with the default finds the rows, with or without null vectors. |
+| No null vectors and a default that can be a real value | The two can't be told apart. A measure other than a sum of zeros has to say `missing: skip` or `keep`. |
+
+Verified SQL and governed SQL run with the option off, too. Their aggregates count stored defaults unless the SQL leaves them out, and the server's checks don't prove that two queries are equivalent. The legacy `read_query` tool outside the agent profile doesn't send the option, so the broker's setting applies there.
+
+### What an operator has to check
+
+`validate` and the server read null storage from the schema and table config. They can't see whether each segment has null vectors. A segment that was built without them answers `IS NOT NULL` with every row, so its defaults count as values and no flag says so.
+
+- After you turn null handling on, rebuild the old data. After you add a column, reload the segments.
+- For each table part and each column that a measure or filter uses, compare `COUNT(*) FILTER (WHERE col IS NULL)` with the source over a fixed time range. A count of 0 where the source has missing values means that the marks are not there.
+- On a hybrid table, check the offline and the real-time part separately, on both sides of the time boundary. The server counts null vectors only if both table configs, or the column-based schema, have them. Give both parts the same data for missing values.
+- On a consuming table, run the comparison before and after a segment is committed. Turning null handling on doesn't mark rows that were consumed before. A time range that reaches into consuming segments can change between two runs, so compare a range that has ended.
+- On an upsert table, compare with the latest row of each key, not with all rows that were sent. The server never sends `skipUpsert`. With partial upsert, also check keys where a later message leaves a column out, since the merge strategy decides what is stored and marked. Repeat after a server restart and during ingestion.
+
+Keep the counts, the table and schema configs, the engine version, the commit and the date. None of the hybrid, consuming or upsert checks is automated.
+
+### Run the live check
+
+On the cluster described above:
+
+```bash
+MCP_PINOT_CONFORMANCE=1.6.1 pytest tests/test_semantic_live_nulls.py
+```
+
+It loads eight synthetic rows into the offline table `psm_conformance_nulls_v1`. It checks that `IS NULL` reads null vectors with the option off, and compares compiled groups and filters with numbers computed from the source rows. Until this has passed on the version that you deploy, treat the behavior as unproven there. The same file's offline tests run on the SQLite stand-in and only check the compiled SQL.
 
 ## Not covered
 

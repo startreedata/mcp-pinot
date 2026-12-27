@@ -15,7 +15,7 @@ import re
 import sys
 import time
 
-from examples.semantic_benchmark import build, data, pulse
+from examples.semantic_benchmark import build, data, ledger, pulse
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
@@ -163,7 +163,7 @@ def load(schema: dict, config: dict, rows: list[bytes]) -> None:
 def benchmark(tmp_path_factory) -> Path:
     folder = tmp_path_factory.mktemp("benchmark")
     files = build.write(folder)
-    for name in (data.ORDERS, data.CUSTOMERS, pulse.TABLE):
+    for name in (data.ORDERS, data.CUSTOMERS, pulse.TABLE, ledger.TABLE):
         spec = json.loads(files[f"data/{name}.table.json"])
         rows = files[f"data/{name}.jsonl"].splitlines()
         ensure_table(spec["schema"], spec["tableConfig"], rows)

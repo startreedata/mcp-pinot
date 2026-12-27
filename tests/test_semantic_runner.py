@@ -2,15 +2,25 @@
 
 from argparse import Namespace
 from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 from examples.semantic_benchmark.build import corpus_sha
 from examples.semantic_experiment import answers
-from examples.semantic_experiment.__main__ import _models, main
+from examples.semantic_experiment.__main__ import (
+    _agent,
+    _models,
+    _partner_models,
+    _preflight,
+    _Tenants,
+    main,
+)
 from examples.semantic_experiment.agent import (
     INSTRUCTIONS,
     JSON_REMINDER,
@@ -24,11 +34,14 @@ from examples.semantic_experiment.agent import (
 )
 from examples.semantic_experiment.artifacts import benchmark_inputs
 import httpx
+import httpx2
 import pytest
+import requests
 from semantic_pinot import events_model, events_pinot, events_table
 
 from mcp_pinot import server
 from mcp_pinot.models import QueryExecutionMetadata, QueryExecutionResult
+from mcp_pinot.pinot_client import PinotClient
 from mcp_pinot.semantic.evaluation import CasesError
 
 QUESTION = "How many events happened from 2026-10-28 to 2026-11-03?"
@@ -192,6 +205,12 @@ class Cluster:
             rows=[{"n": 7}],
             metadata=QueryExecutionMetadata(native_stats=stats),
         )
+
+
+def test_prompt_respects_explicit_pulse_units():
+    # The Pulse questions ask for sales in cents and event times in epoch ms.
+    assert "Use the units and time formats the question asks for" in INSTRUCTIONS
+    assert "cents" in INSTRUCTIONS and "epoch milliseconds" in INSTRUCTIONS
 
 
 def test_the_baseline_runs_the_usual_servers_tools():
@@ -700,3 +719,479 @@ def test_the_command_refuses_a_remote_model(tmp_path, capsys):
     assert code == 2
     assert "loopback" in capsys.readouterr().err
     assert not (tmp_path / "answers.json").exists()
+
+
+def _reply(monkeypatch, content: dict[str, Any], status: int = 200) -> list[dict]:
+    """Make the model API answer with this, and keep what it was sent."""
+    sent: list[dict] = []
+
+    def post(self, url, json):
+        sent.append(json)
+        return httpx.Response(status, json=content)
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    return sent
+
+
+MESSAGE = {"choices": [{"message": {"content": "hi"}}]}
+
+
+def test_the_model_api_attributes_each_turn(monkeypatch):
+    usage = {"prompt_tokens": 7, "completion_tokens": 2}
+    sent = _reply(monkeypatch, {**MESSAGE, "model": "m:latest", "usage": usage})
+    model = LocalApiModel("http://localhost:1/v1", temperature=0, seed=5)
+
+    assert model.complete("m", [], []) == Turn("hi")
+    assert sent[0]["temperature"] == 0 and sent[0]["seed"] == 5
+    assert model.usage == usage
+    model.complete("m", [], [])
+    assert model.prompts == [7, 7]
+
+
+@pytest.mark.parametrize(
+    ("content", "status"),
+    [({**MESSAGE, "model": "another"}, 200), ({}, 404), ({}, 401)],
+)
+def test_another_model_or_a_broken_setup_is_not_the_agents_answer(
+    monkeypatch, models, content, status
+):
+    _reply(monkeypatch, content, status)
+    runner = AgentRunner(LocalApiModel("http://localhost:1/v1"), events_pinot(), models)
+
+    reply = runner(trial("C"), QUESTION, [])
+
+    assert answers.read_grade(reply.text).outcome == "retry_later"
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (requests.ConnectionError, "retry_later"),
+        (httpx.ConnectError, "retry_later"),
+        (httpx.ConnectTimeout, "retry_later"),
+        (httpx2.ConnectError, "retry_later"),
+        (httpx2.ConnectTimeout, "retry_later"),
+        (httpx.ReadTimeout, "failed"),
+        (httpx2.ReadTimeout, "failed"),
+    ],
+)
+def test_a_session_that_cannot_reach_pinot_runs_again(models, error, outcome):
+    def refuse(sql, payload):
+        raise error("down")
+
+    pinot = events_pinot()
+    pinot.tamper = refuse
+    model = Scripted(call("query_metrics", **COUNT), Turn(block("failed")))
+
+    reply = AgentRunner(model, pinot, models)(trial("C"), QUESTION, [])
+
+    assert answers.read_grade(reply.text).outcome == outcome
+
+
+@pytest.mark.parametrize("control", [False, True])
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (requests.ConnectionError, "retry_later"),
+        (httpx2.ConnectError, "retry_later"),
+        (httpx.ReadTimeout, "refused"),
+        (httpx2.ReadTimeout, "refused"),
+    ],
+)
+def test_baseline_cost_probe_connection_errors(models, control, error, outcome):
+    def refuse(sql, payload):
+        raise error("down")
+
+    pinot = Recording()
+    pinot.stand_in.tamper = refuse
+    model = Scripted(call("read_query", query=_GROUPS), Turn(block("refused")))
+    asked = trial("A", record_only=True, run_within_budget=control)
+
+    reply = AgentRunner(model, pinot, models)(asked, QUESTION, [])
+
+    assert reply.audit.probe_requests == len(pinot.queries) > 0
+    assert not pinot.ran
+    assert answers.read_grade(reply.text).outcome == outcome
+
+
+def test_a_session_is_bounded_in_time(models):
+    model = Scripted()
+
+    reply = AgentRunner(model, events_pinot(), models, session_seconds=-1)(
+        trial("C"), QUESTION, []
+    )
+
+    assert answers.read_grade(reply.text).outcome == "failed"
+    assert not model.seen
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        [("late", Turn("It is 7."))],
+        [("late", call("query_metrics", **COUNT))],
+        [("on time", Turn("It is 7.")), ("late", Turn(block("refused")))],
+        [("on time", Turn("It is 7.")), ("late", ValueError("no JSON mode"))],
+    ],
+)
+def test_nothing_is_sent_after_the_session_ran_out_of_time(models, monkeypatch, turns):
+    now = [0.0]
+    clock = SimpleNamespace(perf_counter=lambda: now[0])
+    monkeypatch.setattr("examples.semantic_experiment.agent.time", clock)
+
+    def play(when, turn):
+        def take(_messages):
+            now[0] += 10 if when == "late" else 0
+            if isinstance(turn, Exception):
+                raise turn
+            return turn
+
+        return take
+
+    model = JsonScripted(*(play(*item) for item in turns))
+    pinot = events_pinot()
+
+    reply = AgentRunner(model, pinot, models, session_seconds=5)(
+        trial("C"), QUESTION, []
+    )
+
+    assert answers.read_grade(reply.text).outcome == "failed"
+    assert len(model.seen) == len(turns)
+    assert reply.audit.main_requests == 0
+
+
+def test_the_reminder_does_not_start_after_the_session_ran_out_of_time(models):
+    model = JsonScripted()
+    runner = AgentRunner(model, events_pinot(), models)
+
+    assert runner._remind("model", [], lambda: True) is None
+    assert not model.seen
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_partner_questions_use_the_partners_models(models, tmp_path, own):
+    partner = tmp_path / "partner"
+    partner.mkdir()
+    model = events_model()
+    model["description"] = "The partner's own events."
+    (partner / "events.json").write_text(json.dumps(model), encoding="utf-8")
+    scripted = Scripted(
+        call("describe_dataset", dataset="events"), Turn(block("refused"))
+    )
+
+    runner = AgentRunner(
+        scripted, events_pinot(), models if own else None, partner_models=partner
+    )
+    runner(trial("C", partner=True), QUESTION, [])
+
+    assert "partner's own events" in scripted.seen[1][0][-1]["content"]
+
+
+@pytest.mark.parametrize(("arm", "needed"), [("A", False), ("A'", True)])
+def test_only_arm_a_runs_partner_questions_without_their_models(arm, needed):
+    args = Namespace(partner_models=None, benchmark=None)
+    plan = {
+        "inputs": {"artifacts": {"partner_models_sha256": "0" * 64}},
+        "cases": {"c": {"kind": "partner"}},
+    }
+    selected = [{"case": "c", "arm": arm}]  # What --only-arm leaves of a plan.
+
+    if needed:
+        with pytest.raises(CasesError, match="need --partner-models"):
+            _partner_models(args, plan, selected)
+    else:
+        assert _partner_models(args, plan, selected) is None
+
+
+class Counting:
+    def __init__(self, count: int, config: Any = None) -> None:
+        self.count = count
+        self.config = config
+        self.asked: list[str] = []
+
+    def execute_query(self, sql):
+        self.asked.append(sql.split('"')[1])
+        return [{"count(*)": self.count}]
+
+
+class Serving:
+    def served(self):
+        return ["m:latest"]
+
+
+def test_preflight_refuses_a_wrong_model_or_wrong_rows(models, tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "events.jsonl").write_text("{}\n{}\n")
+
+    _preflight(Serving(), Counting(2), models, [{"model": "m"}])
+    with pytest.raises(CasesError) as found:
+        _preflight(Serving(), Counting(1), models, [{"model": "other"}])
+
+    assert "doesn't serve other" in str(found.value)
+    assert "has 1 rows, the benchmark 2" in str(found.value)
+
+
+def test_preflight_counts_the_join_table_without_a_semantic_model(models, tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "bench_customers.jsonl").write_text("{}\n{}\n")
+
+    with pytest.raises(CasesError, match="bench_customers has 1 rows"):
+        _preflight(Serving(), Counting(1), models, [{"model": "m"}])
+
+
+def test_preflight_accepts_tenant_only_models_and_counts_their_tables(models, tmp_path):
+    scope = models / "tenant_alpha"
+    scope.mkdir()
+    (models / "events.json").rename(scope / "events.json")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "events.jsonl").write_text("{}\n{}\n")
+    selected = [{"model": "m", "scope": "tenant_alpha", "synthetic": True}]
+
+    _preflight(Serving(), Counting(2), models, selected)
+    with pytest.raises(CasesError, match="events has 1 rows"):
+        _preflight(Serving(), Counting(1), models, selected)
+
+
+@pytest.mark.parametrize("partner", [False, True])
+def test_preflight_checks_the_selected_tenant_models(
+    models, tmp_path, monkeypatch, partner
+):
+    other = tmp_path / "partner"
+    (other / "internal").mkdir(parents=True)
+    (other / "internal" / "events.json").write_bytes(
+        (models / "events.json").read_bytes()
+    )
+    monkeypatch.setattr(LocalApiModel, "served", Serving.served)
+    shared = Counting(1, server.pinot_config)
+    monkeypatch.setattr(server, "pinot_client", shared)
+    args = Namespace(
+        benchmark=None,
+        semantic_models=models,
+        partner_models=other,
+        request_timeout=300,
+        max_turns=20,
+        session_timeout=900,
+        simulated=False,
+        evidence=None,
+        temperature=0.0,
+        model_seed=None,
+        model_api="http://localhost:1/v1",
+        skip_preflight=False,
+    )
+    case = {"kind": "partner" if partner else "identity", "scope": "tenant_alpha"}
+    plan = {"inputs": {"artifacts": {}}, "cases": {"c": case}}
+    asked = {"model": "m", "case": "c", "arm": "C", "requires_tenant_scope": True}
+    if partner:
+        asked["scope"] = "tenant_beta"  # The trial takes precedence over the case.
+    selected = [asked]
+    if partner:
+        selected.append({"model": "m", "case": "c", "arm": "B", "scope": "internal"})
+    scope = "tenant_beta" if partner else "tenant_alpha"
+    own = Counting(1, server.pinot_config)
+    tenants = _Tenants({scope: own}, None)
+    with pytest.raises(CasesError, match=scope):
+        _agent(args, plan, selected, tenants)
+
+    folder = (other if partner else models) / scope
+    folder.mkdir()
+    (folder / "events.json").write_bytes((models / "events.json").read_bytes())
+    own.asked.clear()
+    shared.asked.clear()
+    _agent(args, plan, selected, tenants)
+    assert own.asked == ["events"]
+    assert shared.asked == (["events"] if partner else [])
+
+
+@pytest.fixture
+def benchmark(models, tmp_path) -> Path:
+    """Models next to the two rows of their table and of a join input."""
+    (tmp_path / "data").mkdir()
+    for table in ("events", "bench_customers"):
+        (tmp_path / "data" / f"{table}.jsonl").write_text("{}\n{}\n")
+    return models
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_tenant_preflight_uses_generated_queries(benchmark, monkeypatch, partial):
+    scope = benchmark / "tenant_alpha"
+    scope.mkdir()
+    (scope / "events.json").write_bytes((benchmark / "events.json").read_bytes())
+    asked = {"model": "m", "scope": "tenant_alpha", "requires_tenant_scope": True}
+    own = PinotClient(server.pinot_config, broker_parameters={"tenant_id": "42"})
+    seen = []
+
+    def post(cursor, sql, options, *, parameters, **kwargs):
+        seen.append((sql, parameters, options))
+        fake = events_pinot()
+        fake.tamper = lambda _, payload: payload.update(partialResult=partial)
+        payload = fake.run_generated_query(
+            sql, table="events", options=options, timeout_ms=4000, request_id="mock"
+        ).raw_response
+        return SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(own, "_connect_for_one_query", nullcontext)
+    monkeypatch.setattr(own, "_post_sql", post)
+    monkeypatch.setattr(own, "http_request", lambda *_: pytest.fail("plain transport"))
+    shared = Counting(2)
+    with (
+        pytest.raises(CasesError, match="can't count events")
+        if partial
+        else nullcontext()
+    ):
+        _preflight(Serving(), shared, benchmark, [asked], None, {"tenant_alpha": own})
+    assert not shared.asked
+    [(sql, parameters, options)] = seen
+    assert sql == 'SELECT COUNT(*) FROM "events"'
+    assert parameters == {"tenant_id": "42"}
+    assert "workloadName=agents-tenant" in options
+
+
+def test_preflight_counts_a_tenants_view_through_its_own_client(benchmark):
+    scope = benchmark / "tenant_alpha"
+    scope.mkdir()
+    (scope / "events.json").write_bytes((benchmark / "events.json").read_bytes())
+    asked = {"model": "m", "scope": "tenant_alpha", "requires_tenant_scope": True}
+    shared, own = Counting(2), Counting(1)  # A row filter leaves one of the two rows.
+
+    _preflight(Serving(), shared, benchmark, [asked], None, {"tenant_alpha": own})
+    assert own.asked == ["events"]
+    assert not shared.asked
+
+    # Without its client the runner declines the trial, unless the data is a stand-in.
+    _preflight(Serving(), shared, benchmark, [asked])
+    assert not shared.asked
+    _preflight(Serving(), shared, benchmark, [asked], simulated=True)
+    assert shared.asked == ["events"]
+
+
+def test_preflight_does_not_compare_a_partners_table_with_the_benchmark(
+    benchmark, tmp_path
+):
+    partner = tmp_path / "partner"
+    partner.mkdir()
+    (partner / "events.json").write_bytes((benchmark / "events.json").read_bytes())
+    asked = {"model": "m", "arm": "C", "scope": "internal", "partner": True}
+    pinot = Counting(7)
+
+    _preflight(Serving(), pinot, benchmark, [asked], partner)
+    assert pinot.asked == ["events"]
+
+    # An internal trial of the same run still needs the benchmark's rows.
+    with pytest.raises(CasesError) as found:
+        _preflight(Serving(), pinot, benchmark, [{"model": "m"}, asked], partner)
+    assert "events has 7 rows" in str(found.value)
+    assert "bench_customers has 7 rows" in str(found.value)
+
+    # Arm A runs without the partner's models, and the benchmark's say nothing of it.
+    pinot.asked.clear()
+    _preflight(Serving(), pinot, benchmark, [{**asked, "arm": "A"}])
+    assert not pinot.asked
+
+
+@pytest.mark.parametrize("state", ["empty", "missing", "invalid"])
+def test_only_sessions_that_use_models_need_them(benchmark, state):
+    if state == "invalid":
+        (benchmark / "events.json").write_text("{}")
+    else:
+        (benchmark / "events.json").unlink()
+    if state == "missing":
+        benchmark.rmdir()
+    pinot = Counting(2)
+
+    for more in ({"arm": "C"}, {"arm": "A", "record_only": True}):
+        with pytest.raises(CasesError, match="models"):
+            _preflight(Serving(), pinot, benchmark, [{"model": "m", **more}])
+
+    # Arm A has no semantic tools. Its raw SQL can still join.
+    pinot.asked.clear()
+    _preflight(Serving(), pinot, benchmark, [{"model": "m", "arm": "A"}])
+    assert pinot.asked == ["bench_customers"]
+    model = Scripted(Turn(block("refused")))
+    reply = AgentRunner(model, events_pinot(), benchmark)(trial("A"), QUESTION, [])
+    assert answers.read_grade(reply.text).outcome == "refused"
+
+
+def test_a_run_checkpoints_each_session_and_resumes_in_bounded_steps(tmp_path):
+    plan = {
+        "plan_sha256": "0" * 64,
+        "cases": {"c": {"kind": "trap", "scope": None}},
+        "trials": [
+            {"id": f"{arm}|m|1|c", "arm": arm, "case": "c"} for arm in ("A", "B", "C")
+        ],
+    }
+    saved: list[list[str]] = []
+
+    def keep(content):
+        saved.append([item["trial"][0] for item in content["answers"]])
+
+    def runner(asked, question, tools):
+        return block("refused")
+
+    later = {"trial": "C|m|1|c", "text": block("refused")}
+    done = {later["trial"]: answers.Answer(**later)}
+    found = answers.run(plan, runner, {"c": "q"}, done, most=1, checkpoint=keep)
+
+    # The earlier answer of a later trial is in every checkpoint.
+    assert saved == [["A", "C"]]
+    assert [item["trial"][0] for item in found["answers"]] == ["A", "C"]
+
+
+def test_the_command_runs_a_selected_smoke_session_and_will_not_mix_setups(
+    tmp_path, monkeypatch, capsys
+):
+    source = Path(__file__).resolve().parents[1] / "examples"
+    cases = source / "semantic_eval" / "airline_stats.json"
+    manifest = json.loads(
+        (source / "semantic_experiment" / "manifest.example.json").read_text()
+    )
+    manifest["cases_file"] = str(cases)
+    manifest["cases_sha256"] = hashlib.sha256(cases.read_bytes()).hexdigest()
+    path, plan = tmp_path / "experiment.json", tmp_path / "plan.json"
+    path.write_text(json.dumps(manifest))
+    assert main(["plan", str(path), "--allow-partial", "-o", str(plan)]) == 0
+    _reply(
+        monkeypatch,
+        {"choices": [{"message": {"content": block("refused")}}]},
+    )
+    monkeypatch.setattr(server, "pinot_client", events_pinot())
+    out = tmp_path / "answers.json"
+    run = [
+        "run", str(path), str(plan), "--model-api", "http://localhost:1/v1",
+        "--semantic-models", str(source / "semantic_models"), "--skip-preflight",
+        "--only-arm", "C", "--only-model", "model-b-large", "--max-sessions", "1",
+        "-o", str(out),
+    ]  # fmt: skip
+
+    assert main(run) == 0
+    assert len(json.loads(out.read_text())["answers"]) == 1
+    assert main(run) == 2  # The file is there, and would be overwritten.
+    same = ["--session-timeout", "900", "--request-timeout", "300"]
+    assert main([*run, "--resume", str(out), *same]) == 0
+    assert len(json.loads(out.read_text())["answers"]) == 2
+    assert main([*run, "--resume", str(out), "--temperature", "1"]) == 2
+    assert "another model setup" in capsys.readouterr().err
+
+    assert main([*run, "--resume", str(out), "--only-case", "nope"]) == 2
+    assert len(json.loads(out.read_text())["answers"]) == 2
+
+    # A restart on the same target resumes, whatever it signs in with.
+    config = server.pinot_config
+    monkeypatch.setattr(server, "pinot_client", events_pinot())
+    monkeypatch.setattr(
+        server, "pinot_config", replace(config, password="x", token="y")
+    )
+    assert main([*run, "--resume", str(out), "--max-sessions", "1"]) == 0
+    for change in (
+        {"controller_url": "http://localhost:9999"},
+        {"broker_port": config.broker_port + 1},
+        {"database": "other"},
+        {"use_msqe": not config.use_msqe},
+    ):
+        monkeypatch.setattr(server, "pinot_config", replace(config, **change))
+        assert main([*run, "--resume", str(out)]) == 2, change
+        assert "another model setup" in capsys.readouterr().err
+    monkeypatch.setattr(server, "pinot_config", config)
+    own = Namespace(config=replace(config, database="tenant"), broker_parameters={})
+    resume = [*run, "--resume", str(out)]
+    assert main(resume, tenant_clients={"tenant_alpha": own}) == 2
+    assert "another model setup" in capsys.readouterr().err

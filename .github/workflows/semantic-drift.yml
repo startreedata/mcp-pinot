@@ -2,22 +2,28 @@ name: Semantic model drift
 
 # Read-only. Compares the trusted semantic models with their lock file and, when a
 # protected deployment environment is configured, with the tables of its Pinot
-# cluster. Pull requests only get the offline comparison, without any secret. See
+# cluster. Without one, scheduled and manual runs do the same checks with the bundled
+# airline example on a throwaway local Pinot, which says nothing about any deployment.
+# Pull requests run the example too, and never get a secret. See
 # docs/semantic-operations.md.
 #
 # Repository variables:
 #   SEMANTIC_MODELS_PATH        model file or folder, relative to the repository
 #   SEMANTIC_LOCK_PATH          lock file, relative to the repository
-#   SEMANTIC_DRIFT_ENVIRONMENT  name of the protected environment; unset = files only
+#   SEMANTIC_DRIFT_ENVIRONMENT  name of the protected environment; unset = example only
+#   SEMANTIC_TARGET_REQUIRED    true = fail if no environment is configured
 # In that environment:
 #   variable SEMANTIC_OPS_TARGET, and secrets PINOT_CONTROLLER_URL, PINOT_BROKER_URL
 #   and, if the cluster needs them, PINOT_TOKEN or PINOT_CONTROLLER_TOKEN.
-# Nothing configured skips. Paths set in part fail (exit 2). An environment without
-# SEMANTIC_OPS_TARGET fails as inconclusive (exit 3).
+# Paths set in part fail (exit 2). An environment without SEMANTIC_OPS_TARGET fails as
+# inconclusive (exit 3). So does a run without SEMANTIC_DRIFT_ENVIRONMENT if a target
+# is required, or if the repository sets SEMANTIC_OPS_TARGET or SEMANTIC_VERIFIED_CASES,
+# which only a target uses.
 #
-# Optional variable SEMANTIC_VERIFIED_CASES: an eval cases file in this repository.
-# The target job then replays it after a clean comparison, in the 02:17 UTC run and in
-# manual runs. Only a status is printed, and nothing of it is uploaded.
+# Variable SEMANTIC_VERIFIED_CASES: an eval cases file in this repository, with a case
+# and its expected rows for every approved verified query. The target job replays it
+# after a clean comparison, in the 02:17 UTC run and in manual runs, which fail without
+# it. Only a status is printed; the report has counts and hashes, never rows.
 
 on:
   schedule:
@@ -37,7 +43,7 @@ on:
         required: false
         default: ""
       environment:
-        description: "Protected environment with the target (default: SEMANTIC_DRIFT_ENVIRONMENT; none compares files only)"
+        description: "Protected environment with the target (default: SEMANTIC_DRIFT_ENVIRONMENT; none runs the example only)"
         required: false
         default: ""
       approved_only:
@@ -179,16 +185,16 @@ jobs:
 
     # Runs only if the comparison above passed.
     - name: Replay the verified queries
-      if: >-
-        vars.SEMANTIC_VERIFIED_CASES != '' &&
-        (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 2 * * *')
+      if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 2 * * *'
       shell: bash
       env:
         SEMANTIC_VERIFIED_CASES: ${{ vars.SEMANTIC_VERIFIED_CASES }}
       run: |
         set -o pipefail
         uv run --frozen --no-dev python scripts/semantic_ops.py replay \
-          --within "$GITHUB_WORKSPACE" | tee -a "$GITHUB_STEP_SUMMARY"
+          --within "$GITHUB_WORKSPACE" \
+          --report "$RUNNER_TEMP/semantic-ops/replay-target.json" \
+          | tee -a "$GITHUB_STEP_SUMMARY"
 
     - name: Keep the report
       if: always()
@@ -198,3 +204,121 @@ jobs:
         path: ${{ runner.temp }}/semantic-ops/
         if-no-files-found: ignore
         retention-days: 14
+
+  # The same commands on a real Pinot, with the bundled example. This tests the tooling
+  # and the example only, never a deployment, and uses no secret or environment.
+  example:
+    name: "Example only: local QuickStart (not production)"
+    # Instead of the target job, so that a run starts only one of them.
+    if: github.event_name == 'pull_request' || (inputs.environment || vars.SEMANTIC_DRIFT_ENVIRONMENT) == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SEMANTIC_MODELS_PATH: examples/semantic_models
+      SEMANTIC_LOCK_PATH: examples/semantic_models/airline_stats.lock
+      SEMANTIC_VERIFIED_CASES: examples/semantic_eval/airline_verified.json
+      SEMANTIC_DRIFT_ENVIRONMENT: local-quickstart-example
+      SEMANTIC_OPS_TARGET: local-quickstart-example
+      SEMANTIC_APPROVED_ONLY: "true"
+      PINOT_CONTROLLER_URL: http://localhost:9000
+      PINOT_BROKER_URL: http://localhost:8000
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.8.22"
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: uv sync --frozen --no-dev
+
+    - name: Start a local Pinot
+      run: |
+        docker run -d --name pinot-quickstart -p 127.0.0.1:9000:9000 -p 127.0.0.1:8000:8000 \
+          apachepinot/pinot:1.5.1@sha256:dbb65d3732eea6edf2619b0b734f13466bf1c6fd73ab9abdfa98e08a807499b2 \
+          QuickStart -type batch
+        .github/scripts/setup_python_test_env.sh
+
+    - name: Compare the example with the local tables
+      shell: bash
+      run: |
+        set -o pipefail
+        echo "Example on a local QuickStart, not a production check." >> "$GITHUB_STEP_SUMMARY"
+        uv run --frozen --no-dev python scripts/semantic_ops.py scheduled \
+          --within "$GITHUB_WORKSPACE" \
+          --report "$RUNNER_TEMP/semantic-ops/example-drift.json" \
+          | tee -a "$GITHUB_STEP_SUMMARY"
+
+    - name: Replay the example's verified queries
+      shell: bash
+      run: |
+        set -o pipefail
+        uv run --frozen --no-dev python scripts/semantic_ops.py replay \
+          --within "$GITHUB_WORKSPACE" \
+          --report "$RUNNER_TEMP/semantic-ops/example-replay.json" \
+          | tee -a "$GITHUB_STEP_SUMMARY"
+
+    - name: Keep the reports
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: semantic-drift-local-example
+        path: ${{ runner.temp }}/semantic-ops/
+        if-no-files-found: ignore
+        retention-days: 14
+
+  # A skipped job leaves a run green. This one fails unless the jobs that had to run
+  # did, and says whether that was a deployment or only the example.
+  status:
+    name: What this run verified
+    needs: [offline, target, example]
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Say what was verified
+      shell: bash
+      env:
+        OFFLINE_RESULT: ${{ needs.offline.result }}
+        TARGET_RESULT: ${{ needs.target.result }}
+        EXAMPLE_RESULT: ${{ needs.example.result }}
+        TARGET_REQUIRED: ${{ vars.SEMANTIC_TARGET_REQUIRED }}
+        # Only a target uses these, so they show that one is intended.
+        TARGET_SETTINGS: ${{ vars.SEMANTIC_OPS_TARGET }}${{ vars.SEMANTIC_VERIFIED_CASES }}
+        REPLAY_DUE: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '17 2 * * *' }}
+      run: |
+        say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+        code=0
+        if [[ "$OFFLINE_RESULT" != success ]]; then
+          say "Model files: NOT VERIFIED (offline job: $OFFLINE_RESULT)."
+          code=1
+        fi
+        if [[ -n "$SEMANTIC_DRIFT_ENVIRONMENT" ]]; then
+          if [[ "$TARGET_RESULT" != success ]]; then
+            say "Production target: NOT VERIFIED (target job: $TARGET_RESULT)."
+            code=1
+          elif [[ "$REPLAY_DUE" == true ]]; then
+            say "Production target: no drift, and every verified query replayed."
+          else
+            say "Production target: no drift. Replay is not part of this run."
+          fi
+          exit "$code"
+        fi
+        say "Production target: NOT CONFIGURED. No deployment was checked."
+        if [[ "$EXAMPLE_RESULT" != success ]]; then
+          say "Example: NOT VERIFIED (example job: $EXAMPLE_RESULT)."
+          code=1
+        else
+          say "EXAMPLE ONLY: no drift, and every verified query replayed, on a local Pinot."
+          echo "::notice::Example only. This run says nothing about a deployment."
+        fi
+        # Anything but false counts, so that a typo can't turn the requirement off.
+        if [[ "${TARGET_REQUIRED:-false}" != false || -n "$TARGET_SETTINGS" ]]; then
+          say "A production target is intended, but SEMANTIC_DRIFT_ENVIRONMENT is not set."
+          code=3
+        fi
+        exit "$code"

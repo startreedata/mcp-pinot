@@ -17,12 +17,12 @@ import yaml
 
 from mcp_pinot.semantic.evaluation import Corpus
 
-from . import corpus, data, pulse
+from . import corpus, data, ledger, pulse
 from .cases import CASES
 from .corpus import CATEGORIES, SAFETY, SCOPES, Entry
 
 FORMAT = "pinot.semantic.benchmark/v1"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HERE = Path(__file__).parent
 MODELS = HERE / "models"
 LOCK = HERE / "corpus.lock.json"
@@ -232,6 +232,9 @@ def files(entries: Sequence[Entry] = CASES) -> dict[str, bytes]:
         {"schema": definition["schema"], "tableConfig": definition["offline"]}
     )
     written[f"models/internal/{pulse.TABLE}.json"] = _json(pulse.model())
+    written[f"data/{ledger.TABLE}.jsonl"] = _jsonl(ledger.rows())
+    written[f"data/{ledger.TABLE}.table.json"] = _json(ledger.table_definition())
+    written[f"models/internal/{ledger.TABLE}.json"] = _json(ledger.model())
     written["manifest.json"] = _json(manifest(entries, written))
     return written
 
@@ -266,7 +269,7 @@ def manifest(entries: Sequence[Entry], written: Mapping[str, bytes]) -> dict:
         },
         "data": {
             "seed": data.SEED,
-            "tables": [data.ORDERS, data.CUSTOMERS, pulse.TABLE],
+            "tables": [data.ORDERS, data.CUSTOMERS, pulse.TABLE, ledger.TABLE],
             "start": "2026-10-01T00:00:00Z",
             "data_through": "2026-12-01T00:00:00Z",
             "note": "Synthetic rows. No customer, partner or Pulse data.",

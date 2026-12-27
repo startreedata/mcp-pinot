@@ -1,4 +1,5 @@
 import base64
+import io
 import logging
 import os
 import sys
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from mcp_pinot.config import (
+    AUDIT_LOGGER,
     DEFAULT_OAUTH_SCOPES,
     OAuthConfig,
     ServerConfig,
@@ -1173,6 +1175,46 @@ class TestApplicationLoggingAndStaticScopes:
             getattr(handler, "_mcp_pinot_handler", False)
             for handler in app_logger.handlers
         )
+
+    @pytest.mark.parametrize("level", ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
+    def test_audit_records_are_kept_once_at_every_level(self, level, monkeypatch):
+        app = logging.getLogger("mcp-pinot")
+        audit = logging.getLogger(AUDIT_LOGGER)
+        host_out, app_out = io.StringIO(), io.StringIO()
+        host = logging.StreamHandler(host_out)
+        host.setLevel(logging.ERROR)
+        monkeypatch.setattr(app, "handlers", [host])
+        monkeypatch.setattr(app, "propagate", app.propagate)
+        monkeypatch.setattr(sys, "stderr", app_out)
+        monkeypatch.setenv("MCP_LOG_LEVEL", level)
+        before = app.level, audit.level
+        try:
+            setup_logging()
+            setup_logging()  # Adds no second handler
+            audit.info("audit-info")
+            audit.warning("audit-full")
+            other = logging.getLogger("mcp-pinot.other")
+            for number in (10, 20, 30, 40, 50):
+                app.log(number, "app-%d", number)
+                # A child with its own level doesn't get around the chosen one.
+                with patch.object(other, "level", logging.DEBUG):
+                    other.log(number, "other-%d", number)
+        finally:
+            app.setLevel(before[0])
+            audit.setLevel(before[1])
+
+        lines = app_out.getvalue().splitlines()
+        shown = [n for n in (10, 20, 30, 40, 50) if n >= getattr(logging, level)]
+        assert [line.split()[-1] for line in lines] == [
+            "audit-info",
+            "audit-full",
+            *(f"{name}-{n}" for n in shown for name in ("app", "other")),
+        ]
+        assert lines[0].endswith(" mcp-pinot.audit INFO audit-info")
+        # The host's handler keeps its own level, for audit records too.
+        assert host.level == logging.ERROR
+        assert "audit" not in host_out.getvalue()
+        assert "app-50" in host_out.getvalue()
 
     def test_setup_logging_rejects_invalid_level(self):
         with patch.dict(os.environ, {"MCP_LOG_LEVEL": "VERBOSE"}, clear=False):

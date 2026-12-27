@@ -4,12 +4,12 @@ The numbered purposes inform these new questions, SQL and rows. No external
 examples, answers or partner data are shipped. Template coverage is by design.
 """
 
-from contextlib import closing
 import json
 import sqlite3
 from typing import Any
 
 from ..corpus import Entry
+from . import reference
 from .catalog import CAP, END, HOUR, PURPOSES, START, TABLE, Purpose, ms
 
 IDS = ["event_id", "session_id", "user_id", "account_id"]
@@ -27,6 +27,9 @@ TEXT = [
 # extracts them independently from the raw payloads.
 ATTRIBUTES = ["plan_name", "variant", "trial", "device", "page_group", "fault"]
 TRAITS = ["industry", "stage", "loyalty"]
+# Durations are whole milliseconds, and Pinot's t-digest estimate of a percentile
+# moves with the segment layout. Half a millisecond still rounds to the exact rank.
+PERCENTILE_TOLERANCE_MS = 0.5
 
 
 def encode(value: Any) -> bytes:
@@ -194,7 +197,8 @@ def _load(db: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
     """)
 
 
-def _reference(purpose: Purpose) -> str:
+def _sql_reference(purpose: Purpose) -> str:
+    """The template's query on SQLite, to cross-check the gold of ``reference``."""
     # SQLite TOTAL mirrors Pinot SUM's double output. The integer cents fit exactly.
     sql = purpose.sql().replace("SUM(", "TOTAL(")
     if "PERCENTILETDIGEST" not in sql:
@@ -233,29 +237,53 @@ def _answer(db: sqlite3.Connection, sql: str, top: int) -> dict[str, Any]:
     }
 
 
+def _gold(number: int, purpose: Purpose, decoded: list) -> dict[str, Any]:
+    window = [e for e in decoded if ms(purpose.start) <= e["event_ms"] < ms(END)]
+    columns, rows = reference.answer(number, window, ms(END))
+    if len(rows) > CAP or not rows:
+        raise ValueError(f"Pulse Q{number} has {len(rows)} reference rows")
+    # The scorer applies a tolerance to fractional gold only, so counts and names
+    # stay exact. Q22's only fractional cells are its percentiles.
+    if number == 22:
+        tolerance = PERCENTILE_TOLERANCE_MS
+    elif any(name.startswith("mean_") for name in columns):
+        # As for the other averages and shares: an agent writes four decimals.
+        tolerance = 0.0005
+    else:
+        tolerance = 0
+    return {
+        "status": "truncated"
+        if purpose.top and len(rows) > purpose.top
+        else "complete",
+        "columns": columns,
+        "rows": rows[: purpose.top] if purpose.top else rows,
+        "ordered": True,
+        "tolerance": tolerance,
+    }
+
+
 def entries() -> list[Entry]:
-    """Compute the 31 product analytics answers outside the semantic compiler."""
+    """Compute the 31 product analytics answers without the compiler or its SQL."""
+    decoded = reference.decode(events())
     cases = []
-    with closing(sqlite3.connect(":memory:")) as db:
-        _load(db, events())
-        for number, purpose in PURPOSES.items():
-            name = f"q{number:02}"
-            cases.append(
-                Entry(
-                    id=f"pulse.{name}",
-                    category="pulse",
-                    question=purpose.question,
-                    tool="run_verified_query",
-                    arguments={
-                        "dataset": TABLE,
-                        "id": name,
-                        "time": {"start": purpose.start, "end": END},
-                        "limit": purpose.top or CAP,
-                    },
-                    expect=_answer(db, _reference(purpose), purpose.top),
-                    tags=("template",),
-                    gold_sql=purpose.sql(),
-                    notes=f"Pulse Q{number}, synthetic reconstruction, unreviewed.",
-                )
+    for number, purpose in PURPOSES.items():
+        name = f"q{number:02}"
+        cases.append(
+            Entry(
+                id=f"pulse.{name}",
+                category="pulse",
+                question=purpose.question,
+                tool="run_verified_query",
+                arguments={
+                    "dataset": TABLE,
+                    "id": name,
+                    "time": {"start": purpose.start, "end": END},
+                    "limit": purpose.top or CAP,
+                },
+                expect=_gold(number, purpose, decoded),
+                tags=("template",),
+                gold_sql=purpose.sql(),
+                notes=f"Pulse Q{number}, synthetic reconstruction, unreviewed.",
             )
+        )
     return cases

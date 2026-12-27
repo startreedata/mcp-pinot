@@ -12,9 +12,21 @@ from urllib.parse import unquote, urlparse
 from dotenv import find_dotenv, load_dotenv
 import yaml
 
+AUDIT_LOGGER = "mcp-pinot.audit"
+
+
+def _keeps_record(record: logging.LogRecord) -> bool:
+    """Pass every audit record, and others at the application's level or above."""
+    level = logging.getLogger("mcp-pinot").level
+    return record.name == AUDIT_LOGGER or record.levelno >= level
+
 
 def setup_logging() -> None:
-    """Configure the application logger without replacing host/framework handlers."""
+    """Configure the application logger without replacing host/framework handlers.
+
+    Agent audit records are written at every MCP_LOG_LEVEL. Their child logger has its
+    own level and no handler, so they reach the application handler once.
+    """
     level_name = os.getenv("MCP_LOG_LEVEL", "INFO").strip().upper()
     level = logging.getLevelNamesMapping().get(level_name)
     if not isinstance(level, int):
@@ -35,7 +47,9 @@ def setup_logging() -> None:
         handler = logging.StreamHandler(sys.stderr)
         handler._mcp_pinot_handler = True  # type: ignore[attr-defined]
         app_logger.addHandler(handler)
-    handler.setLevel(level)
+    # The filter applies the level, since a handler's level would drop audit records.
+    handler.setLevel(logging.NOTSET)
+    handler.addFilter(_keeps_record)
     handler.setFormatter(
         logging.Formatter(
             "%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -44,6 +58,7 @@ def setup_logging() -> None:
     )
     app_logger.setLevel(level)
     app_logger.propagate = False
+    logging.getLogger(AUDIT_LOGGER).setLevel(logging.INFO)
 
 
 def get_logger(name: str = "mcp-pinot") -> logging.Logger:

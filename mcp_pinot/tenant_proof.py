@@ -130,6 +130,35 @@ class Window:
         return f"{field} >= {low} AND {field} < {high}"
 
 
+@dataclass(frozen=True)
+class Capacity:
+    """What the broker must show it can report and return for one dataset."""
+
+    max_rows: int
+    group_by: str
+
+
+def group_limit_reported(
+    control: NativeQueryResult | None, limited: NativeQueryResult | None
+) -> bool:
+    """With numGroupsLimit=1, a query of several groups must be flagged.
+
+    The control, without the limit, shows that there are several groups to lose.
+    """
+    if not control or judge(control) is not None or len(control.rows) < 2:
+        return False
+    if not limited or limited.exceptions:
+        return False
+    return limited.metadata.execution_limit_flags.get("numGroupsLimitReached") is True
+
+
+def all_rows_returned(native: NativeQueryResult | None, rows: int) -> bool:
+    """Require exactly this many rows of a complete answer, so nothing capped them."""
+    if not native or judge(native) is not None:
+        return False
+    return native.metadata.completeness == "complete" and len(native.rows) == rows
+
+
 def missing_parameter(error: Exception) -> bool:
     """The StarTree template renderer returns this specific HTTP error."""
     response = getattr(error, "response", None)

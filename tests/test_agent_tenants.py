@@ -26,6 +26,7 @@ from semantic_pinot import (
     events,
     events_model,
     events_table,
+    ms,
     serve,
 )
 
@@ -74,6 +75,13 @@ def rows(*tenants: str) -> list[dict[str, Any]]:
         {**row, "account_id": VALUES[names[index % 3]]}
         for index, row in enumerate(events())
     ]
+    # The first canary needs more than max_rows rows for the capacity proof. The
+    # copies are older than the week that the tests ask about.
+    found += [
+        row
+        for row in found
+        if row["account_id"] == VALUES["acme"] and row["ts"] < ms(WEEK["start"])
+    ] * 3
     wanted = {VALUES[name] for name in tenants or names}
     return [row for row in found if row["account_id"] in wanted]
 
@@ -147,6 +155,12 @@ class Broker:
             timeout_ms=timeout_ms,
             request_id=request_id,
         )
+        if "numGroupsLimit=1" in options:
+            # As Pinot: it keeps one group and says that it reached the limit.
+            raw = native.raw_response
+            raw["numGroupsLimitReached"] = True
+            raw["resultTable"]["rows"] = raw["resultTable"]["rows"][:1]
+            native = decode_query_response(raw, sql=sql)
         if self.says_rls:
             native.raw_response["rlsFiltersApplied"] = True
         return native
@@ -757,6 +771,64 @@ async def test_the_audit_names_tenants_by_a_keyed_hash(
         assert secret not in text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_a_tenant_entry_narrows_its_cost_classes(
+    tmp_path: Any, signed_in: Any, dry_run: bool
+) -> None:
+    world = World(tmp_path)
+    content = config()
+    content["tenants"]["acme"]["allowed_cost_classes"] = ["A", "B"]
+    content["tenants"]["globex"]["allowed_cost_classes"] = ["C"]
+    write(tmp_path, content)
+    tenancy = world.tenancy()
+    tenancy.guard.prove()
+    # A grant for internal callers changes nothing for a tenant.
+    narrow = Grant(allowed_cost_classes=frozenset("A"))
+    mcp = agent(world, tenancy, Policy(default=narrow, local=narrow))
+    exact = {
+        "dataset": "events",
+        "metrics": ["active_users"],
+        "exactness": "exact",
+        "time": WEEK,
+        "dry_run": dry_run,
+    }
+
+    def main(name: str) -> list[str]:
+        return [
+            item.sql
+            for item in world.own[name].queries
+            if item.sql.startswith("SELECT") and "DISTINCTCOUNT(" in item.sql
+        ]
+
+    signed_in(tenant_token("4242"))
+    refused = await answer_of(mcp, "query_metrics", exact)
+    [reason] = refused["reasons"]
+    assert reason["code"] == "COST_CLASS_NOT_ALLOWED"
+    assert "This caller may run A, B here." in reason["message"]
+    assert not main("acme")
+    # The feedback has no SQL, table or cost estimate.
+    assert set(refused.get("cost", {})) <= {"queries", "time_ms", "answer_query_sent"}
+    assert "sql" not in refused.get("provenance", {})
+    assert "SELECT" not in json.dumps(refused)
+    signed_in(tenant_token("5151"))
+    approved = await answer_of(mcp, "query_metrics", exact)
+    assert approved["status"] == "complete" or approved.get("planned")
+    assert bool(main("globex")) is not dry_run
+
+
+@pytest.mark.parametrize("classes", [None, [], ["D"], "A", [["A"]]])
+def test_tenant_cost_classes_that_cant_be_kept_stop_the_server(
+    tmp_path: Any, classes: Any
+) -> None:
+    content = config()
+    content["tenants"]["acme"]["allowed_cost_classes"] = classes
+    world = World(tmp_path)
+    write(tmp_path, content)
+    with pytest.raises(TenantError, match="allowed_cost_classes"):
+        world.tenancy()
+
+
 # The audit admission.
 
 
@@ -1104,3 +1176,30 @@ def test_startup_requires_fresh_inventory_before_attempting_broker_queries(
 def test_tenants_need_the_agent_profile() -> None:
     with pytest.raises(SystemExit, match="needs --agent-profile"):
         server.main(["--agent-tenants", "tenants.json"])
+
+
+# What the record says was asked.
+
+
+@pytest.mark.asyncio
+async def test_the_tenant_audit_keys_every_principal_and_says_what_was_asked(
+    tmp_path: Any, signed_in: Any, audit_log: Any
+) -> None:
+    world = World(tmp_path)
+    tenancy = world.tenancy()
+    tenancy.guard.prove()
+    mcp = agent(world, tenancy)
+    signed_in(tenant_token("4242"))
+    await answer_of(mcp, "query_metrics", COUNT)
+    signed_in(static_token("pinot:semantic"))
+    await answer_of(mcp, "query_metrics", COUNT)
+    tenant, internal = audit_lines(audit_log)
+    for line in (tenant, internal):
+        assert " model=events@1.0.0 metrics=event_count " in line
+        assert re.search(r" cost_class=[ABC] as_of=\d{4}-", line)
+    assert "audience=tenant" in tenant and "audience=tenant" not in internal
+    # An internal name is as protected as a tenant's, under the same key.
+    keyed = tenancy.pseudonym("principal:client:mcp-static-client")
+    assert f"principal_id={keyed} " in internal
+    assert "hmac_key_id=psm-audit-k1" in internal
+    assert "mcp-static-client" not in internal

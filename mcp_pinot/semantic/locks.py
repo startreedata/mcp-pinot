@@ -14,6 +14,7 @@ anything but table definitions.
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -62,6 +63,19 @@ class Drift:
     def __str__(self) -> str:
         """Write it in one line."""
         return f"{self.subject}: {self.text}"
+
+
+@dataclass(frozen=True, slots=True)
+class TableDrift:
+    """How the table of one approved model differs from its lock.
+
+    ``columns`` are the names, in small letters, of the columns whose facts differ, if
+    nothing else does. With None, the change can't be narrowed to columns, so all of
+    the model has to be taken as stale.
+    """
+
+    found: Sequence[Drift]
+    columns: frozenset[str] | None
 
 
 def lock_text(path: Path, pinot: Pinot, *, segment_stats: bool = False) -> str:
@@ -196,9 +210,20 @@ def _is_lock(text: str) -> bool:
 
 def read_lock(lock: Path) -> list[dict[str, Any]]:
     """Read the entries of a lock file. Raises LockError if it isn't one."""
+    return _parse_lock(lock, _lock_bytes(lock))
+
+
+def _lock_bytes(lock: Path) -> bytes:
     try:
-        content = json.loads(lock.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError) as error:
+        return lock.read_bytes()
+    except (OSError, ValueError) as error:
+        raise LockError([f"{lock}: can't be read: {error}"]) from None
+
+
+def _parse_lock(lock: Path, data: bytes) -> list[dict[str, Any]]:
+    try:
+        content = json.loads(data.decode("utf-8-sig"))
+    except ValueError as error:
         raise LockError([f"{lock}: can't be read: {error}"]) from None
     if not isinstance(content, dict) or content.get("format") != FORMAT:
         raise LockError([f"{lock}: is not a lock file of the format {FORMAT}"])
@@ -240,21 +265,32 @@ def check_drift(
     only approved models count, as for a server. Nothing is raised for what a lock,
     a model or Pinot can be wrong about: that is a drift, too.
     """
+    return check_drift_with_hash(path, lock, pinot, drafts=drafts)[0]
+
+
+def check_drift_with_hash(
+    path: Path | Loaded, lock: Path, pinot: Pinot | None, *, drafts: bool = True
+) -> tuple[list[Drift], str | None]:
+    """Return the drift and the SHA-256 of the exact lock bytes compared, if read."""
+    digest = None
     try:
-        entries = read_lock(lock)
+        data = _lock_bytes(lock)
+        digest = hashlib.sha256(data).hexdigest()
+        entries = _parse_lock(lock, data)
     except LockError as error:
-        return [Drift("lock", line) for line in error.problems]
+        return [Drift("lock", line) for line in error.problems], digest
     try:
         loaded = path if isinstance(path, Loaded) else load_models(path)
     except ModelError as error:
-        return [Drift("models", line) for line in error.problems]
-    return _compare(loaded, entries, pinot, drafts)
+        return [Drift("models", line) for line in error.problems], digest
+    definition = _definitions(pinot) if pinot is not None else None
+    return _compare(loaded, entries, definition, drafts), digest
 
 
 def _compare(
     loaded: Loaded,
     entries: Sequence[Mapping[str, Any]],
-    pinot: Pinot | None,
+    definition: Callable[[str], dict[str, Any] | None] | None,
     drafts: bool,
 ) -> list[Drift]:
     """List the drift of models from the entries of a lock that was read already."""
@@ -275,16 +311,13 @@ def _compare(
     }
     for key in sorted(locked.keys() - models.keys()):
         found.append(Drift(_subject(*key), "is in the lock, but there is no model"))
-    definition = _definitions(pinot) if pinot is not None else None
     for key in sorted(models):
         texts = _drift(models[key], locked.get(key), definition)
         found += [Drift(_subject(*key), text) for text in texts]
     return found
 
 
-def dependency_drift(
-    loaded: Loaded, lock: Path, pinot: Pinot
-) -> dict[str, list[Drift]]:
+def dependency_drift(loaded: Loaded, lock: Path, pinot: Pinot) -> dict[str, TableDrift]:
     """Return the table drift of each approved model that has any, by model id.
 
     Raises LockError for every other drift: a lock or a model file that can't be read,
@@ -296,15 +329,65 @@ def dependency_drift(
     entries = read_lock(lock)
     if unapproved := _compare(loaded, entries, None, drafts=False):
         raise LockError([str(item) for item in unapproved])
-    ids = {
-        _subject(model.id, model.status): model.id
+    approved = {
+        _subject(model.id, model.status): model
         for model in loaded.models.values()
         if model.status == "approved"
     }
+    locked = {_subject(entry["id"], entry["status"]): entry for entry in entries}
+    # Each table is read once, so that what is found and what it means can't differ.
+    definition = _definitions(pinot)
     found: dict[str, list[Drift]] = {}
-    for item in _compare(loaded, entries, pinot, drafts=False):
-        found.setdefault(ids[item.subject], []).append(item)
-    return found
+    for item in _compare(loaded, entries, definition, drafts=False):
+        found.setdefault(item.subject, []).append(item)
+    return {
+        approved[subject].id: TableDrift(
+            items,
+            _changed_columns(approved[subject], locked[subject]["table"], definition),
+        )
+        for subject, items in found.items()
+    }
+
+
+def _changed_columns(
+    model: Model,
+    old: Mapping[str, Any],
+    definition: Callable[[str], dict[str, Any] | None],
+) -> frozenset[str] | None:
+    """Name the columns that account for the whole drift of a table, if they can."""
+    try:
+        payload = definition(model.dataset.table)
+    except LockError:
+        return None
+    table = read_table(model.dataset.table, payload)
+    if table is None or bind(model, table, templates(model)).problem:
+        return None
+    now = _facts(model, table, payload or {}, old)
+    if any(old.get(key) != now.get(key) for key in (old.keys() | now) - {"columns"}):
+        return None
+    was, has = old["columns"], now["columns"]
+    changed = frozenset(
+        name.lower()
+        for name in was.keys() | has.keys()
+        if name not in was or name not in has or was[name] != has[name]
+    )
+    return changed or None
+
+
+def _facts(
+    model: Model,
+    table: Table,
+    payload: Mapping[str, Any],
+    old: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Describe the table as it is now, in the terms of an entry that was locked."""
+    now = _entry(model, table, payload)["table"]
+    # An older lock has no routing, and stays valid without it.
+    if "routing" not in old:
+        now.pop("routing", None)
+    else:
+        now.setdefault("routing", {part: _routing({}) for part in now["parts"]})
+    return now
 
 
 def _drift(
@@ -337,12 +420,7 @@ def _drift(
     if table is None:
         yield f"Pinot has no table {name}"
         return
-    now = _entry(model, table, payload or {})["table"]
-    # An older lock has no routing, and stays valid without it.
-    if "routing" not in entry["table"]:
-        now.pop("routing", None)
-    else:
-        now.setdefault("routing", {part: _routing({}) for part in now["parts"]})
+    now = _facts(model, table, payload or {}, entry["table"])
     yield from _differences(entry["table"], now)
     yield from (f"doesn't fit its table: {it}" for it in _misfits(model, table))
 
@@ -350,15 +428,19 @@ def _drift(
 def _definitions(pinot: Pinot) -> Callable[[str], dict[str, Any] | None]:
     """Read each table's definition once, and say why one can't be read."""
     read: dict[str, dict[str, Any] | None] = {}
+    failures: dict[str, str] = {}
 
     def definition(name: str) -> dict[str, Any] | None:
-        if name not in read:
+        if name not in read and name not in failures:
             if not pinot.is_table_visible(name):
-                raise LockError([f"the table filter leaves out {name}"])
-            try:
-                read[name] = pinot.get_table_definition(name)
-            except UNREACHABLE as error:
-                raise LockError([trouble(error)]) from None
+                failures[name] = f"the table filter leaves out {name}"
+            else:
+                try:
+                    read[name] = pinot.get_table_definition(name)
+                except UNREACHABLE as error:
+                    failures[name] = trouble(error)
+        if name in failures:
+            raise LockError([failures[name]])
         return read[name]
 
     return definition

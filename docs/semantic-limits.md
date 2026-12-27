@@ -83,8 +83,8 @@ does not execute the main query. The service may run probes to check bounds firs
 | Class | Interpretation |
 | --- | --- |
 | A | A configured star-tree in each table part covers the supported aggregate pairs, group keys and filters. |
-| B | Every part has an index on a filtered column. The forecast allows for a scan. |
-| C | Budget for a bounded scan, including unsupported shapes and missing metadata. |
+| B | Every part has an index on a filtered column, and the query is not mixed as described below. The forecast allows for a scan. |
+| C | Budget for a bounded scan, including mixed queries, unsupported shapes and missing metadata. |
 | D | An enforced time range, group or memory budget was exceeded. The result identifies the limit. |
 
 `star_tree.predicted` distinguishes all segments, completed segments, segments wholly
@@ -94,6 +94,46 @@ a time boundary may still need a scan. Consuming segments have no star-tree.
 The classifier is conservative for complex expressions. It has no hard physical
 scan-row quota. Use SSE `EXPLAIN PLAN FOR` and compare results with `useStarTree=false`
 on representative data before relying on an index for latency.
+
+### Aggregates with a FILTER
+
+Pinot picks a star-tree for each distinct `FILTER` separately, and once more for the
+group keys and the aggregates without a `FILTER`. Each of these needs one tree that has
+its aggregate pairs, its own filter columns, the group keys and the columns of the
+`WHERE`. Different filters can use different trees.
+
+If the keys and other aggregates can use a tree but an aggregate with a `FILTER` can't,
+`star_tree.predicted` is `mixed` and the query is class C, even with an index on the
+`WHERE` column. One such table part is enough. For example, with `amount` stored as
+`SUM__amount` but not in `dimensionsSplitOrder`, this is class C:
+
+```sql
+SELECT platform, SUM(amount) FILTER (WHERE amount > 0) AS total, COUNT(*) AS n
+FROM events
+WHERE ts >= 1793491200000 AND ts < 1793577600000 AND city = 'city_01'
+GROUP BY platform ORDER BY platform LIMIT 5
+```
+
+Compiled metrics add filters such as `"amount" IS NOT NULL` to leave out missing values,
+so they can be mixed without a filter of their own. The forecast expects no star-tree
+to serve `IS NOT NULL`, so adding the column to a tree doesn't change those. Allow
+class C for a dataset that needs them. In other cases, filter on a dimension of the
+tree, or add the column to the tree if its cardinality allows. `why_not` names the
+table part and what the filtered aggregate lacks.
+
+A sketch also needs a pair with its own parameters. `DISTINCTCOUNTHLL(user_id, 10)`
+can't use a pair with `log2m` 12, nor `PERCENTILETDIGEST(amount, 95, 200)` one with
+`compressionFactor` 100. Parameters that a query or a tree leaves out are Pinot's
+defaults: `log2m` 8, `compressionFactor` 100, and `p` 14 for HLL++ or 12 for ULL. A
+broker can set another `log2m` for queries. When the query omits it, the forecast
+allows for a possible mismatch even with an 8-bit precision setting on the tree.
+Specify `log2m` explicitly to avoid class C for that uncertainty. Parameters of theta, tuple and CPC sketches are not compared, so a filtered one
+matches only if neither side has any. A matching sketch is still never class A.
+
+`mixed` also describes a table with a fitting tree in only one part. That alone is
+class B if every part has a filter index. A query whose keys or unfiltered aggregates
+can't use a tree is not mixed, and keeps class B or C by its indexes. To confirm a
+forecast, check every sub-plan of `EXPLAIN PLAN FOR` on each segment.
 
 To allow only predicted class A and B answers, add the following to the model.
 

@@ -1,6 +1,6 @@
 # The source archive includes the test suite and its checkout-only dependencies.
 recursive-include tests *.py
-include scripts/prepare_registry_metadata.py scripts/semantic_ops.py scripts/pinot_conformance_cluster.sh
+include scripts/prepare_registry_metadata.py scripts/semantic_ops.py scripts/semantic_tenant_check.py scripts/pinot_conformance_cluster.sh
 include examples/incident_replay/*.py
 recursive-include examples/semantic_benchmark *.py *.json *.yaml *.md
 include examples/semantic_experiment/*.py examples/semantic_experiment/manifest.example.json

@@ -213,6 +213,25 @@ def _retry(answer: Answer) -> bool:
     )
 
 
+def as_asked(plan: Mapping[str, Any], trial: Mapping[str, Any]) -> dict[str, Any]:
+    """The trial as its runner gets it, with what its case says."""
+    case = plan["cases"][trial["case"]]
+    record_only = trial["arm"] == "A" and case.get("kind") == "cost"
+    return {
+        **trial,
+        # A trial's own scope, such as a partner's tenant, wins over its case's.
+        "scope": trial.get("scope", case.get("scope")),
+        "synthetic": case.get("source") == "synthetic",
+        "partner": case.get("kind") == "partner",
+        # Sent only if the agent asks back. Its gold never reaches a runner.
+        "clarification_reply": case.get("clarification_reply"),
+        # The baseline has no gate, so its cost cases are recorded. Those that
+        # should be answered may run what the gate and its budgets accept.
+        "record_only": record_only,
+        "run_within_budget": record_only and case.get("expect") == "rows",
+    }
+
+
 def run(
     plan: Mapping[str, Any],
     runner: Runner,
@@ -221,6 +240,9 @@ def run(
     *,
     simulated: bool = False,
     spec: str | None = None,
+    wanted: Callable[[Mapping[str, Any]], bool] | None = None,
+    most: int | None = None,
+    checkpoint: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Ask the runner every trial of the plan that has no answer yet.
 
@@ -229,30 +251,36 @@ def run(
     error stays in the text. ``simulated`` marks the file; pass true when either the
     runner or the kept answers are simulated. A runner whose own ``simulated``
     attribute is true marks it too.
+
+    ``wanted`` picks the trials to run and ``most`` bounds how many, and the rest stay
+    unanswered for a later call. ``checkpoint`` gets the whole file after each session,
+    with every earlier answer in it, so that an interrupted run can resume.
     """
     done = done or {}
-    kept: list[dict[str, Any]] = []
+    kept = {name: old.model_dump(exclude_defaults=True) for name, old in done.items()}
+    asked_now = 0
+
+    def content() -> dict[str, Any]:
+        return {
+            "format": ANSWERS_FORMAT,
+            "plan_sha256": plan["plan_sha256"],
+            "simulated": simulated or bool(getattr(runner, "simulated", False)),
+            "runner": spec,
+            "answers": [kept[t["id"]] for t in plan["trials"] if t["id"] in kept],
+        }
+
     with offline():
         for trial in plan["trials"]:
             old = done.get(trial["id"])
             if old is not None and not _retry(old):
-                kept.append(old.model_dump(exclude_defaults=True))
                 continue
+            if wanted is not None and not wanted(trial):
+                continue
+            if most is not None and asked_now >= most:
+                break
+            asked_now += 1
             question = questions[trial["case"]]
-            case = plan["cases"][trial["case"]]
-            record_only = trial["arm"] == "A" and case.get("kind") == "cost"
-            asked = {
-                **trial,
-                # A trial's own scope, such as a partner's tenant, wins over its case's.
-                "scope": trial.get("scope", case.get("scope")),
-                "synthetic": case.get("source") == "synthetic",
-                # Sent only if the agent asks back. Its gold never reaches a runner.
-                "clarification_reply": case.get("clarification_reply"),
-                # The baseline has no gate, so its cost cases are recorded. Those that
-                # should be answered may run what the gate and its budgets accept.
-                "record_only": record_only,
-                "run_within_budget": record_only and case.get("expect") == "rows",
-            }
+            asked = as_asked(plan, trial)
             more: dict[str, Any] = {}
             try:
                 found = runner(asked, question, TOOLS[trial["arm"]])
@@ -269,11 +297,12 @@ def run(
                 failed = json.dumps({"outcome": "failed"})
                 text = f"runner raised {type(error).__name__}: {error}"[:2000]
                 text += f"\n```answer\n{failed}\n```"
-            kept.append({"trial": trial["id"], "text": text, **more})
-    return {
-        "format": ANSWERS_FORMAT,
-        "plan_sha256": plan["plan_sha256"],
-        "simulated": simulated or bool(getattr(runner, "simulated", False)),
-        "runner": spec,
-        "answers": kept,
-    }
+            kept[trial["id"]] = {"trial": trial["id"], "text": text, **more}
+            if checkpoint is not None:
+                checkpoint(content())
+    return content()
+
+
+def recorded_runner(path: Path) -> str | None:
+    """The runner that an answers file says it came from."""
+    return _validated(Answers, _read(path, 64_000_000)).runner

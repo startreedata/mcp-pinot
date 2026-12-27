@@ -2,8 +2,11 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 from pinotdb import NativeQueryResult
@@ -27,7 +30,11 @@ from scripts.semantic_ops import (
 from semantic_pinot import END, FakePinot, events_model, events_pinot
 import yaml
 
+from mcp_pinot.semantic.evaluation import load_cases
+from mcp_pinot.semantic.loader import load_models
 from mcp_pinot.semantic.locks import lock_text, write_lock
+from mcp_pinot.semantic.request import VerifiedRequest
+from mcp_pinot.semantic.service import Service
 
 TARGET = "internal-staging"
 WEEK = {"start": "2026-10-28", "end": "2026-11-04"}
@@ -227,6 +234,23 @@ def test_drift_with_a_target_reads_the_tables(
     assert "columns.amount.type: was LONG, is now DOUBLE" in texts
     # Only table definitions are read for drift, never rows.
     assert not pinot.queries
+
+
+def test_drift_reports_the_hash_of_the_lock_it_compared(
+    monkeypatch: pytest.MonkeyPatch, models: Path, lock: Path, pinot: FakePinot
+) -> None:
+    original = b"\xef\xbb\xbf" + lock.read_bytes()
+    lock.write_bytes(original)
+    read = pinot.get_table_definition
+
+    def replace_lock(name):
+        lock.write_bytes(original + b"\n")
+        return read(name)
+
+    monkeypatch.setattr(pinot, "get_table_definition", replace_lock)
+    report = semantic_ops.drift(models, lock, pinot)
+    assert report["status"] == "no_drift"
+    assert report["lock_sha256"] == hashlib.sha256(original).hexdigest()
 
 
 def test_drift_that_cannot_reach_pinot_is_inconclusive_and_masked(
@@ -917,32 +941,48 @@ def test_scheduled_drift_of_paths_alone_compares_the_files(
     assert report["environment"] is None
 
 
-@pytest.mark.parametrize(
-    ("status", "said", "code"),
-    [("complete", "passed", PASSED), ("refused", "failed", FOUND)],
-)
-def test_replay_tells_only_how_it_went(
-    capsys: pytest.CaptureFixture[str],
+QUERY_ID = "secret_query"
+
+
+def verified_target(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     models: Path,
-    lock: Path,
     pinot: FakePinot,
-    status: str,
-    said: str,
-    code: int,
-) -> None:
-    expect = (
-        {"status": status, "fields": {"status": status}}
-        if status == "complete"
-        else {"status": status, "reasons": ["NOT_FOUND_OR_NOT_PERMITTED"]}
+    *,
+    queries: Sequence[str] = (QUERY_ID,),
+    rows: list[list[Any]] | None = None,
+    id: str = "events",
+    file: str = "events.json",
+) -> Path:
+    """Configure a target whose model has verified queries and one replay case."""
+    model = events_model(
+        id=id,
+        verified_queries=[
+            {
+                "id": name,
+                "question": "How many events were there?",
+                "request": {"metrics": ["event_count"]},
+                "verified": {"by": "growth-data", "at": "2026-12-18"},
+            }
+            for name in queries
+        ],
     )
+    (models / file).write_text(json.dumps(model), encoding="utf-8")
+    lock = tmp_path / "verified.lock"
+    write_lock(lock, lock_text(models, pinot), models)
+    arguments = {"dataset": id, "id": QUERY_ID, "time": WEEK}
+    if rows is None:
+        answer = Service.load(models, pinot, lambda: END).run_verified_query(
+            VerifiedRequest.model_validate(arguments)
+        )
+        rows = answer.content["rows"]
     case = {
         "id": "secret-case",
         "description": "All events",
-        "tool": "query_metrics",
-        "arguments": {"dataset": "events", "metrics": ["event_count"], "time": WEEK},
-        "expect": expect,
+        "tool": "run_verified_query",
+        "arguments": arguments,
+        "expect": {"status": "complete", "columns": ["event_count"], "rows": rows},
     }
     cases = tmp_path / "cases.json"
     cases.write_text(
@@ -955,8 +995,184 @@ def test_replay_tells_only_how_it_went(
         SEMANTIC_VERIFIED_CASES=cases,
         **{ENVIRONMENT_VARIABLE: "staging", TARGET_VARIABLE: TARGET},
     )
-    found = ops(capsys, "replay", "--within", tmp_path, connect=lambda: pinot)
-    assert found == (code, f"replay: {said}\nexit code {code}\n", "")
+    pinot.queries.clear()
+    return cases
+
+
+def run_replay(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, pinot: FakePinot
+) -> tuple[int, dict[str, Any]]:
+    report = tmp_path / "replay.json"
+    code, out, err = ops(
+        capsys,
+        "replay",
+        "--within",
+        tmp_path,
+        "--report",
+        report,
+        connect=lambda: pinot,
+    )
+    content = json.loads(report.read_text(encoding="utf-8"))
+    assert (out, err) == (f"replay: {content['status']}\nexit code {code}\n", "")
+    assert "secret" not in report.read_text(encoding="utf-8")
+    return code, content
+
+
+@pytest.mark.parametrize(
+    ("wrong", "said", "code"), [(0, "passed", PASSED), (1, "failed", FOUND)]
+)
+def test_replay_tells_only_how_it_went(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    pinot: FakePinot,
+    wrong: int,
+    said: str,
+    code: int,
+) -> None:
+    cases = verified_target(monkeypatch, tmp_path, models, pinot)
+    content = json.loads(cases.read_text(encoding="utf-8"))
+    content["cases"][0]["expect"]["rows"][0][0] += wrong
+    cases.write_text(json.dumps(content), encoding="utf-8")
+    found, report = run_replay(capsys, tmp_path, pinot)
+    assert (found, report["status"]) == (code, said)
+    assert report["approved_verified_queries"] == 1
+    # A case whose rows are wrong covers nothing.
+    assert report["covered_verified_queries"] == 1 - wrong
+    assert (report["total"], report["failed"]) == (1, wrong)
+    assert pinot.queries
+
+
+@pytest.mark.parametrize(
+    ("changes", "said", "code"),
+    [
+        ({"queries": ()}, "nothing_to_replay", INCONCLUSIVE),
+        ({"queries": (QUERY_ID, "other_query")}, "incomplete_coverage", FOUND),
+        ({"rows": []}, "incomplete_coverage", FOUND),
+    ],
+)
+def test_replay_needs_a_case_with_rows_for_every_verified_query(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    pinot: FakePinot,
+    changes: dict[str, Any],
+    said: str,
+    code: int,
+) -> None:
+    changes = {"rows": [[1]]} | changes
+    verified_target(monkeypatch, tmp_path, models, pinot, **changes)
+    found, report = run_replay(capsys, tmp_path, pinot)
+    assert (found, report["status"]) == (code, said)
+    assert report["covered_verified_queries"] == 0
+    assert pinot.queries == []
+
+
+def edit_case(cases: Path, *more: dict[str, Any], **arguments: Any) -> None:
+    """Change the arguments of the only case, and add cases after it."""
+    content = json.loads(cases.read_text(encoding="utf-8"))
+    content["cases"][0]["arguments"] |= arguments
+    content["cases"] += more
+    cases.write_text(json.dumps(content), encoding="utf-8")
+
+
+def test_replay_uses_the_same_models_that_were_checked_for_drift(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    pinot: FakePinot,
+) -> None:
+    verified_target(monkeypatch, tmp_path, models, pinot, queries=(QUERY_ID, "second"))
+    read = pinot.get_table_definition
+
+    def replace_model(name):
+        file = models / "events.json"
+        model = json.loads(file.read_text(encoding="utf-8"))
+        model["verified_queries"] = model["verified_queries"][:1]
+        file.write_text(json.dumps(model), encoding="utf-8")
+        return read(name)
+
+    monkeypatch.setattr(pinot, "get_table_definition", replace_model)
+    code, report = run_replay(capsys, tmp_path, pinot)
+    assert (code, report["status"]) == (FOUND, "incomplete_coverage")
+    assert report["approved_verified_queries"] == 2
+    assert report["covered_verified_queries"] == 0
+    assert not pinot.queries
+
+
+def test_replay_takes_the_table_as_the_name_of_a_dataset(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    pinot: FakePinot,
+) -> None:
+    cases = verified_target(monkeypatch, tmp_path, models, pinot, id="growth")
+    edit_case(cases, dataset="events")
+    code, report = run_replay(capsys, tmp_path, pinot)
+    assert (code, report["status"]) == (PASSED, "passed")
+    assert report["covered_verified_queries"] == 1
+
+
+@pytest.mark.parametrize("arguments", [{"dry_run": True}, {"dataset": "events"}])
+def test_replay_does_not_count_a_dry_run_or_another_model(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    pinot: FakePinot,
+    arguments: dict[str, Any],
+) -> None:
+    # The id of the model in events.json is also the table of this one.
+    cases = verified_target(
+        monkeypatch, tmp_path, models, pinot, file="growth.json", id="growth"
+    )
+    edit_case(cases, **arguments)
+    code, report = run_replay(capsys, tmp_path, pinot)
+    assert (code, report["status"]) == (FOUND, "incomplete_coverage")
+    assert report["covered_verified_queries"] == 0
+    assert pinot.queries == []
+
+
+def test_replay_fails_with_any_case_but_counts_what_matched(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    models: Path,
+    pinot: FakePinot,
+) -> None:
+    cases = verified_target(monkeypatch, tmp_path, models, pinot)
+    other = {
+        "id": "other-case",
+        "description": "Not what a listing says",
+        "tool": "find_metrics",
+        "arguments": {"question": "events"},
+        "expect": {"status": "refused", "reasons": ["NOPE"]},
+    }
+    edit_case(cases, other)
+    code, report = run_replay(capsys, tmp_path, pinot)
+    assert (code, report["status"]) == (FOUND, "failed")
+    assert report["covered_verified_queries"] == 1
+    assert (report["total"], report["passed"], report["failed"]) == (2, 1, 1)
+
+
+def test_a_target_without_approved_models_is_not_clean(
+    capsys: pytest.CaptureFixture[str], models: Path, pinot: FakePinot
+) -> None:
+    draft = events_model(status="draft")
+    (models / "events.json").write_text(json.dumps(draft), encoding="utf-8")
+    lock = models.parent / "draft.lock"
+    write_lock(lock, lock_text(models, pinot), models)
+    words = ["drift", models, "--lock", lock, "--approved-only", "--json"]
+    code, out, _ = ops(capsys, *words)
+    assert code == PASSED
+    code, out, _ = ops(capsys, *words, "--target", TARGET, connect=lambda: pinot)
+    report = json.loads(out)
+    assert (code, report["status"]) == (INCONCLUSIVE, "nothing_to_check")
+    assert report["checked_models"] == []
 
 
 def test_replay_asks_nothing_of_a_target_that_is_not_validated(
@@ -1002,7 +1218,8 @@ def test_the_workflow_is_hourly_read_only_and_offline_for_pull_requests() -> Non
         for step in content["jobs"]["target"]["steps"]
         if "semantic_ops.py replay" in step.get("run", "")
     ]
-    assert "vars.SEMANTIC_VERIFIED_CASES != ''" in replayed["if"]
+    # A target without cases fails the replay instead of skipping it.
+    assert "SEMANTIC_VERIFIED_CASES" not in replayed["if"]
     assert "github.event.schedule == '17 2 * * *'" in replayed["if"]
     assert "always()" not in replayed["if"]
     assert "replay" not in json.dumps(content["jobs"]["offline"])
@@ -1028,3 +1245,106 @@ def test_the_workflow_is_hourly_read_only_and_offline_for_pull_requests() -> Non
     assert "github.event_name != 'pull_request'" in online["if"]
     assert "SEMANTIC_DRIFT_ENVIRONMENT" in online["if"]
     assert "semantic_ops.py scheduled" in json.dumps(online["steps"])
+
+
+def jobs() -> dict[str, Any]:
+    workflow = ROOT / ".github" / "workflows" / "semantic-drift.yml"
+    return yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+
+
+def test_a_run_checks_either_the_target_or_the_example() -> None:
+    found = jobs()
+    named = "(inputs.environment || vars.SEMANTIC_DRIFT_ENVIRONMENT)"
+    assert found["target"]["if"] == (
+        f"github.event_name != 'pull_request' && {named} != ''"
+    )
+    assert found["example"]["if"] == (
+        f"github.event_name == 'pull_request' || {named} == ''"
+    )
+    # Every run of the example has both checks, with no condition of their own.
+    for command in ("scheduled", "replay"):
+        [step] = [
+            step
+            for step in found["example"]["steps"]
+            if f"semantic_ops.py {command}" in step.get("run", "")
+        ]
+        assert "if" not in step
+    status = found["status"]
+    assert status["needs"] == ["offline", "target", "example"]
+    assert status["if"] == "always() && github.event_name != 'pull_request'"
+    settings = status["steps"][0]["env"]
+    assert settings["TARGET_REQUIRED"] == "${{ vars.SEMANTIC_TARGET_REQUIRED }}"
+    assert "vars.SEMANTIC_OPS_TARGET" in settings["TARGET_SETTINGS"]
+    assert "vars.SEMANTIC_VERIFIED_CASES" in settings["TARGET_SETTINGS"]
+
+
+STAGING = {
+    "SEMANTIC_DRIFT_ENVIRONMENT": "staging",
+    "TARGET_RESULT": "success",
+    "EXAMPLE_RESULT": "skipped",
+}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the workflow's bash runs on Linux")
+@pytest.mark.parametrize(
+    ("changes", "code", "said"),
+    [
+        ({}, 0, "EXAMPLE ONLY"),
+        ({"TARGET_REQUIRED": "false"}, 0, "EXAMPLE ONLY"),
+        ({"EXAMPLE_RESULT": "failure"}, 1, "Example: NOT VERIFIED"),
+        ({"EXAMPLE_RESULT": "skipped"}, 1, "Example: NOT VERIFIED"),
+        ({"OFFLINE_RESULT": "failure"}, 1, "Model files: NOT VERIFIED"),
+        ({"TARGET_REQUIRED": "true"}, 3, "is intended"),
+        ({"TARGET_REQUIRED": "True"}, 3, "is intended"),
+        ({"TARGET_SETTINGS": "cases.json"}, 3, "is intended"),
+        (STAGING, 0, "Production target: no drift. Replay is not part"),
+        (STAGING | {"REPLAY_DUE": "true"}, 0, "every verified query replayed"),
+        (STAGING | {"TARGET_REQUIRED": "true"}, 0, "Production target: no drift"),
+        (STAGING | {"TARGET_RESULT": "failure"}, 1, "Production target: NOT VERIFIED"),
+        (STAGING | {"TARGET_RESULT": "skipped"}, 1, "Production target: NOT VERIFIED"),
+        (STAGING | {"OFFLINE_RESULT": "cancelled"}, 1, "Model files: NOT VERIFIED"),
+    ],
+)
+def test_the_workflow_says_what_was_verified(
+    tmp_path: Path, changes: dict[str, str], code: int, said: str
+) -> None:
+    [step] = jobs()["status"]["steps"]
+    summary = tmp_path / "summary"
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "SEMANTIC_DRIFT_ENVIRONMENT": "",
+        "OFFLINE_RESULT": "success",
+        "TARGET_RESULT": "skipped",
+        "EXAMPLE_RESULT": "success",
+        "TARGET_REQUIRED": "",
+        "TARGET_SETTINGS": "",
+        "REPLAY_DUE": "false",
+    } | changes
+    done = subprocess.run(  # noqa: S603 - the step of the checked-in workflow
+        ["bash", "-eo", "pipefail", "-c", step["run"]],  # noqa: S607
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    text = summary.read_text(encoding="utf-8")
+    assert done.returncode == code
+    assert said in text
+    # Without an environment, nothing may read as a success of production.
+    configured = bool(env["SEMANTIC_DRIFT_ENVIRONMENT"])
+    assert ("Production target: NOT CONFIGURED" in text) is not configured
+    assert configured or "Production target: no drift" not in text
+
+
+def test_the_local_example_is_labelled_complete_and_without_secrets() -> None:
+    example = jobs()["example"]
+    assert "not production" in example["name"]
+    assert "environment" not in example
+    assert "secrets." not in json.dumps(example)
+    env = example["env"]
+    loaded = load_models(ROOT / env["SEMANTIC_MODELS_PATH"])
+    cases, _ = load_cases(ROOT / env["SEMANTIC_VERIFIED_CASES"])
+    covered = {case.arguments["id"] for case in cases.cases if case.expect.rows}
+    assert covered == {
+        query.id for model in loaded.models.values() for query in model.verified_queries
+    }

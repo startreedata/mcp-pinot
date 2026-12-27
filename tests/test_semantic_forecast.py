@@ -6,6 +6,7 @@ import pytest
 
 from mcp_pinot.semantic.forecast import predict
 from mcp_pinot.semantic.physical import Table, read_table
+from mcp_pinot.tenant import bind_predicate
 
 _SCHEMA = {
     "schemaName": "t",
@@ -136,6 +137,279 @@ def test_unsupported_shapes_are_not_a(sql: str) -> None:
 def test_filter_clause_needs_dimension_coverage() -> None:
     good = "SELECT SUM(amount) FILTER (WHERE city = 'a') FROM t"
     assert predict(good, _table())["class"] == "A"
+
+
+_INDEXED = {"invertedIndexColumns": ["country"]}
+_US = " FROM t WHERE country = 'US'"
+_PAIRS = ("SUM__amount", "COUNT__*")
+_LARGE = "SUM(amount) FILTER (WHERE amount > 0)"
+
+
+def _tree(dimensions: list[str], *pairs: str) -> dict[str, Any]:
+    return {"dimensionsSplitOrder": dimensions, "functionColumnPairs": list(pairs)}
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT city, {_LARGE}, COUNT(*){_US} GROUP BY city",
+        # Pinot reads the groups on their own, even if every aggregate has a FILTER.
+        f"SELECT city, {_LARGE}{_US} GROUP BY city",
+        f"SELECT {_LARGE}, COUNT(*){_US}",
+        f"SELECT {_LARGE}, COUNT(1){_US}",
+        f"SELECT {_LARGE}, COUNT(('yes')){_US}",
+        f"SELECT {_LARGE}, COUNT(false){_US}",
+        f"SELECT {_LARGE}, COUNT(-1){_US}",
+        f"SELECT {_LARGE}, SUM((amount)){_US}",
+        f"SELECT city{_US} GROUP BY city ORDER BY {_LARGE} DESC LIMIT 5",
+        f"SELECT city{_US} GROUP BY city HAVING {_LARGE} > 100",
+        # Only the first FILTER can use the tree. The second OR spans two columns.
+        (
+            "SELECT SUM(amount) FILTER (WHERE (city = 'x' OR city = 'y') AND age > 2), "
+            "COUNT(*) FILTER (WHERE city = 'x' OR city = 'y' AND age > 2)" + _US
+        ),
+        f"SELECT {_LARGE}, COUNT(*) FILTER (WHERE age = 3){_US}",
+        # What compiled metrics write to leave out missing values.
+        "SELECT SUM(amount) FILTER (WHERE amount IS NOT NULL), COUNT(*)" + _US,
+        "SELECT SUM(amount) FILTER (WHERE amount <> 0), COUNT(*)" + _US,
+        "SELECT COUNT(*) FILTER (WHERE city LIKE 'a%'), COUNT(*)" + _US,
+        "SELECT COUNT(*) FILTER (WHERE city = 'a' OR age = 3), COUNT(*)" + _US,
+        "SELECT SUM(age) FILTER (WHERE city = 'a'), COUNT(*)" + _US,
+        "SELECT PERCENTILETDIGEST(age, 95) FILTER (WHERE age > 3), COUNT(*)" + _US,
+        # Shapes that the forecast doesn't trust with class A.
+        f"SELECT {_LARGE} / COUNT(*){_US}",
+        f"SELECT ABS({_LARGE}), COUNT(*){_US}",
+        f"SELECT COUNT(*){_US} HAVING {_LARGE} > 5",
+        f"SELECT city, COUNT(*){_US} GROUP BY city ORDER BY {_LARGE}",
+        f"SELECT city AS c, {_LARGE}{_US} GROUP BY 1",
+        f"SELECT UPPER(city) AS c, {_LARGE}{_US} GROUP BY c",
+        f"SELECT {_LARGE}, COUNT(*){_US} AND city <> 'a'",
+        f"SELECT {_LARGE}, COUNT(*){_US} AND NOT city IN ('a', 'b')",
+        f"SELECT {_LARGE}, COUNT(*){_US} AND (city = 'a' OR city = 'b')",
+        f"SELECT {_LARGE}, COUNT(*){_US} AND age > ABS(3)",
+        f"SELECT x.city, {_LARGE} FROM t x WHERE x.country = 'US' GROUP BY x.city",  # noqa: S608
+    ],
+)
+def test_filtered_aggregate_outside_the_tree_is_mixed_despite_an_index(
+    sql: str,
+) -> None:
+    result = predict(sql, _table(index=_INDEXED))
+    assert result["class"] == "C"
+    assert result["star_tree"]["predicted"] == "mixed"
+    assert any("a filtered aggregate" in why for why in result["star_tree"]["why_not"])
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT {_LARGE}{_US}",
+        "SELECT SUM(age), COUNT(*) FILTER (WHERE city = 'a')" + _US,
+        f"SELECT {_LARGE}, COUNT(*){_US} AND city LIKE 'a%'",
+        f"SELECT {_LARGE}, COUNT(*){_US} AND ts > 5",
+        # Pinot may use the tree for this, but the forecast doesn't rely on it.
+        "SELECT COUNT(*) FILTER (WHERE city <> 'a'), COUNT(*)" + _US,
+        "SELECT COUNT(*) FILTER (WHERE city = 'a'), COUNT(age)" + _US,
+        f"SELECT COUNT(*){_US} HAVING COUNT(*) > 5",
+    ],
+)
+def test_index_still_makes_class_b_if_the_query_is_not_mixed(sql: str) -> None:
+    result = predict(sql, _table(index=_INDEXED))
+    assert result["class"] == "B"
+    assert result["star_tree"]["predicted"] == "none"
+
+
+def test_each_filter_can_use_a_tree_of_its_own() -> None:
+    cities = _tree(["country", "city"], "SUM__amount")
+    ages = _tree(["country", "age"], "COUNT__*")
+    both = _table(index={**_INDEXED, "starTreeIndexConfigs": [cities, ages]})
+    total = "SUM(amount) FILTER (WHERE city = 'a')"
+    sql = f"SELECT {total}, COUNT(*) FILTER (WHERE age = 3){_US}"
+    assert predict(sql, both)["class"] == "A"
+    for tree in (cities, ages):
+        one = _table(index={**_INDEXED, "starTreeIndexConfigs": [tree]})
+        result = predict(sql, one)
+        assert (result["class"], result["star_tree"]["predicted"]) == ("C", "mixed")
+    # Aggregates with the same FILTER, or with none, are read from one tree.
+    for same in ("", " FILTER (WHERE country = 'US')"):
+        result = predict(f"SELECT SUM(amount){same}, COUNT(*){same}{_US}", both)
+        assert (result["class"], result["star_tree"]["predicted"]) == ("B", "none")
+    # The common condition has to be in the tree of every FILTER.
+    result = predict(sql + " AND city = 'a'", both)
+    assert (result["class"], result["star_tree"]["predicted"]) == ("C", "mixed")
+
+
+def _sketched(function: str, **parameters: Any) -> Table:
+    """Make a table whose tree has COUNT(*) and one sketch of age."""
+    pair = {
+        "columnName": "age",
+        "aggregationFunction": function,
+        "functionParameters": parameters,
+    }
+    tree = _tree(["city", "country"], "COUNT__*") | {"aggregationConfigs": [pair]}
+    return _table(index={**_INDEXED, "starTreeIndexConfigs": [tree]})
+
+
+_HLL, _TDIGEST = "DISTINCTCOUNTHLL", "PERCENTILETDIGEST"
+_THETA = "DISTINCTCOUNTTHETASKETCH"
+
+
+@pytest.mark.parametrize(
+    ("call", "function", "parameters", "matches"),
+    [
+        ("DISTINCTCOUNTHLL(age, 12)", _HLL, {"log2m": 12}, True),
+        ("DISTINCTCOUNTHLL(age, 12)", _HLL, {"log2m": "12"}, True),
+        ("DISTINCTCOUNTRAWHLL(age, 12)", _HLL, {"log2m": "12"}, True),
+        ("DISTINCTCOUNTHLL(age, 10)", _HLL, {"log2m": 12}, False),
+        ("DISTINCTCOUNTHLL(age, 12)", _HLL, {}, False),
+        ("DISTINCTCOUNTHLL(age, 8)", _HLL, {}, True),
+        ("DISTINCTCOUNTHLL(age)", _HLL, {}, False),
+        ("DISTINCTCOUNTHLL(age)", _HLL, {"log2m": 8}, False),
+        ("DISTINCTCOUNTHLL(age)", _HLL, {"log2m": 12}, False),
+        ("PERCENTILETDIGEST(age, 95)", _TDIGEST, {}, True),
+        ("PERCENTILETDIGEST(age, 95)", _TDIGEST, {"compressionFactor": "100"}, True),
+        ("PERCENTILETDIGEST(age, 95, 100)", _TDIGEST, {}, True),
+        ("PERCENTILETDIGEST(age, 95, 200)", _TDIGEST, {}, False),
+        ("PERCENTILETDIGEST(age, 95)", _TDIGEST, {"compressionFactor": 200}, False),
+        ("PERCENTILETDIGEST95(age)", _TDIGEST, {}, True),
+        ("PERCENTILETDIGEST95(age, 200)", _TDIGEST, {"compressionFactor": 200}, True),
+        ("PERCENTILERAWTDIGEST95(age, 200)", _TDIGEST, {}, False),
+        ("PERCENTILETDIGEST(age, 95, ABS(100))", _TDIGEST, {}, False),
+        ("DISTINCTCOUNTHLLPLUS(age)", "DISTINCTCOUNTHLLPLUS", {"p": 14}, True),
+        ("DISTINCTCOUNTHLLPLUS(age, 12)", "DISTINCTCOUNTHLLPLUS", {}, False),
+        ("DISTINCTCOUNTULL(age, 12)", "DISTINCTCOUNTULL", {}, True),
+        ("DISTINCTCOUNTULL(age, 14)", "DISTINCTCOUNTULL", {}, False),
+        ("PERCENTILEEST(age, 95)", "PERCENTILEEST", {}, True),
+        ("DISTINCTCOUNTTHETASKETCH(age)", _THETA, {}, True),
+        ("DISTINCTCOUNTTHETASKETCH(age)", _THETA, {"nominalEntries": 4096}, False),
+        ("DISTINCTCOUNTTHETASKETCH(age, 'nominalEntries=65536')", _THETA, {}, False),
+    ],
+)
+def test_filtered_sketch_needs_a_pair_with_its_parameters(
+    call: str, function: str, parameters: dict[str, Any], matches: bool
+) -> None:
+    sql = f"SELECT {call} FILTER (WHERE city = 'a'), COUNT(*){_US}"
+    result = predict(sql, _sketched(function, **parameters))
+    expected = ("B", "none") if matches else ("C", "mixed")
+    assert (result["class"], result["star_tree"]["predicted"]) == expected
+    why = " ".join(result["star_tree"]["why_not"])
+    assert (f"no {function}__age pair" in why) is not matches
+
+
+@pytest.mark.parametrize(
+    ("call", "kind"),
+    [
+        ("DISTINCTCOUNTHLL(age, 12)", "C"),
+        # The tree doesn't serve this one either, so the whole query scans.
+        ("DISTINCTCOUNTHLL(age, 10)", "B"),
+        # A broker whose default is 12 would use the tree.
+        ("DISTINCTCOUNTHLL(age)", "C"),
+    ],
+)
+def test_sketch_without_a_filter_beside_an_uncovered_one(call: str, kind: str) -> None:
+    sql = f"SELECT {call}, COUNT(*) FILTER (WHERE age > 3){_US}"
+    assert predict(sql, _sketched(_HLL, log2m=12))["class"] == kind
+
+
+@pytest.mark.parametrize(
+    "same",
+    [
+        "city = 'a'",
+        "\"city\" = 'a'",
+        "CITY = 'a'",
+        "t.\"City\" = 'a'",
+        "((city = 'a'))",
+    ],
+)
+def test_equal_filters_need_one_tree_however_they_are_written(same: str) -> None:
+    trees = [
+        _tree(["city", "country"], "SUM__amount"),
+        _tree(["city", "country"], "COUNT__*"),
+    ]
+    split = _table(index={**_INDEXED, "starTreeIndexConfigs": trees})
+    joined = _table(
+        index={
+            **_INDEXED,
+            "starTreeIndexConfigs": [_tree(["city", "country"], *_PAIRS)],
+        }
+    )
+    sql = (
+        f"SELECT SUM(amount) FILTER (WHERE city = 'a' AND country = 'US'), "
+        f"COUNT(*) FILTER (WHERE {same} AND \"country\" = 'US'){_US}"
+    )
+    result = predict(sql, split)
+    assert (result["class"], result["star_tree"]["predicted"]) == ("B", "none")
+    assert predict(sql, joined)["class"] == "A"
+    # Another value is another FILTER, which can use a tree of its own.
+    assert predict(sql.replace("'a'", "'b'", 1), split)["class"] == "A"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "kind"),
+    [
+        ("age > 3", "age > 03", "B"),
+        ("age > 3", "age > (3)", "B"),
+        ("age > 3", "age > 4", "A"),
+        ("city = '3'", "city = '03'", "A"),
+    ],
+)
+def test_filter_identity_with_literals(first: str, second: str, kind: str) -> None:
+    trees = [_tree(["city", "country", "age"], pair) for pair in _PAIRS]
+    split = _table(index={**_INDEXED, "starTreeIndexConfigs": trees})
+    sql = (
+        f"SELECT SUM(amount) FILTER (WHERE {first}), "
+        f"COUNT(*) FILTER (WHERE {second}){_US}"
+    )
+    assert predict(sql, split)["class"] == kind
+
+
+def test_one_mixed_part_makes_the_table_class_c() -> None:
+    table = _table(realtime=True, index=_INDEXED)
+    wide = _tree(["city", "country", "amount"], "SUM__amount", "COUNT__*")
+    covered = _table(index={**_INDEXED, "starTreeIndexConfigs": [wide]})
+    sql = f"SELECT {_LARGE}, COUNT(*){_US}"
+    assert predict(sql, covered)["class"] == "A"
+    bare = {**table.parts["realtime"], "star_trees": []}
+    for realtime in (covered.parts["offline"], bare):
+        parts = {"offline": table.parts["offline"], "realtime": realtime}
+        object.__setattr__(table, "parts", parts)
+        result = predict(sql, table)
+        assert (result["class"], result["star_tree"]["predicted"]) == ("C", "mixed")
+    # Parts that differ without a mixed FILTER keep their class.
+    result = predict("SELECT COUNT(*)" + _US, table)
+    assert (result["class"], result["star_tree"]["predicted"]) == ("B", "mixed")
+
+
+def test_tenant_predicate_keeps_a_mixed_query_class_c() -> None:
+    table = _table(index=_INDEXED)
+    for aggregate, kind in ((_LARGE, "C"), ("SUM(amount)", "A")):
+        sql = f"SELECT {aggregate}, COUNT(*) FROM t WHERE city = 'a'"  # noqa: S608
+        bound = bind_predicate(sql, "t", "country = 'US'")
+        assert "country" in bound
+        assert predict(bound, table)["class"] == kind
+
+
+@pytest.mark.parametrize("bounds", ["ts >= 10 AND ts < 20", "ts > 10 AND ts <= 20"])
+def test_time_range_outside_the_tree_does_not_hide_a_mixed_query(bounds: str) -> None:
+    config = {"segmentsConfig": {"timeColumnName": "ts"}, "index": _INDEXED}
+    for aggregate in (_LARGE, "COUNT(*) FILTER (WHERE ts > 15)"):
+        sql = f"SELECT {aggregate}, COUNT(*){_US} AND {bounds}"
+        result = predict(sql, _table(**config))
+        assert (result["class"], result["star_tree"]["predicted"]) == ("C", "mixed")
+
+
+def test_a_column_named_like_an_aggregate_is_only_a_column() -> None:
+    schema = {
+        **_SCHEMA,
+        "metricFieldSpecs": [{"name": "count", "dataType": "DOUBLE"}],
+    }
+    config = _config(index={**_INDEXED})
+    table = read_table("t", {"schema": schema, "offline": config})
+    assert table is not None
+    result = predict(f'SELECT SUM("count"){_US}', table)
+    assert result["class"] == "B"
+    assert result["star_tree"]["why_not"] == [
+        "offline: the star-tree has no SUM__count pair"
+    ]
 
 
 def test_upsert_and_raw_dimension_are_not_a() -> None:

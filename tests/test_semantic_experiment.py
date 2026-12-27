@@ -9,6 +9,7 @@ from typing import Any
 
 from examples.semantic_experiment import analysis, answers, plan, stub_runner
 from examples.semantic_experiment.__main__ import main
+from examples.semantic_experiment.artifacts import folder_sha
 from examples.semantic_experiment.prepare import prepare
 import pytest
 
@@ -1429,3 +1430,31 @@ def test_prepare_refuses_a_build_that_does_not_hold(tmp_path: Path, damage: str)
     assert main(["prepare", str(root), "--models", str(_models(tmp_path)),
                  "-o", str(out)]) == 2  # fmt: skip
     assert not out.exists()
+
+
+def test_prepare_pins_partner_models_and_declares_the_internal_route(tmp_path: Path):
+    root = benchmark(tmp_path, SMALL)
+    held, dev = ["p-1"], ["p-2"]
+    _write_cases(tmp_path / "partner.json", [_case(n, "partner") for n in held + dev])
+    (tmp_path / "partner_models").mkdir()
+    (tmp_path / "partner_models" / "a.yaml").write_text("id: a\n")
+    spec = {"cases_file": "partner.json", "development": dev, "held_out": held,
+            "frozen_on": "2027-02-12", "models_dir": "partner_models"}  # fmt: skip
+    (tmp_path / "split.json").write_text(json.dumps(spec))
+    out = tmp_path / "experiment.json"
+    written, _ = prepare(root, _models(tmp_path), out, partner=tmp_path / "split.json")
+    pin = written["artifacts"]["partner_models_sha256"]
+    assert pin == folder_sha(tmp_path / "partner_models")
+
+    coverage = [c["id"] for c in written["cases"] if c["kind"] == "pulse"]
+    internal = {
+        "datasets": [
+            {"id": "one", "coverage_cases": coverage[:1]},
+            {"id": "two", "coverage_cases": coverage[1:2]},
+        ]
+    }
+    (tmp_path / "internal.json").write_text(json.dumps(internal))
+    written, _ = prepare(
+        root, _models(tmp_path), out, internal_only=tmp_path / "internal.json"
+    )
+    assert plan.build(out, allow_partial=True)["decisions"] == ["internal"]

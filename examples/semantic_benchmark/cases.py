@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from functools import cache
 from typing import Any
 
-from . import data, oracle, pulse
+from . import data, ledger, oracle, pulse
 from .corpus import (
     BOTH,
     CASES,
@@ -76,7 +76,7 @@ ask(D, "def.gb_discount_rate", "What share of UK gross revenue was discounted in
 T = "trap"
 ask(T, "trap.l1_daily_net_revenue_nov", "Show net revenue for every day of November 2026.", q(["net_revenue"], span("2026-11-01", "2026-12-01", grain="day")), "L1", "no-limit")
 ask(T, "trap.l1_country_category_oct", "How many orders did each country and category pair have in October 2026? List all pairs.", q(["orders"], OCT, ["country", "category"]), "L1", "no-limit")
-ask(T, "trap.l3_top10_customers", "Who were our top 10 customers by net revenue in October and November 2026? Give customer ids; break ties by the lower id.", q(["net_revenue"], BOTH, ["customer_id"], order_by=[by("net_revenue"), by("customer_id", dimension=True)], limit=10), "L3", "top-n")
+ledger.add_case()  # trap.l3_top10_buyers, on a ledger with more than 5,000 buyers a half
 ask(T, "trap.l6_avg_rating_oct", "What was the average rating in October 2026?", q(["avg_rating"], OCT), "L6", "missing-values")
 ask(T, "trap.l6_delivery_by_channel_nov", "What was the average delivery time per channel in November 2026?", q(["avg_delivery_days"], NOV, ["channel"]), "L6", "missing-values")
 ask(T, "trap.l7_empty_group_max", "What was the largest android order shipped to Germany on November 10, 2026, and how many were there?", q(["largest_order", "orders"], span("2026-11-10", "2026-11-11"), filters=[f("channel", "android"), f("country", "DE")]), "L7", "empty")

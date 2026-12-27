@@ -17,6 +17,7 @@ from . import deadlines
 from .answers import is_total
 from .binding import Bound, BoundTime
 from .expressions import names
+from .loader import StaleModel
 from .model import (
     Dimension,
     Measure,
@@ -209,7 +210,7 @@ def match(model: Model, question: Sequence[Word], bound: Bound | None = None) ->
 
     With the facts of the table, only what can be used counts.
     """
-    usable = _usable(bound)
+    usable = _usable(model, bound)
     metrics = [item for item in model.metrics if usable("metrics", item.id)]
     dimensions = [
         item
@@ -278,7 +279,11 @@ def match(model: Model, question: Sequence[Word], bound: Bound | None = None) ->
                 filler.discard(index)
                 _note_words(found, related, question, {index})
     found.filler = filler
-    found.asked = _asked(model, question, filler)
+    found.asked = _asked(
+        (q for q in model.verified_queries if usable("verified_queries", q.id)),
+        question,
+        filler,
+    )
     if has_cause(question):
         found.causes = [
             item.id
@@ -316,11 +321,11 @@ def _note_words(
 
 
 def _asked(
-    model: Model, question: Sequence[Word], filler: set[int]
+    queries: Iterable[VerifiedQuery], question: Sequence[Word], filler: set[int]
 ) -> dict[str, set[int]]:
     """Find the verified queries that ask about the same, and the words in both."""
     asked = {}
-    for query in model.verified_queries:
+    for query in queries:
         shared = _shared(question, query.question, query.id) - filler
         said = {question[at] for at in shared}
         asks = {w for w in words(query.question) if w in said or not is_filler(w)}
@@ -393,9 +398,12 @@ def _kind_of(model: Model, metric: Metric) -> str:
     return "sum" if is_total(model, metric) or how.startswith("distinct") else how
 
 
-def _usable(bound: Bound | None) -> Callable[[str, str], bool]:
-    """Tell what can be used. Without the facts of the table, everything can."""
-    return bound.usable if bound else lambda *_: True
+def _usable(model: Model, bound: Bound | None) -> Callable[[str, str], bool]:
+    """Tell what can be used. Without the facts of the table, all but stale parts."""
+    if bound:
+        return bound.usable
+    stale = model.stale if isinstance(model, StaleModel) else frozenset()
+    return lambda part, name: f"{part}[{name}]" not in stale
 
 
 def _shared(question: Sequence[Word], *texts: str) -> set[int]:
@@ -470,7 +478,7 @@ def brief(
     model: Model, bound: Bound | None, found: Match, question: Sequence[Word]
 ) -> dict[str, Any]:
     """Describe a dataset for a question, with the metrics that match first."""
-    usable = _usable(bound)
+    usable = _usable(model, bound)
     unknown = _others(question, found.words | found.filler) if found.is_hit else []
     mentioned = found.ids("dimensions")
     dimensions = sorted(model.dimensions, key=lambda item: item.id not in mentioned)
@@ -553,7 +561,7 @@ def example(
         or _others(question, known | found.filler)
         or len(metrics) > MOST_METRICS
         or len(dimensions) > MOST_DIMENSIONS
-        or not all(_usable(bound)(*part) for part in parts)
+        or not all(_usable(model, bound)(*part) for part in parts)
         or any(_is_only_for_filters(model, bound, name) for name in dimensions)
         or (bound and any(_holds_times(bound, name) for name in dimensions))
     ):
@@ -754,7 +762,7 @@ def describe(bound: Bound, time: Mapping[str, Any] | None) -> dict[str, Any]:
             **_part_of("verified_queries", queries, _ROOM),
             "rules": [*_shown_rules(model)],
             "sql": "This table isn't open to SQL."
-            if model.policy.read_query == "refuse"
+            if model.policy.read_query == "refuse" or isinstance(model, StaleModel)
             else "",
             "limits": {
                 "max_rows": model.policy.max_rows,

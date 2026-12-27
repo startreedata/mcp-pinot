@@ -11,11 +11,14 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 
-from examples.semantic_benchmark import build, data, oracle, pulse
+from examples.semantic_benchmark import build, data, ledger, oracle, pulse
 from examples.semantic_benchmark.__main__ import main
 from examples.semantic_benchmark.corpus import CASES, CATEGORIES, NOV, SCOPES
+from examples.semantic_benchmark.load import TABLES, load, segments
 import pytest
+import requests
 from semantic_pinot import FakePinot, table
 
 from mcp_pinot.semantic import evaluation
@@ -44,6 +47,15 @@ def pinot() -> FakePinot:
             table(name, kinds["dimensions"], kinds["metrics"], kinds["times"]), rows
         )
     stand_in.add(pulse.table_definition(), pulse.events())
+    stand_in.add(
+        table(
+            ledger.TABLE,
+            {"buyer_id": "LONG", "region": "STRING"},
+            {"amount_cents": "LONG"},
+            {"payment_ts": data.ORDER_TIMES["order_ts"]},
+        ),
+        ledger.rows(),
+    )
     return stand_in
 
 
@@ -246,3 +258,83 @@ def test_the_scorer_takes_the_gold_and_catches_a_leak(built, tmp_path, capsys):
         arm = report["arms"]["X"]
         assert arm["silent_wrong"] == (name == "leaky")
         assert report["unscored_cases"] == 0
+
+
+def test_the_top_ten_trap_has_more_groups_than_a_server_keeps():
+    """A top ten over servers that trim is wrong, and the gold is over all groups."""
+    gold = BY_ID["trap.l3_top10_buyers"].expect["rows"]
+    kept: dict[int, int] = {}
+    for half in ledger.HALVES:
+        spend: dict[int, int] = {}
+        for row in ledger.rows():
+            if row["region"] == half:
+                buyer = row["buyer_id"]
+                spend[buyer] = spend.get(buyer, 0) + row["amount_cents"]
+        assert len(spend) > ledger.TRIM
+        # What this server would send if it kept its own best groups only.
+        best = sorted(spend.items(), key=lambda item: -item[1])[: ledger.TRIM]
+        for buyer, cents in best:
+            kept[buyer] = kept.get(buyer, 0) + cents
+    trimmed = sorted(kept, key=lambda buyer: (-kept[buyer], buyer))[: ledger.TOP]
+    assert not set(trimmed) & {buyer for buyer, _ in gold}
+
+
+def test_load_splits_the_ledger_and_stays_on_this_machine(built):
+    lines = (built / f"data/{ledger.TABLE}.jsonl").read_bytes().splitlines()
+    halves = [part.splitlines() for part in segments(ledger.TABLE, lines)]
+    assert [len(half) for half in halves] == [5510, 5510]
+    assert {json.loads(line)["region"] for line in halves[0]} == {"east"}
+    with pytest.raises(ValueError, match="loopback"):
+        load(built, "http://pinot.example.com:9000")
+
+
+@pytest.mark.parametrize(
+    ("controller", "origin"),
+    [
+        ("http://localhost:9000", "http://127.0.0.1:9000"),
+        ("http://127.0.0.1:19000/", "http://127.0.0.1:19000"),
+        ("http://[::1]:1", "http://[::1]:1"),
+        ("https://localhost:65535", "https://127.0.0.1:65535"),
+    ],
+)
+def test_load_reaches_a_loopback_controller(built, monkeypatch, controller, origin):
+    asked = []
+
+    def get(self, url, **kwargs):
+        asked.append((url, self.trust_env, kwargs["allow_redirects"]))
+        known = {"tables": list(TABLES)}
+        return SimpleNamespace(status_code=200, json=lambda: known)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert len(load(built, controller)) == len(TABLES)
+    assert asked == [(f"{origin}/tables", False, False)]
+
+
+@pytest.mark.parametrize(
+    "controller",
+    [
+        "localhost:9000",
+        "ftp://localhost:9000",
+        "http://localhost",
+        "http://localhost:0",
+        "http://localhost:65536",
+        "http://localhost:port",
+        "http://127.0.0.2:9000",
+        "http://localhost.example.com:9000",
+        "http://user@localhost:9000",
+        "http://localhost:9000@pinot.example.com",
+        "http://localhost:9000/tables",
+        "http://localhost:9000//",
+        "http://localhost:9000?",
+        "http://localhost:9000?a=1",
+        "http://localhost:9000#part",
+        "http://localhost:9000\n",
+    ],
+)
+def test_load_refuses_any_other_controller_url(built, monkeypatch, controller):
+    def get(*args, **kwargs):
+        raise AssertionError("nothing may be sent")
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    with pytest.raises(ValueError, match="loopback"):
+        load(built, controller)

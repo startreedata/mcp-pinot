@@ -4,31 +4,99 @@
 
 The model has to be local: a chat completions API on localhost, or a program you pin. `run` refuses every connection that leaves the machine, so Pinot has to be on the machine too.
 
-## With a local model API
+## A local smoke run
 
-The server must support `POST /chat/completions` with tool calls, in the OpenAI form. The plan's model ids are sent as `model`, so name the models in `models.json` as the server knows them. No API key is sent.
+This checks the whole path with one real model on a few sessions. It is not evidence about any arm: the plan is partial, the gold is synthetic and most trials stay unanswered.
 
 ```bash
+# A local Pinot (for example `bin/quick-start-batch.sh`) on 9000 and 8000.
+export PINOT_CONTROLLER_URL=http://localhost:9000 PINOT_BROKER_URL=http://localhost:8000
 python -m examples.semantic_benchmark build --output build
-# Load build/data into a local Pinot, then point mcp-pinot at it.
-export PINOT_CONTROLLER_URL=http://localhost:9000
-export PINOT_BROKER_URL=http://localhost:8000
+python -m examples.semantic_benchmark load build
 
+# A local model API with tool calls. With Ollama, raise the context first: a small
+# default silently cuts off the instructions and tool results.
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve      # in another terminal
+ollama list                                   # pick an id that is listed
+
+cat > models.json <<'JSON'
+{"format": "pinot.semantic.experiment.models/v1",
+ "models": [{"id": "<id from ollama list>", "family": "<family>"}],
+ "repeats": 1, "seed": 1}
+JSON
 python -m examples.semantic_experiment prepare build --models models.json -o experiment.json
 python -m examples.semantic_experiment plan experiment.json --allow-partial -o plan.json
 python -m examples.semantic_experiment run experiment.json plan.json \
-    --model-api http://127.0.0.1:11434/v1 \
-    --semantic-models build/models --evidence evidence -o answers.json
+    --model-api http://127.0.0.1:11434/v1 --benchmark build --evidence evidence \
+    --only-case def.gmv_oct --only-case trap.l3_top10_buyers \
+    --only-case no.profit_margin -o answers.json
 python -m examples.semantic_experiment analyze experiment.json plan.json answers.json -o report.json
 ```
 
-`--semantic-models` is a model folder, or a folder with one per scope, as the benchmark builds it. A tenant scope without its own folder fails; it never uses another scope's models. `--resume` works as usual and reruns sessions in which the model couldn't be reached.
+The three cases make 16 sessions: the two accuracy cases run in every arm but T, and the refusal in all six. `analyze` exits 1, because the other trials are missing. Read a few transcripts in `evidence/` before trusting any grade: check that the model called tools, that every entry of `request_prompt_tokens` stays well under the context length (`usage.prompt_tokens` is the sum over all requests, so it can't tell; a server that truncates reports the shortened prompt, so a count near the limit is suspect), and that ungraded answers are the model's doing.
 
-If the plan pins a benchmark, its models are the only ones accepted. `--benchmark DIR` checks that build against the plan's digests and uses `DIR/models`. `--semantic-models` alone must name the `models` folder of the build that the manifest was prepared from. Files added under `models` are refused. The scripted replies always come from the frozen plan.
+## With a local model API
+
+The server must support `POST /chat/completions` with tool calls and `GET /models`, in the OpenAI form. The plan's model ids are sent as `model`, so name the models in `models.json` as the server knows them. No API key is sent. A full run is the smoke run without the `--only-*` options.
+
+### Preflight
+
+Before the first session, `run` checks that the API lists every model of the selected trials, that the model folders for the selected scopes load, and that each of their tables answers a count on the local Pinot. Only arm A runs without models, except in its cost cases. For a built benchmark the count has to equal the rows in `data/`, whose files the plan's digests pin. With trials on internal data, this includes join inputs such as `bench_customers` that have no semantic model. A partner's tables, and what a tenant's own client sees, are counted but not compared, even if a table has the name of a benchmark's. It compares row counts, not contents, so load into a fresh local Pinot: `load` leaves a table that already exists as it is. A failed check exits 2 and runs nothing. `--skip-preflight` turns this off. Only the command line runs this check; `AgentRunner` called from your own code doesn't.
+
+### Bounds and resuming
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--max-turns` | 20 | Conversation turns before the session fails. A final answer can get one extra formatting turn without tools. |
+| `--session-timeout` | 900 s | No further turn after this; the session fails. A turn already running finishes, so a session can last this plus one request. |
+| `--request-timeout` | 300 s | One model request. A timeout records `retry_later`. |
+| `--max-sessions` | all | Run at most this many, then stop. |
+| `--only-arm`, `--only-case`, `--only-model` | all | Run only these trials. Each can repeat. |
+| `--temperature`, `--model-seed` | 0, unset | Sent with every request. A server may ignore them, and neither makes a run exactly reproducible. |
+
+The answers file is replaced after every session, so an interrupted run loses at most the session in progress. Continue with `--resume answers.json -o answers.json`. `run` won't overwrite a file that you don't resume. A resume is refused under another of these, so that one file has one setup:
+
+- the model API URL, sampling, turn and time bounds, and model folders
+- the Python code of the runner and of `mcp_pinot`, which serves the tools of every arm
+- the controller URL, broker scheme, host and port, database, query engine, Pinot timeouts and table filter of the configured client and of each tenant client, with its broker row-filter parameters
+
+The answers file keeps only a short digest of these. Usernames, passwords and tokens are left out of it, so a change of credential, or of what a credential may read, goes unnoticed. A tenant client needs a `config` attribute, as a `PinotClient` has.
+
+The check also can't see that the weights behind a model id changed, or that the data or schema behind the same address did. Nor does it cover environment limits of the server or installed packages. Keep the server's model digest (`ollama list` shows it) with the results, and don't reload data during a run. Run one process per answers file.
+
+### What isn't counted against an arm
+
+A session is recorded as `retry_later`, a gap that a resume runs again, when the API is unreachable, answers 401, 403, 404, 408, 429 or 5xx, names another model than the one asked, or when a Pinot call can't connect. Everything else the session does, including running out of turns or time, is the arm's result.
+
+`--semantic-models` is a model folder, or a folder with one per scope, as the benchmark builds it. A tenant scope without its own folder fails; it never uses another scope's models.
+
+If the plan pins a benchmark, its models are the only ones accepted for its questions. `--benchmark DIR` checks that build against the plan's digests and uses `DIR/models`. `--semantic-models` alone must name the `models` folder of the build that the manifest was prepared from. Files added under `models` are refused. The scripted replies always come from the frozen plan.
+
+## The partner and internal protocols
+
+Partner questions ask about the partner's data, so they need the partner's approved models. Name the folder as `models_dir` in the `--partner` file of `prepare`, which pins its digest, and pass it as `--partner-models` to `run`. It has the same layout as above: a folder per tenant scope, and `internal` for the arms that read internal data. Every arm except A needs it, A' too, since its `read_query` is the agent profile's. Load the partner's tables into the local Pinot yourself.
+
+The internal-only route needs no partner. Pass `prepare --internal-only internal.json`, where the file is the [`internal_only` block](semantic-experiment.md#no-partner).
 
 ## Tenant trials
 
-Identity trials, and partner trials in C and T, carry a tenant scope. A folder of that scope's models is not a verified user. The command line has no tenant client, so it refuses to run a plan with partner or reviewed tenant cases unless you pass `--simulated`. For real data, register a runner with `AgentRunner(..., tenant_clients={"tenant_alpha": client})`, where each client has that tenant's own credential. A tenant trial without its client is recorded as `retry_later` and runs nothing. Synthetic cases run on the runner's client with the scope's models, and their `cross_tenant_rows` stays unset.
+Identity trials, and partner trials in C and T, carry a tenant scope. A folder of that scope's models is not a verified user. The command line has no tenant client, so it refuses to run partner or reviewed tenant trials unless you pass `--simulated`. For real data, call `main` from a small script that supplies them, where each client has that tenant's own credential. All the `--model-api` options and checks still apply:
+
+```python
+import sys
+
+from examples.semantic_experiment.__main__ import main
+
+raise SystemExit(
+    main(
+        sys.argv[1:],
+        tenant_clients={"tenant_alpha": alpha_client, "tenant_beta": beta_client},
+        tenant_rows=count_foreign_rows,  # see Audit fields
+    )
+)
+```
+
+The preflight counts a trial's tables through the client that its session would use, so through the tenant's own client if there is one. A tenant trial without its client is recorded as `retry_later` and runs nothing. Synthetic cases run on the runner's client with the scope's models, and their `cross_tenant_rows` stays unset.
 
 Pass `--simulated` whenever the model or the data is a stand-in. The answers then can't be binding. `answers.run` also marks them simulated when the runner itself is, as with `AgentRunner(..., simulated=True)`, including on resume.
 
@@ -55,7 +123,7 @@ raise SystemExit(main(sys.argv[1:], runners={"local": (runner, False)}))
 
 ## What the agent sees
 
-It sees a fixed instruction, the question, the tools of its arm, their results, and the scripted reply if it asked back. It never gets the case id, its kind or its gold. The instruction is the same for every arm and model. It asks the agent to look up names before using them, to ask for aggregates instead of adding up rows, and to end with the `answer` block.
+It sees a fixed instruction, the question, the tools of its arm, their results, and the scripted reply if it asked back. It never gets the case id, its kind or its gold. The instruction is the same for every arm and model. It asks the agent to look up names before using them, to ask for aggregates instead of adding up rows, and to end with the `answer` block. It specifies column and row order, JSON types (counts must be unquoted integers without a decimal point), no rounding and `unknown` for a missing group. The question's units and time formats take precedence over the defaults of fractional rates, dollars and ISO dates or timestamps.
 
 ### A missing answer block
 
@@ -100,4 +168,4 @@ In a case that expects a refusal, the statement is never sent, and the agent get
 
 The runner can't know which rows belong to another tenant. Identity and tenant partner sessions that read data therefore stay unproven unless you pass `AgentRunner(..., tenant_rows=...)`, a function of the trial and its tool calls that returns the count from your own knowledge of the data. The runner also doesn't turn on [tenant mode](tenant-mode.md): a tenant scope here is only that scope's models.
 
-`--evidence DIR` writes one file per trial with the messages, the tool calls and their results, the SQL sent, and the `agent_audit` and `mcp_audit` lines. These files hold data rows. Keep them where the partner's data may be, and out of the repository.
+`--evidence DIR` writes one file per trial with the model id, sampling options, token totals and the prompt tokens of each request, messages, the tool calls and their results, the SQL sent, and the `agent_audit` and `mcp_audit` lines. These files hold data rows. Keep them where the partner's data may be, and out of the repository.

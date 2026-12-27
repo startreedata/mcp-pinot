@@ -99,7 +99,7 @@ from mcp_pinot.pinot_client import (
 from mcp_pinot.prompts import generate_prompt
 from mcp_pinot.semantic import request as semantic
 from mcp_pinot.semantic.cli import main as semantic_commands
-from mcp_pinot.semantic.loader import ModelError, load_models
+from mcp_pinot.semantic.loader import ModelError, StaleModel, load_models
 from mcp_pinot.semantic.results import OUTPUT_SCHEMA, Result, invalid
 from mcp_pinot.semantic.service import Service as SemanticService
 from mcp_pinot.verdict import judge_page
@@ -2562,8 +2562,8 @@ def _load_semantic_models(
 ) -> SemanticService:
     """Read the semantic models, of which at least one has to be usable.
 
-    With a lock, any drift stops the start. ``selective`` instead holds back only the
-    models whose tables drifted.
+    With a lock, any drift stops the start. ``selective`` instead holds back only
+    what depends on a change in a table.
     """
     try:
         # A client's settings can have a ~ that no shell has seen.
@@ -2753,7 +2753,13 @@ def _load_tenancy(path: str, service: SemanticService, issuer: str | None) -> An
             "Refusing to start: --agent-tenants needs HTTP with AUTH_PROVIDER=oauth "
             "(or oauth+static), because a tenant comes only from a verified token."
         )
-    models = {name: entry.model for name, entry in service.entries.items()}
+    # A tenant is never served from a table that changed since its lock, so such a
+    # dataset is as unknown here as one that is held back.
+    models = {
+        name: entry.model
+        for name, entry in service.entries.items()
+        if not isinstance(entry.model, StaleModel)
+    }
     try:
         tenancy = load_tenancy(path, models, {issuer}, pinot_client)
     except TenantError as exc:
@@ -2894,8 +2900,8 @@ def main(argv: list[str] | None = None) -> None:
         "--semantic-lock-selective",
         action="store_true",
         help=(
-            "With --semantic-lock, serve the models whose tables still match and hold "
-            "back the others, instead of stopping"
+            "With --semantic-lock, serve what doesn't depend on a changed table and "
+            "hold back the rest, instead of stopping"
         ),
     )
     parser.add_argument(

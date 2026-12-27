@@ -207,20 +207,37 @@ class Session:
         return self.current.columns
 
     def plan_cost(self, sql: str) -> Reason | None:
-        """Apply the model's cost policy to the statement that would reach Pinot."""
-        allowed = self.bound.model.policy.allowed_cost_classes
-        if deadlines.is_agent() or set(allowed) != {"A", "B", "C"}:
+        """Apply the cost policy to the statement that would reach Pinot.
+
+        A class has to be allowed by the model and, if the call has a cost scope, by
+        the caller's grant.
+        """
+        model = self.bound.model
+        dataset = model.policy.allowed_cost_classes
+        scope = deadlines.costs()
+        allowed = [it for it in dataset if scope is None or it in scope.allowed]
+        if deadlines.is_agent() or set(allowed) != deadlines.COST_CLASSES:
             table = self.bound.table
             prepare = getattr(self.source.pinot, "forecast_sql", None)
             if prepare is not None:
                 sql = prepare(sql, table.name)
             self.forecast = predict(sql, table)
             predicted = self.forecast["class"]
+            if scope is not None:
+                scope.model = f"{model.id}@{model.version}"
+                scope.predicted = predicted
             if predicted not in allowed:
+                said = f"The dataset allows {', '.join(dataset)}."
+                if len(allowed) < len(dataset):
+                    said = (
+                        f"This caller may run {', '.join(allowed)} here."
+                        if allowed
+                        else "This caller may run no class that the dataset allows."
+                    )
                 return Reason(
                     "COST_CLASS_NOT_ALLOWED",
-                    f"This query is predicted to be class {predicted}. "
-                    f"The dataset allows {', '.join(allowed)}. Narrow the request.",
+                    f"This query is predicted to be class {predicted}. {said} "
+                    "Narrow the request.",
                 )
         return None
 

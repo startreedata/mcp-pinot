@@ -9,8 +9,9 @@ Who a caller is comes only from a verified access token over HTTP, or from the l
 process on stdio. Nothing in the arguments of a call can change it. Each principal sees
 only the approved datasets that the policy grants it, in discovery as in calls, and a
 tool that it may not use looks like a tool that doesn't exist. Only whoami is open to
-every known caller, and tells one without a grant or a scope why. Every decision is
-logged without query text, rows or argument values.
+every known caller, and tells one without a grant or a scope why. A grant can also
+narrow the cost classes that a principal may run. Every decision is logged without
+query text, rows or argument values.
 
 Without ``--agent-tenants``, access is for internal callers, and a policy that
 mentions a tenant is refused at startup. With it, ``mcp_pinot.tenant`` binds verified
@@ -50,24 +51,40 @@ from mcp_pinot.agent_answers import (
     sql_answer,
     tenant_view,
 )
-from mcp_pinot.agent_audit import DEFAULT_SLOTS, RETRY_LATER, AuditFull, AuditSlots
+from mcp_pinot.agent_audit import (
+    DEFAULT_SLOTS,
+    RETRY_LATER,
+    AuditFull,
+    AuditSlots,
+    Subject,
+    describing,
+    subject,
+)
 from mcp_pinot.agent_replay import Replay, ReplayToken
 from mcp_pinot.agent_sql import MAX_CHARS, MAX_ROWS
-from mcp_pinot.config import AGENT_SEMANTIC_SCOPE, AGENT_SQL_SCOPE
+from mcp_pinot.config import AGENT_SEMANTIC_SCOPE, AGENT_SQL_SCOPE, AUDIT_LOGGER
 from mcp_pinot.observability import query_request_id
 from mcp_pinot.pinot_client import PinotClient
 from mcp_pinot.semantic import request as semantic
-from mcp_pinot.semantic.deadlines import STATEMENT_MS, TOTAL_MS, agent_budget
+from mcp_pinot.semantic.deadlines import (
+    COST_CLASSES,
+    STATEMENT_MS,
+    TOTAL_MS,
+    agent_budget,
+    cost_scope,
+)
 from mcp_pinot.semantic.findings import Findings, Reason
 from mcp_pinot.semantic.governance import within
 from mcp_pinot.semantic.loader import Loaded
 from mcp_pinot.semantic.model import SENSITIVITIES, Sensitivity
 from mcp_pinot.semantic.results import Result, build, invalid
-from mcp_pinot.semantic.service import UNREACHABLE, Service
+from mcp_pinot.semantic.service import UNREACHABLE, Entry, Service
 from mcp_pinot.semantic.source import TRANSPORT_TIMEOUTS
 from mcp_pinot.tenant import TENANT, Facts, Tenancy, tracking
 
 logger = logging.getLogger("mcp-pinot")
+# Audit records only. setup_logging keeps them at every MCP_LOG_LEVEL.
+audit_logger = logging.getLogger(AUDIT_LOGGER)
 
 WHOAMI, READ_QUERY = "whoami", "read_query"
 SEMANTIC_TOOLS = frozenset(semantic.TOOLS)
@@ -136,12 +153,14 @@ class Grant:
     ``datasets`` of None stands for every approved dataset. ``sql`` allows the SQL
     tool, which also needs the pinot:sql scope over HTTP. Columns with a tag above
     ``max_sensitivity`` look as if they weren't there. docs/column-governance.md says
-    what the owner's definitions can still compute from them.
+    what the owner's definitions can still compute from them. A query has to be of a
+    class in ``allowed_cost_classes`` as well as in one that its model allows.
     """
 
     datasets: frozenset[str] | None = None
     sql: bool = False
     max_sensitivity: Sensitivity = "internal"
+    allowed_cost_classes: frozenset[str] = COST_CLASSES
 
     def covers(self, dataset: str) -> bool:
         """Tell whether a dataset is granted."""
@@ -287,7 +306,8 @@ def _grant(value: Any, place: str, approved: Collection[str]) -> Grant | None:
     """Read one grant. Null, or a missing grant, grants nothing."""
     if value is None:
         return None
-    _only(value, {"datasets", "sql", "max_sensitivity"}, place)
+    keys = {"datasets", "sql", "max_sensitivity", "allowed_cost_classes"}
+    _only(value, keys, place)
     sql = value.get("sql", False)
     if not isinstance(sql, bool):
         raise PolicyError(f"{place}.sql: write true or false.")
@@ -296,13 +316,23 @@ def _grant(value: Any, place: str, approved: Collection[str]) -> Grant | None:
         raise PolicyError(
             f"{place}.max_sensitivity: write one of {', '.join(SENSITIVITIES)}."
         )
+    classes = value.get("allowed_cost_classes", sorted(COST_CLASSES))
+    if (
+        not isinstance(classes, list)
+        or not classes
+        or not all(isinstance(it, str) and it in COST_CLASSES for it in classes)
+    ):
+        raise PolicyError(
+            f"{place}.allowed_cost_classes: write a list of A, B or C, or leave it out."
+        )
+    costs = frozenset(classes)
     names = value.get("datasets", [])
     if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
         raise PolicyError(f"{place}.datasets: write a list of dataset ids, or ['*'].")
     if _ALL in names:
         if len(names) > 1:
             raise PolicyError(f"{place}.datasets: '*' stands alone.")
-        return Grant(None, sql, ceiling)
+        return Grant(None, sql, ceiling, costs)
     if unknown := sorted(set(names) - set(approved)):
         raise PolicyError(
             f"{place}.datasets: {', '.join(unknown)} is no approved dataset here."
@@ -313,7 +343,7 @@ def _grant(value: Any, place: str, approved: Collection[str]) -> Grant | None:
             f"{place}.sql: SQL can't be limited to datasets, so only a grant of "
             "datasets ['*'] can have it."
         )
-    return Grant(frozenset(names), sql, ceiling)
+    return Grant(frozenset(names), sql, ceiling, costs)
 
 
 # The caller of the tool that runs now, which the gate has checked.
@@ -386,7 +416,12 @@ class AgentProfile:
             grant = None
             if name:
                 # A tenant isn't internal, so it only sees what is public.
-                grant = Grant(self.tenancy.datasets(name), max_sensitivity="public")
+                tenant = self.tenancy.tenants[name]
+                grant = Grant(
+                    tenant.datasets,
+                    max_sensitivity="public",
+                    allowed_cost_classes=tenant.allowed_cost_classes,
+                )
             return Caller(principal, "token", granted, grant, name, True)
         grant = self.policy.principals.get(principal, self.policy.default)
         return Caller(principal, "token", granted, grant)
@@ -583,6 +618,9 @@ class AgentProfile:
                 "describe_dataset says up to when the data of a dataset is complete."
             ),
         }
+        grant = caller.grant
+        if grant is not None and grant.allowed_cost_classes != COST_CLASSES:
+            answer["allowed_cost_classes"] = sorted(grant.allowed_cost_classes)
         if caller.tenant is not None and self.tenancy is not None:
             answer["tenant_binding"] = {
                 "value": "redacted",
@@ -609,8 +647,18 @@ class AgentProfile:
         service = self.scoped(caller.grant, caller.principal, caller.tenant)
         replay = None
         instant = None
-        if isinstance(request, semantic.QueryRequest | semantic.VerifiedRequest):
+        entry = None
+        if isinstance(
+            request,
+            semantic.DescribeRequest
+            | semantic.LookupRequest
+            | semantic.QueryRequest
+            | semantic.VerifiedRequest,
+        ):
             entry = service._find(request.dataset, Findings())
+            if entry:
+                _describe(entry, request)
+        if isinstance(request, semantic.QueryRequest | semantic.VerifiedRequest):
             if entry:
                 binding = ""
                 if caller.tenant is not None and self.tenancy is not None:
@@ -654,6 +702,8 @@ class AgentProfile:
                 raise ToolError(_UNAVAILABLE) from None
             logger.exception("agent tool %s failed", tool)
             raise ToolError(_UNAVAILABLE) from error
+        if entry:
+            _describe_result(entry, result, instant)
         if replay:
             # Follow-ups must be callable with the agent's public input schema.
             for item in result.content.get("follow_ups", []):
@@ -690,6 +740,40 @@ class AgentProfile:
         return wrap(answer)
 
 
+def _describe(entry: Entry, request: BaseModel) -> None:
+    """Note for the audit which ids of the approved model a request names."""
+    if (about := subject()) is None:
+        return
+    model = entry.model
+    about.model = f"{model.id}@{model.version}"
+    if isinstance(request, semantic.QueryRequest):
+        about.metrics = _known_metrics(entry, request.metrics)
+    elif isinstance(request, semantic.VerifiedRequest) and (
+        query := model.verified_query.get(request.id)
+    ):
+        about.verified_query = query.id
+        if query.request:
+            about.metrics = _known_metrics(entry, query.request.metrics)
+
+
+def _describe_result(entry: Entry, result: Result, instant: str | None) -> None:
+    """Add what only the answer tells: resolved ids, the cost class and the anchor."""
+    if (about := subject()) is None:
+        return
+    content = result.content
+    if resolved := content.get("request", {}).get("metrics"):
+        about.metrics = _known_metrics(entry, resolved)
+    # A budget that refused a request calls it class D before it has SQL to forecast.
+    prediction = content.get("cost", {}).get("prediction", {})
+    about.cost_class = prediction.get("class", "")
+    about.as_of = content.get("as_of") or instant or ""
+
+
+def _known_metrics(entry: Entry, names: Collection[str]) -> tuple[str, ...]:
+    """Keep the names that are metric ids of the model. Others may hold anything."""
+    return tuple(dict.fromkeys(it for it in names if it in entry.model.metric))
+
+
 def principal_of(token: AccessToken) -> str | None:
     """Name the principal of a verified token, or return None for an odd name."""
     claims = token.claims or {}
@@ -724,40 +808,64 @@ def audit(
     *,
     tenancy: Tenancy | None = None,
     facts: Facts | None = None,
+    about: Subject | None = None,
     latency_ms: int = 0,
     result_bytes: int = 0,
 ) -> None:
     """Log a decision and its outcome, without the arguments or the rows.
 
-    For a tenant caller, the principal and the tenant are named by the keyed HMAC
-    of the tenant configuration, with its key id, and the record says what the
-    statements of the call showed: how many carried the tenant predicate, how many
+    Every record says which model, metrics and verified query of the approved models
+    were asked, the predicted cost class, the time anchor, the call's latency and the
+    size of its answer, with - for what isn't known.
+
+    With a tenant configuration, the principal and the tenant are named by its keyed
+    HMAC, with its key id. Without one, the principal is named by an unkeyed hash,
+    which anyone who can guess the name can check. A tenant's record also says what
+    the statements of the call showed: how many carried the tenant predicate, how many
     the broker confirmed under its row filter, their clientQueryIds for the broker
-    log, the docs and broker time they reported, the call's latency and the size of
-    its answer. It never holds SQL, literals, secrets, tokens or rows.
+    log, and the docs and broker time they reported. It never holds SQL, literals,
+    secrets, tokens or rows.
     """
     request_id = query_request_id() or "-"
     name = re.sub(r"[^A-Za-z0-9_.-]", "_", tool)[:64]
+    about = about or Subject()
+    what = (
+        about.model or "-",
+        ",".join(about.metrics) or "-",
+        about.verified_query or "-",
+        about.cost_class or "-",
+        about.as_of or "-",
+    )
+    said = "model=%s metrics=%s verified_query=%s cost_class=%s as_of=%s "
     if caller is None or not caller.from_tenant_issuer or tenancy is None:
-        logger.info(
+        principal, key_id = caller.audit_id if caller else "unknown", "-"
+        if caller is not None and tenancy is not None:
+            principal = tenancy.pseudonym(f"principal:{caller.principal}")
+            key_id = tenancy.audit.key_id
+        audit_logger.info(
             "agent_audit request_id=%s principal_id=%s via=%s tool=%s decision=%s "
-            "outcome=%s",
+            "outcome=%s hmac_key_id=%s " + said + "latency_ms=%d result_bytes=%d",
             request_id,
-            caller.audit_id if caller else "unknown",
+            principal,
             caller.via if caller else "-",
             name,
             decision,
             outcome,
+            key_id,
+            *what,
+            latency_ms,
+            result_bytes,
         )
         return
     facts = facts or Facts()
     tenant = (
         tenancy.pseudonym(f"tenant:{caller.tenant}") if caller.tenant else "unbound"
     )
-    logger.info(
+    audit_logger.info(
         "agent_audit request_id=%s principal_id=%s via=%s tool=%s decision=%s "
         "outcome=%s audience=tenant tenant_id=%s hmac_key_id=%s startup_proof=%s "
-        "statements=%d predicate_bound=%d rls_confirmed=%d rls_missing=%d "
+        + said
+        + "statements=%d predicate_bound=%d rls_confirmed=%d rls_missing=%d "
         "refused=%d client_query_ids=%s docs_scanned=%d broker_ms=%d latency_ms=%d "
         "result_bytes=%d",
         request_id,
@@ -769,6 +877,7 @@ def audit(
         tenant,
         tenancy.audit.key_id,
         tenancy.guard.state_for(caller.tenant),
+        *what,
         facts.statements,
         facts.predicate_bound,
         facts.rls_confirmed,
@@ -826,7 +935,7 @@ class AgentGate(Middleware):
             with slots.admitted():
                 return await self._call(context, call_next)
         except AuditFull:
-            logger.warning("agent_audit_full slots=%d", slots.slots)
+            audit_logger.warning("agent_audit_full slots=%d", slots.slots)
             raise ToolError(RETRY_LATER) from None
 
     async def _call(
@@ -846,7 +955,8 @@ class AgentGate(Middleware):
             context = context.copy(message=message)
         token = _caller.set(caller)
         outcome, size, started = "error", 0, time.monotonic()
-        with tracking() as facts:
+        classes = caller.grant.allowed_cost_classes if caller and caller.grant else ()
+        with tracking() as facts, describing() as about, cost_scope(classes) as cost:
             try:
                 try:
                     result = await call_next(context)
@@ -861,11 +971,13 @@ class AgentGate(Middleware):
                         answer = tenant_view(answer)
                     result = wrap(answer)
                 outcome = _outcome(result)
-                if caller is not None and caller.from_tenant_issuer:
-                    size = _size(result)
+                size = _size(result)
                 return result
             finally:
                 _caller.reset(token)
+                # Admission knows these also where the answer doesn't say them.
+                about.model = about.model or cost.model
+                about.cost_class = about.cost_class or cost.predicted
                 audit(
                     caller,
                     name,
@@ -873,6 +985,7 @@ class AgentGate(Middleware):
                     outcome,
                     tenancy=tenancy,
                     facts=facts,
+                    about=about,
                     latency_ms=int((time.monotonic() - started) * 1000),
                     result_bytes=size,
                 )

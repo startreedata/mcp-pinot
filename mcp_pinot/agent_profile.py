@@ -471,7 +471,7 @@ class AgentProfile:
             json.dumps([caller.audience, caller.tenant, caller.principal])
         )
 
-    def audit_rate_limited(self, caller: Caller, tool: str) -> None:
+    def audit_rate_limited(self, caller: Caller | None, tool: str) -> None:
         """Record a call that the rate limit refused, which never reaches the gate."""
         slots = self.audit_slots
         try:

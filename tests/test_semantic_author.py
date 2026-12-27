@@ -53,6 +53,34 @@ def test_a_clean_draft_loads_unapproved_and_is_never_overwritten(tmp_path, name)
     assert output.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "expected"),
+    [
+        ("draft.yaml", "x" * 1034, 2),  # Indentation takes the draft over the limit.
+        ("draft.json", "东" * 185, 0),  # Escaping the text would overstate its size.
+    ],
+)
+def test_migration_checks_the_size_of_the_file_as_written(
+    tmp_path, name, value, expected
+):
+    allowed = [f"{i}{value}" for i in range(1000)]
+    dimension = {
+        "id": "region",
+        "column": "region",
+        "value_exposure": "enumerated",
+        "values": {"kind": "enumerated", "allowed": allowed},
+    }
+    source = tmp_path / "source.json"
+    text = json.dumps(proposal(dimensions=[dimension]), ensure_ascii=False)
+    source.write_text(text, encoding="utf-8")
+    draft = tmp_path / name
+
+    code = author.main(["migrate", str(source), "--output", str(draft)])
+
+    assert code == expected
+    assert bool(load_models(draft).models) == (code == 0)
+
+
 def test_controls_without_a_place_are_kept_and_the_draft_does_not_load(tmp_path):
     controls = proposal(
         dataset={"table": "orders", "retention": "P30D"},

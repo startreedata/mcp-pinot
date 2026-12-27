@@ -195,7 +195,7 @@ class _ToolRateLimitMiddleware(Middleware):
         if profile and caller:
             principal = profile.rate_key(caller)
         if not await self._limiter_for(principal).consume():
-            if profile and caller:
+            if profile:
                 profile.audit_rate_limited(caller, context.message.name)
             raise RateLimitError("Tool invocation rate limit exceeded")
         return await call_next(context)

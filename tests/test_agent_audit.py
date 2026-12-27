@@ -270,3 +270,26 @@ async def test_governed_sql_is_attributed_too(audit_log: Any) -> None:
     assert line["tables"] == "events" and line["engine"] == "single_stage"
     assert line["sql_digests"] != "-" and line["broker_request_ids"] != "-"
     assert "secret" not in str(line).lower()
+
+
+@pytest.mark.asyncio
+async def test_unknown_caller_rate_refusal_is_recorded(
+    signed_in: Any, audit_log: Any
+) -> None:
+    served, _ = profile()
+    served.issuer = "expected"
+    signed_in(token("unknown"))
+    assert served.caller() is None
+    limit = server._ToolRateLimitMiddleware(0.001, 1, agent_profile=served)
+    mcp = build_agent_server(
+        served, middleware=[observability.AuditMiddleware(name_principal=False), limit]
+    )
+    assert (await call(mcp, "whoami", {})).is_error
+    with pytest.raises(Exception, match="rate limit"):
+        await call(mcp, "whoami", {})
+    entries = records(audit_log)
+    assert [it["decision"] for it in entries] == [
+        "deny:unknown_principal",
+        "deny:rate_limited",
+    ]
+    assert {it["principal_id"] for it in entries} == {"unknown"}

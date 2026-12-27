@@ -440,7 +440,6 @@ def migrate(source: Path, output: Path) -> int:
     """Write the draft, and report what is left to do."""
     try:
         document, notes = convert(_read(source))
-        problems = _problems(document)
     except (TypeError, KeyError, AttributeError) as error:
         raise Refused(f"{source}: unexpected shape: {error!r}") from None
     head = [
@@ -449,6 +448,8 @@ def migrate(source: Path, output: Path) -> int:
     ]
     _write(output, head, document)
     unresolved = document.get(UNRESOLVED, [])
+    # Indentation, comments and UTF-8 all count toward the loader's byte limit.
+    problems = _problems(document) if unresolved else load_models(output).lines
     for note in notes:
         print(f"note: {note}")
     for item in unresolved:
@@ -457,7 +458,8 @@ def migrate(source: Path, output: Path) -> int:
         print(f"PROBLEM {problem}")
     print(f"Wrote the draft {output}.")
     if unresolved or problems:
-        print(f"It doesn't load until these are settled and {UNRESOLVED} is gone.")
+        removal = f" and {UNRESOLVED} is gone" if unresolved else ""
+        print(f"It doesn't load until these are settled{removal}.")
         return 2
     return 0
 

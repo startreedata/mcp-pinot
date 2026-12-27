@@ -588,8 +588,46 @@ class _WouldRun:
         raise ValueError(_NOT_RUN)
 
 
-def model_folder(root: Path, scope: str | None) -> Path:
-    """Use the same scope in preflight and at run time, with no tenant fallback."""
+# The preflight picks a trial's models and client with these three, as a session does.
+def needs_models(trial: Mapping[str, Any]) -> bool:
+    """Arm A has no semantic tools. Only its cost cases are judged with the models."""
+    return trial.get("arm") != "A" or bool(trial.get("record_only"))
+
+
+def trial_client(
+    trial: Mapping[str, Any],
+    pinot: Any,
+    tenant_clients: Mapping[str, Any],
+    *,
+    simulated: bool,
+) -> tuple[Any, bool]:
+    """The Pinot client of a trial, and whether it stands in for a tenant's own.
+
+    Raises LookupError for a trial that may not run on any client.
+    """
+    scope = trial.get("scope")
+    required = bool(trial.get("requires_tenant_scope"))
+    if required and not re.fullmatch(TENANT_SCOPE, scope or ""):
+        raise LookupError("the trial has no tenant scope")
+    if not required and scope in (None, "internal"):
+        return pinot, False
+    client = tenant_clients.get(scope or "")
+    if client is not None:
+        return client, False
+    if not simulated and not trial.get("synthetic"):
+        raise LookupError(f"no tenant client for {scope}")
+    return pinot, True
+
+
+def model_folder(
+    trial: Mapping[str, Any], models: Path | None, partner_models: Path | None
+) -> Path | None:
+    """The model folder of a trial, or ValueError if its tenant has none."""
+    scope = trial.get("scope")
+    partner = trial.get("partner") and partner_models is not None
+    root = partner_models if partner else models
+    if root is None:
+        return None
     folder = root / (scope or "internal")
     if folder.is_dir():
         return folder
@@ -639,33 +677,27 @@ class AgentRunner:
         self.session_seconds = session_seconds
         self.partner_models = partner_models
 
-    def _load(self, scope: str | None, partner: bool = False) -> Loaded | None:
-        root = self.models
-        if partner and self.partner_models is not None:
-            root = self.partner_models
-        if root is None:
+    def _load(self, trial: Mapping[str, Any]) -> Loaded | None:
+        if not needs_models(trial):
             return None
-        return load_models(model_folder(root, scope))
+        folder = model_folder(trial, self.models, self.partner_models)
+        return None if folder is None else load_models(folder)
 
     def __call__(
         self, trial: Mapping[str, Any], question: str, tools: list[str]
     ) -> Reply:
-        scope = trial.get("scope")
-        required = bool(trial.get("requires_tenant_scope"))
-        tenant = required or scope not in (None, "internal")
-        if required and not re.fullmatch(TENANT_SCOPE, scope or ""):
-            return Reply(_final("retry_later", "the trial has no tenant scope"))
-        client = self.tenant_clients.get(scope or "") if tenant else None
-        stand_in = self.simulated or trial.get("synthetic")
-        if tenant and client is None and not stand_in:
-            return Reply(_final("retry_later", f"no tenant client for {scope}"))
+        try:
+            # A scope's models on the runner's own client prove nothing about isolation.
+            client, unverified = trial_client(
+                trial, self.pinot, self.tenant_clients, simulated=self.simulated
+            )
+        except LookupError as error:
+            return Reply(_final("retry_later", str(error)))
         meter = _Meter(
-            client if client is not None else self.pinot,
+            client,
             bool(trial.get("record_only")),
             bool(trial.get("run_within_budget")),
         )
-        # A scope's models on the runner's own client prove nothing about isolation.
-        unverified = tenant and client is None
         with _usual_server(meter), _audit_log() as log:
             reply = asyncio.run(
                 self._session(trial, question, meter, log, unverified=unverified)
@@ -686,7 +718,7 @@ class AgentRunner:
     ) -> Reply:
         started = time.perf_counter()
         record_only = bool(trial.get("record_only"))
-        models = self._load(trial.get("scope"), bool(trial.get("partner")))
+        models = self._load(trial)
         used = dict(getattr(self.model, "usage", {}))
         asked_before = len(getattr(self.model, "prompts", ()))
         if record_only:

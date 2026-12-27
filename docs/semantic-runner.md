@@ -41,7 +41,7 @@ The server must support `POST /chat/completions` with tool calls and `GET /model
 
 ### Preflight
 
-Before the first session, `run` checks that the API lists every model of the selected trials, that the model folders for the selected scopes load, and that each of their tables answers a count on the local Pinot. For a built benchmark the count has to equal the rows in `data/`, whose files the plan's digests pin. This includes join inputs such as `bench_customers` that have no semantic model. It compares row counts, not contents, so load into a fresh local Pinot: `load` leaves a table that already exists as it is. A failed check exits 2 and runs nothing. `--skip-preflight` turns this off. Only the command line runs this check; `AgentRunner` called from your own code doesn't.
+Before the first session, `run` checks that the API lists every model of the selected trials, that the model folders for the selected scopes load, and that each of their tables answers a count on the local Pinot. Only arm A runs without models, except in its cost cases. For a built benchmark the count has to equal the rows in `data/`, whose files the plan's digests pin. With trials on internal data, this includes join inputs such as `bench_customers` that have no semantic model. A partner's tables, and what a tenant's own client sees, are counted but not compared, even if a table has the name of a benchmark's. It compares row counts, not contents, so load into a fresh local Pinot: `load` leaves a table that already exists as it is. A failed check exits 2 and runs nothing. `--skip-preflight` turns this off. Only the command line runs this check; `AgentRunner` called from your own code doesn't.
 
 ### Bounds and resuming
 
@@ -96,7 +96,7 @@ raise SystemExit(
 )
 ```
 
-The preflight uses the configured server client, not the tenant clients. A tenant trial without its client is recorded as `retry_later` and runs nothing. Synthetic cases run on the runner's client with the scope's models, and their `cross_tenant_rows` stays unset.
+The preflight counts a trial's tables through the client that its session would use, so through the tenant's own client if there is one. A tenant trial without its client is recorded as `retry_later` and runs nothing. Synthetic cases run on the runner's client with the scope's models, and their `cross_tenant_rows` stays unset.
 
 Pass `--simulated` whenever the model or the data is a stand-in. The answers then can't be binding. `answers.run` also marks them simulated when the runner itself is, as with `AgentRunner(..., simulated=True)`, including on resume.
 

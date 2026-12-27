@@ -866,7 +866,8 @@ def test_the_reminder_does_not_start_after_the_session_ran_out_of_time(models):
     assert not model.seen
 
 
-def test_partner_questions_use_the_partners_models(models, tmp_path):
+@pytest.mark.parametrize("own", [True, False])
+def test_partner_questions_use_the_partners_models(models, tmp_path, own):
     partner = tmp_path / "partner"
     partner.mkdir()
     model = events_model()
@@ -876,7 +877,9 @@ def test_partner_questions_use_the_partners_models(models, tmp_path):
         call("describe_dataset", dataset="events"), Turn(block("refused"))
     )
 
-    runner = AgentRunner(scripted, events_pinot(), models, partner_models=partner)
+    runner = AgentRunner(
+        scripted, events_pinot(), models if own else None, partner_models=partner
+    )
     runner(trial("C", partner=True), QUESTION, [])
 
     assert "partner's own events" in scripted.seen[1][0][-1]["content"]
@@ -899,10 +902,13 @@ def test_only_arm_a_runs_partner_questions_without_their_models(arm, needed):
 
 
 class Counting:
-    def __init__(self, count: int) -> None:
+    def __init__(self, count: int, config: Any = None) -> None:
         self.count = count
+        self.config = config
+        self.asked: list[str] = []
 
     def execute_query(self, sql):
+        self.asked.append(sql.split('"')[1])
         return [{"count(*)": self.count}]
 
 
@@ -937,7 +943,7 @@ def test_preflight_accepts_tenant_only_models_and_counts_their_tables(models, tm
     (models / "events.json").rename(scope / "events.json")
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "events.jsonl").write_text("{}\n{}\n")
-    selected = [{"model": "m", "scope": "tenant_alpha"}]
+    selected = [{"model": "m", "scope": "tenant_alpha", "synthetic": True}]
 
     _preflight(Serving(), Counting(2), models, selected)
     with pytest.raises(CasesError, match="events has 1 rows"):
@@ -954,7 +960,8 @@ def test_preflight_checks_the_selected_tenant_models(
         (models / "events.json").read_bytes()
     )
     monkeypatch.setattr(LocalApiModel, "served", Serving.served)
-    monkeypatch.setattr(server, "pinot_client", Counting(1))
+    shared = Counting(1, server.pinot_config)
+    monkeypatch.setattr(server, "pinot_client", shared)
     args = Namespace(
         benchmark=None,
         semantic_models=models,
@@ -978,14 +985,93 @@ def test_preflight_checks_the_selected_tenant_models(
     if partner:
         selected.append({"model": "m", "case": "c", "arm": "B", "scope": "internal"})
     scope = "tenant_beta" if partner else "tenant_alpha"
-    tenants = _Tenants({scope: Namespace(config=server.pinot_config)}, None)
+    own = Counting(1, server.pinot_config)
+    tenants = _Tenants({scope: own}, None)
     with pytest.raises(CasesError, match=scope):
         _agent(args, plan, selected, tenants)
 
     folder = (other if partner else models) / scope
     folder.mkdir()
     (folder / "events.json").write_bytes((models / "events.json").read_bytes())
+    own.asked.clear()
+    shared.asked.clear()
     _agent(args, plan, selected, tenants)
+    assert own.asked == ["events"]
+    assert shared.asked == (["events"] if partner else [])
+
+
+@pytest.fixture
+def benchmark(models, tmp_path) -> Path:
+    """Models next to the two rows of their table and of a join input."""
+    (tmp_path / "data").mkdir()
+    for table in ("events", "bench_customers"):
+        (tmp_path / "data" / f"{table}.jsonl").write_text("{}\n{}\n")
+    return models
+
+
+def test_preflight_counts_a_tenants_view_through_its_own_client(benchmark):
+    scope = benchmark / "tenant_alpha"
+    scope.mkdir()
+    (scope / "events.json").write_bytes((benchmark / "events.json").read_bytes())
+    asked = {"model": "m", "scope": "tenant_alpha", "requires_tenant_scope": True}
+    shared, own = Counting(2), Counting(1)  # A row filter leaves one of the two rows.
+
+    _preflight(Serving(), shared, benchmark, [asked], None, {"tenant_alpha": own})
+    assert own.asked == ["events"]
+    assert not shared.asked
+
+    # Without its client the runner declines the trial, unless the data is a stand-in.
+    _preflight(Serving(), shared, benchmark, [asked])
+    assert not shared.asked
+    _preflight(Serving(), shared, benchmark, [asked], simulated=True)
+    assert shared.asked == ["events"]
+
+
+def test_preflight_does_not_compare_a_partners_table_with_the_benchmark(
+    benchmark, tmp_path
+):
+    partner = tmp_path / "partner"
+    partner.mkdir()
+    (partner / "events.json").write_bytes((benchmark / "events.json").read_bytes())
+    asked = {"model": "m", "arm": "C", "scope": "internal", "partner": True}
+    pinot = Counting(7)
+
+    _preflight(Serving(), pinot, benchmark, [asked], partner)
+    assert pinot.asked == ["events"]
+
+    # An internal trial of the same run still needs the benchmark's rows.
+    with pytest.raises(CasesError) as found:
+        _preflight(Serving(), pinot, benchmark, [{"model": "m"}, asked], partner)
+    assert "events has 7 rows" in str(found.value)
+    assert "bench_customers has 7 rows" in str(found.value)
+
+    # Arm A runs without the partner's models, and the benchmark's say nothing of it.
+    pinot.asked.clear()
+    _preflight(Serving(), pinot, benchmark, [{**asked, "arm": "A"}])
+    assert not pinot.asked
+
+
+@pytest.mark.parametrize("state", ["empty", "missing", "invalid"])
+def test_only_sessions_that_use_models_need_them(benchmark, state):
+    if state == "invalid":
+        (benchmark / "events.json").write_text("{}")
+    else:
+        (benchmark / "events.json").unlink()
+    if state == "missing":
+        benchmark.rmdir()
+    pinot = Counting(2)
+
+    for more in ({"arm": "C"}, {"arm": "A", "record_only": True}):
+        with pytest.raises(CasesError, match="models"):
+            _preflight(Serving(), pinot, benchmark, [{"model": "m", **more}])
+
+    # Arm A has no semantic tools. Its raw SQL can still join.
+    pinot.asked.clear()
+    _preflight(Serving(), pinot, benchmark, [{"model": "m", "arm": "A"}])
+    assert pinot.asked == ["bench_customers"]
+    model = Scripted(Turn(block("refused")))
+    reply = AgentRunner(model, events_pinot(), benchmark)(trial("A"), QUESTION, [])
+    assert answers.read_grade(reply.text).outcome == "refused"
 
 
 def test_a_run_checkpoints_each_session_and_resumes_in_bounded_steps(tmp_path):

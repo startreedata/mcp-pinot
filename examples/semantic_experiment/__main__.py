@@ -26,7 +26,14 @@ from mcp_pinot.semantic.evaluation import (
 
 from . import stub_runner
 from .analysis import DECISIONS, analyse, load_authoring
-from .answers import Runner, load_answers, offline, recorded_runner, run
+from .answers import (
+    Runner,
+    as_asked,
+    load_answers,
+    offline,
+    recorded_runner,
+    run,
+)
 from .artifacts import benchmark_inputs, folder_sha
 from .plan import build, check_plan, digest, load, questions, split_digest
 from .prepare import prepare
@@ -148,15 +155,19 @@ def _preflight(
     models: Path,
     trials: Sequence[Mapping],
     partner_models: Path | None = None,
+    tenant_clients: Mapping[str, Any] | None = None,
+    simulated: bool = False,
 ) -> None:
     """Fail before any session on a setup that every arm would be blamed for."""
     from examples.semantic_benchmark.load import TABLES
 
     from mcp_pinot.semantic.loader import load_models
 
-    from .agent import ModelUnavailable, model_folder
+    from .agent import ModelUnavailable, model_folder, needs_models, trial_client
 
     problems = []
+    data = models.parent / "data"
+    loaded: dict[Path, Any] = {}
     with offline():
         try:
             served = {name.removesuffix(":latest") for name in model.served()}
@@ -169,44 +180,61 @@ def _preflight(
             for name in sorted({t["model"] for t in trials})
             if name.removesuffix(":latest") not in served
         ]
-        # The benchmark includes join inputs that have no semantic model.
-        tables = {
-            name
-            for name in TABLES
-            if (models.parent / "data" / f"{name}.jsonl").is_file()
-        }
-        scopes = {
-            (
-                partner_models if t.get("partner") and partner_models else models,
-                t.get("scope") or "internal",
-            )
-            for t in trials
-        }
-        for root, scope in sorted(scopes):
+        # Each table through the client of its sessions, and whether it has to have the
+        # benchmark's rows. A partner's table doesn't, whatever its name, nor does what
+        # a tenant's own client sees.
+        checks: dict[tuple[int, str], tuple[Any, bool]] = {}
+        for trial in trials:
+            partner = bool(trial.get("partner"))
             try:
-                folder = model_folder(root, scope)
-            except ValueError as error:
-                problems.append(str(error))
-                continue
-            loaded = load_models(folder)
-            if loaded.problems or not loaded.models:
-                problems.append(f"{folder} has no models, or some that don't load")
-            tables |= {m.dataset.table for m in loaded.models.values()}
-        for table in sorted(tables):
+                pinot, _ = trial_client(
+                    trial, client, tenant_clients or {}, simulated=simulated
+                )
+            except LookupError:
+                continue  # The runner declines it, and sends nothing.
+            tables: set[str] = set()
+            if not partner and trial.get("scope") in (None, "internal"):
+                # The benchmark includes join inputs that have no semantic model.
+                tables |= {
+                    name for name in TABLES if (data / f"{name}.jsonl").is_file()
+                }
+            needed = needs_models(trial)
+            # Without the partner's models, arm A's tables aren't known.
+            if needed or not partner or partner_models is not None:
+                try:
+                    folder = model_folder(trial, models, partner_models)
+                    if folder not in loaded:
+                        loaded[folder] = load_models(folder)
+                    found = loaded[folder]
+                    tables |= {m.dataset.table for m in found.models.values()}
+                    if needed and (found.problems or not found.models):
+                        problems.append(
+                            f"{folder} has no models, or some that don't load"
+                        )
+                except ValueError as error:  # A ModelError is one too.
+                    if needed:
+                        problems.append(str(error))
+            for table in tables:
+                key = (id(pinot), table)
+                exact = not partner and pinot is client
+                checks[key] = (pinot, exact or checks.get(key, (pinot, False))[1])
+        for (_, table), (pinot, exact) in sorted(
+            checks.items(), key=lambda item: item[0][1]
+        ):
             try:
-                found = client.execute_query(f'SELECT COUNT(*) FROM "{table}"')  # noqa: S608
-                [count] = found[0].values()
+                rows = pinot.execute_query(f'SELECT COUNT(*) FROM "{table}"')  # noqa: S608
+                [count] = rows[0].values()
             except Exception as error:  # The client raises many kinds.
                 problems.append(f"can't count {table}: {type(error).__name__}")
                 continue
             # A built benchmark has the rows it expects next to its models.
-            rows = models.parent / "data" / f"{table}.jsonl"
-            if rows.is_file():
-                want = len(rows.read_bytes().splitlines())
+            expected = data / f"{table}.jsonl"
+            if exact and expected.is_file():
+                want = len(expected.read_bytes().splitlines())
                 if count != want:
                     problems.append(f"{table} has {count} rows, the benchmark {want}")
     if problems:
-        raise CasesError(problems)
+        raise CasesError(list(dict.fromkeys(problems)))
 
 
 # What says where a Pinot client reads. An allow-list, so that no credential, nor a
@@ -283,19 +311,11 @@ def _agent(
     Returns the runner and the line that attributes its answers.
     """
     # Resolve each selected trial as answers.run does, before checking its setup.
-    cases = plan["cases"]
-    trials = [
-        {
-            **t,
-            "scope": t.get("scope", cases[t["case"]].get("scope")),
-            "partner": cases[t["case"]]["kind"] == "partner",
-        }
-        for t in trials
-    ]
+    trials = [as_asked(plan, trial) for trial in trials]
     # Without a tenant's own client, the runner's can't stand in for a tenant.
     lacking = sum(
         bool(trial.get("requires_tenant_scope"))
-        and cases[trial["case"]].get("source") != "synthetic"
+        and not trial["synthetic"]
         and trial["scope"] not in tenants.clients
         for trial in trials
     )
@@ -324,7 +344,15 @@ def _agent(
     except ValueError as error:
         raise CasesError([str(error)]) from error
     if not args.skip_preflight:
-        _preflight(model, server.pinot_client, models, trials, partner_models)
+        _preflight(
+            model,
+            server.pinot_client,
+            models,
+            trials,
+            partner_models,
+            tenants.clients,
+            args.simulated,
+        )
     # What could change an answer. Resuming under another of these is refused.
     settings = [
         args.model_api,

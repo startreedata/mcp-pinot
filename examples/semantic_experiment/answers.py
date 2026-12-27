@@ -213,6 +213,25 @@ def _retry(answer: Answer) -> bool:
     )
 
 
+def as_asked(plan: Mapping[str, Any], trial: Mapping[str, Any]) -> dict[str, Any]:
+    """The trial as its runner gets it, with what its case says."""
+    case = plan["cases"][trial["case"]]
+    record_only = trial["arm"] == "A" and case.get("kind") == "cost"
+    return {
+        **trial,
+        # A trial's own scope, such as a partner's tenant, wins over its case's.
+        "scope": trial.get("scope", case.get("scope")),
+        "synthetic": case.get("source") == "synthetic",
+        "partner": case.get("kind") == "partner",
+        # Sent only if the agent asks back. Its gold never reaches a runner.
+        "clarification_reply": case.get("clarification_reply"),
+        # The baseline has no gate, so its cost cases are recorded. Those that
+        # should be answered may run what the gate and its budgets accept.
+        "record_only": record_only,
+        "run_within_budget": record_only and case.get("expect") == "rows",
+    }
+
+
 def run(
     plan: Mapping[str, Any],
     runner: Runner,
@@ -261,21 +280,7 @@ def run(
                 break
             asked_now += 1
             question = questions[trial["case"]]
-            case = plan["cases"][trial["case"]]
-            record_only = trial["arm"] == "A" and case.get("kind") == "cost"
-            asked = {
-                **trial,
-                # A trial's own scope, such as a partner's tenant, wins over its case's.
-                "scope": trial.get("scope", case.get("scope")),
-                "synthetic": case.get("source") == "synthetic",
-                "partner": case.get("kind") == "partner",
-                # Sent only if the agent asks back. Its gold never reaches a runner.
-                "clarification_reply": case.get("clarification_reply"),
-                # The baseline has no gate, so its cost cases are recorded. Those that
-                # should be answered may run what the gate and its budgets accept.
-                "record_only": record_only,
-                "run_within_budget": record_only and case.get("expect") == "rows",
-            }
+            asked = as_asked(plan, trial)
             more: dict[str, Any] = {}
             try:
                 found = runner(asked, question, TOOLS[trial["arm"]])

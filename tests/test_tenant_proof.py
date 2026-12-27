@@ -7,11 +7,11 @@ import httpx
 from pinotdb.native import decode_query_response
 import pytest
 from semantic_pinot import DAY, events_table, ms
-from test_agent_tenants import VALUES, Broker, World, config
+from test_agent_tenants import ISSUER, KEY, VALUES, Broker, World, config
 
 from mcp_pinot import tenant_proof as proof
 from mcp_pinot.config import PinotConfig
-from mcp_pinot.tenant import TenantError
+from mcp_pinot.tenant import TenantError, load_tenancy
 
 
 def test_inventory_covers_the_exact_live_route(tmp_path):
@@ -205,3 +205,19 @@ def test_the_group_column_can_be_named(tmp_path):
         world.path.write_text(json.dumps(content))
         with pytest.raises(TenantError, match=r"proof\.group_by"):
             world.tenancy()
+
+
+def test_a_model_without_a_time_column_stops_startup_with_the_reason(tmp_path):
+    world = World(tmp_path)
+    model = world.service.entries["events"].model
+    dataset = model.dataset.model_copy(update={"time": None})
+    with pytest.raises(TenantError, match=r"proof\.windows: .*model time column"):
+        load_tenancy(
+            str(world.path),
+            {"events": model.model_copy(update={"dataset": dataset})},
+            {ISSUER},
+            world.internal,
+            connect=world.connect,
+            versions=lambda: world.versions,
+            environ={"AUDIT_KEY": KEY},
+        )

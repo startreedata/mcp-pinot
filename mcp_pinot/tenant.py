@@ -1139,7 +1139,6 @@ def load_tenancy(
     tenants = _tenants(content.get("tenants"), columns)
     bindings = _bindings(content.get("bindings"), tenants, issuers)
     canaries = _canaries(content.get("proof"), tenants, columns)
-    capacity = _capacity(content["proof"].get("group_by", {}), models, columns)
     ranges = content["proof"].get("windows", {})
     _only(ranges, set(columns), "proof.windows")
     try:
@@ -1148,6 +1147,8 @@ def load_tenancy(
         }
     except ValueError as error:
         raise TenantError(f"proof.windows: {error}") from None
+    # The loaded windows have shown that each model has a time column.
+    capacity = _capacity(content["proof"].get("group_by", {}), models, columns)
     audit = _audit(content.get("audit"), environ)
     if endpoints and connect is not None and connect_route is None:
         raise TenantError("broker.endpoints: a single connect can't reach each one.")

@@ -470,9 +470,18 @@ def saved(name: str, **request) -> dict:
     }
 
 
+# An output column that only shares its name with a column of the table.
+COUNTED = written("counted_as_city", "country")
+COUNTED["sql"] = COUNTED["sql"].replace('AS "events" FROM', 'AS "city" FROM')
+COUNTED["sql"] = COUNTED["sql"].replace(
+    'ORDER BY "country"', 'ORDER BY "city" DESC, "country"'
+)
+
+
 QUERIES = [
     written("by_city", "city"),
     written("by_country", "country"),
+    COUNTED,
     saved("split_by_city", dimensions=["city"]),
     saved("total"),
 ]
@@ -549,6 +558,7 @@ def test_a_changed_column_makes_only_what_reads_it_stale(partial):
     assert not any('"city"' in query.sql for query in pinot.queries)
     assert run("total")["status"] == "complete"
     assert run("by_country")["status"] == "complete"
+    assert run("counted_as_city")["status"] == "complete"
     assert ask(metrics=["event_count", "revenue"])["status"] == "complete"
 
 

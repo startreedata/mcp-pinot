@@ -11,7 +11,12 @@ from typing import Any
 
 from examples.semantic_benchmark.build import corpus_sha
 from examples.semantic_experiment import answers
-from examples.semantic_experiment.__main__ import _models, _preflight, main
+from examples.semantic_experiment.__main__ import (
+    _models,
+    _partner_models,
+    _preflight,
+    main,
+)
 from examples.semantic_experiment.agent import (
     INSTRUCTIONS,
     JSON_REMINDER,
@@ -784,6 +789,22 @@ def test_partner_questions_use_the_partners_models(models, tmp_path):
     runner(trial("C", partner=True), QUESTION, [])
 
     assert "partner's own events" in scripted.seen[1][0][-1]["content"]
+
+
+@pytest.mark.parametrize(("arm", "needed"), [("A", False), ("A'", True)])
+def test_only_arm_a_runs_partner_questions_without_their_models(arm, needed):
+    args = Namespace(partner_models=None, benchmark=None)
+    plan = {
+        "inputs": {"artifacts": {"partner_models_sha256": "0" * 64}},
+        "cases": {"c": {"kind": "partner"}},
+    }
+    selected = [{"case": "c", "arm": arm}]  # What --only-arm leaves of a plan.
+
+    if needed:
+        with pytest.raises(CasesError, match="need --partner-models"):
+            _partner_models(args, plan, selected)
+    else:
+        assert _partner_models(args, plan, selected) is None
 
 
 class Counting:

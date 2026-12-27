@@ -127,8 +127,7 @@ def _partner_models(
     pin = plan["inputs"]["artifacts"].get("partner_models_sha256")
     cases = plan["cases"]
     needed = any(
-        cases[t["case"]]["kind"] == "partner" and t["arm"] not in {"A", "A'"}
-        for t in trials
+        cases[t["case"]]["kind"] == "partner" and t["arm"] != "A" for t in trials
     )
     if given is None:
         # The benchmark's models don't describe a partner's data.

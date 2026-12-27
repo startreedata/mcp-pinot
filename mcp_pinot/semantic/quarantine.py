@@ -14,8 +14,6 @@ from collections.abc import Callable, Iterable, Mapping
 import logging
 from pathlib import Path
 
-from sqlglot import exp
-
 from .engine import Pinot
 from .findings import Findings
 from .guard import is_table, parse
@@ -24,7 +22,7 @@ from .locks import LockError, dependency_drift
 from .model import Model, VerifiedQuery
 from .resolver import shown
 from .service import Entry, Service
-from .templates import Template, slot_of
+from .templates import Template
 from .terms import words
 
 logger = logging.getLogger("mcp-pinot.semantic")
@@ -218,12 +216,10 @@ def _depends(
     if request := query.request:
         used |= {*request.dimensions, *(item.dimension for item in request.filters)}
         return bool(used & dimensions or metrics.intersection(request.metrics))
-    # Every name in the SQL counts, also one that may only stand for an output column.
+    # The template's sources leave out a name that can only be an output column, as in
+    # the locks.
     return (
         bool(used & dimensions)
         or template is None
-        or any(
-            slot_of(column) is None and column.name.lower() in columns
-            for column in template.select.find_all(exp.Column)
-        )
+        or any(name.lower() in columns for name in template.sources)
     )

@@ -74,7 +74,7 @@ If the plan pins a benchmark, its models are the only ones accepted for its ques
 
 ## The partner and internal protocols
 
-Partner questions ask about the partner's data, so they need the partner's approved models. Name the folder as `models_dir` in the `--partner` file of `prepare`, which pins its digest, and pass it as `--partner-models` to `run`. It has the same layout as above: a folder per tenant scope, and `internal` for the arms that read internal data. Load the partner's tables into the local Pinot yourself.
+Partner questions ask about the partner's data, so they need the partner's approved models. Name the folder as `models_dir` in the `--partner` file of `prepare`, which pins its digest, and pass it as `--partner-models` to `run`. It has the same layout as above: a folder per tenant scope, and `internal` for the arms that read internal data. Every arm except A needs it, A' too, since its `read_query` is the agent profile's. Load the partner's tables into the local Pinot yourself.
 
 The internal-only route needs no partner. Pass `prepare --internal-only internal.json`, where the file is the [`internal_only` block](semantic-experiment.md#no-partner).
 

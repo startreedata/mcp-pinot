@@ -41,10 +41,22 @@ _NAME = re.compile(r"([A-Z][A-Z0-9_]*)(?:\(|\Z)")
 _START = re.compile(r"PLAN_START\(numSegmentsForThisPlan:([1-9]\d*)\)")
 _ALL_PRUNED = "ALL_SEGMENTS_PRUNED_ON_SERVER"
 _AGGREGATES = {"AGGREGATE", "AGGREGATE_FILTERED", "GROUP_BY", "GROUP_BY_FILTERED"}
-# These answer from metadata, dictionaries or an index, and never from a star-tree.
-_SHORTCUTS = {"AGGREGATE_NO_SCAN", "FAST_FILTERED_COUNT"}
 # The only filters that may hang from an operator that Pinot doesn't list.
 _UNLINKED = {"FILTER_FULL_SCAN", "FILTER_INVERTED_INDEX"}
+# Pinot 1.6.1 filters that read no star-tree. A new operator needs checking first.
+_SCAN_LEAVES = {
+    *_UNLINKED,
+    "FILTER_BITMAP",
+    "FILTER_EXPRESSION",
+    "FILTER_H3_INDEX",
+    "FILTER_JSON_INDEX",
+    "FILTER_MAP",
+    "FILTER_MATCH_ENTIRE_SEGMENT",
+    "FILTER_RANGE_INDEX",
+    "FILTER_SORTED_INDEX",
+    "FILTER_TEXT_INDEX",
+    "INCLUSION_FILTER_H3_INDEX",
+}
 
 
 @dataclass(frozen=True)
@@ -190,8 +202,14 @@ def _kind(root: _Step) -> str:
     names = [child.name for child in root.children]
     if root.name == _ALL_PRUNED and not names:
         return PRUNED
-    if root.name in _SHORTCUTS:
-        return EMPTY if names == ["FILTER_EMPTY"] else NO_SCAN
+    if root.name == "AGGREGATE_NO_SCAN":
+        return UNKNOWN if names else NO_SCAN
+    if root.name == "FAST_FILTERED_COUNT":
+        if len(names) != 1:
+            return UNKNOWN
+        if names == ["FILTER_EMPTY"] and not root.children[0].children:
+            return EMPTY
+        return NO_SCAN if _scan_filter(root.children[0]) else UNKNOWN
     if root.name not in _AGGREGATES or not names:
         return UNKNOWN
     kinds = {_subplan(child) for child in root.children}
@@ -216,8 +234,30 @@ def _subplan(step: _Step) -> str:
             return TREE
         if step.children[0].name == "FILTER_EMPTY":
             return EMPTY
-    known = all(child.name.startswith("FILTER_") for child in step.children)
-    return SCAN if known else UNKNOWN
+    return SCAN if all(_scan_filter(child) for child in step.children) else UNKNOWN
+
+
+def _scan_filter(step: _Step) -> bool:
+    """Check every link. A control must not hide a star-tree below another filter."""
+    pending = [step]
+    while pending:
+        item = pending.pop()
+        if item.name in _SCAN_LEAVES:
+            if item.children:
+                return False
+        elif item.name == "FILTER_NOT":
+            if len(item.children) != 1:
+                return False
+        elif item.name in {"FILTER_AND", "FILTER_OR"}:
+            if len(item.children) < 2:
+                return False
+        elif item.name in {"FILTER_COMBINED", "FILTER_ROW_LEVEL_SECURITY"}:
+            if len(item.children) != 2:
+                return False
+        else:
+            return False
+        pending.extend(item.children)
+    return True
 
 
 def shortfall(

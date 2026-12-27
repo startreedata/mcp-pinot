@@ -188,6 +188,44 @@ def test_only_segments_that_read_nothing_else_are_covered(
     assert explained(rows(*plans)).finding == finding
 
 
+@pytest.mark.parametrize(
+    "filters",
+    [
+        [[TREE, 6, 5], [FULL_SCAN, 7, 5]],
+        [["FILTER_AND", 6, 5], [TREE, 7, 6], [FULL_SCAN, 8, 6]],
+        [["FILTER_SOMETHING_NEW", 6, 5]],
+        [["FILTER_NOT", 6, 5], ["FILTER_SOMETHING_NEW", 7, 6]],
+        [[INVERTED, 6, 5], [TREE, 7, 6]],
+    ],
+)
+def test_unproven_filters_are_no_control(filters: list[list[Any]]) -> None:
+    plan = explained(rows((2, COVERED)))
+    control = explained([*GAP, *filters])
+    assert shortfall(plan, control, ()) == "control_unreadable"
+
+
+@pytest.mark.parametrize(
+    "operators",
+    [
+        ["AGGREGATE_NO_SCAN", TREE],
+        ["FAST_FILTERED_COUNT", TREE],
+        ["FAST_FILTERED_COUNT", "FILTER_SOMETHING_NEW"],
+        ["FAST_FILTERED_COUNT"],
+    ],
+)
+def test_shortcuts_have_to_account_for_their_filters(operators: list[str]) -> None:
+    assert explained(rows((2, operators))).finding == "unreadable"
+
+
+def test_known_controls_with_filters_still_count() -> None:
+    nested = [["FILTER_AND", 6, 5], [INVERTED, 7, 6], [FULL_SCAN, 8, 6]]
+    assert explained([*GAP, *nested]).finding == "scan"
+    fast = ["FAST_FILTERED_COUNT", "FILTER_SORTED_INDEX"]
+    assert explained(rows((2, fast))).finding == "no_scan"
+    empty = ["FAST_FILTERED_COUNT", "FILTER_EMPTY"]
+    assert explained(rows((2, empty))).finding == "nothing_read"
+
+
 def test_pruned_segments_have_to_add_up() -> None:
     assert explained(rows((2, COVERED)), queried=5, pruned=3).finding == "full"
     gone = rows((2, ["ALL_SEGMENTS_PRUNED_ON_SERVER"]), combine=False)
@@ -357,6 +395,16 @@ def test_validate_fails_and_runs_no_control_without_full_coverage(
     assert code == 1
     assert "error: metrics[revenue]: star-tree coverage isn't proven" in out
     assert "no metric has a proven star-tree" in out
+    assert not cluster.controls
+
+
+def test_an_unknown_control_filter_prevents_proof(capsys, cluster, models):
+    cluster.explain = lambda _, tree: (
+        COVERED if tree else [GROUPS, *branch("FILTER_SOMETHING_NEW")]
+    )
+    code, out = validate(capsys, cluster, models, "--star-tree", *WINDOW)
+    assert code == 1
+    assert "the plan without star-trees can't be read" in out
     assert not cluster.controls
 
 

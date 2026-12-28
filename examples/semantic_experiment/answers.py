@@ -327,6 +327,10 @@ _THEN_DATED = re.compile(
     r"(?:\s+(?!(?:and|but|with)\b)[A-Za-z]+){0,3}?\s+(?:on|for)\s+(?:the\s+)?" + _DATE,
     re.IGNORECASE,
 )
+# What may stand between a total and the name of a group after it.
+_WORD_BETWEEN = re.compile(r"\s+(?!(?:and|but|with)\b)\w+")
+_NAMING = re.compile(r"\s+(?:on|for|in|at|from)\s+")
+_THE = re.compile(r"the\s+")
 # Group names that are also words of any sentence about a total.
 _NO_NAMES = frozenset({"", "a", "all", "in", "is", "of", "the", "total", "was"})
 
@@ -377,11 +381,7 @@ def _said_of_row(text: str, row: list[Any]) -> str:
     keys = [cell for cell in row if number_of(cell) is None]
     days = [c for c in keys if isinstance(c, str) and _CELL_DATE.match(c)]
     others = [cell for cell in keys if cell not in days]
-    names = [_DATE, *(re.escape(_key_name(cell)) for cell in others)]
-    then_named = re.compile(
-        r"(?:\s+(?!(?:and|but|with)\b)\w+){0,3}?\s+(?:on|for|in|at|from)\s+"
-        rf"(?:the\s+)?(?:{'|'.join(names)})(?!\w)"
-    )
+    names = [_DATE, *(_key_name(cell) for cell in others)]
 
     def named(start: int, stop: int) -> bool:
         said = dates[prose.count(_DATE, 0, start) : prose.count(_DATE, 0, stop)]
@@ -404,8 +404,8 @@ def _said_of_row(text: str, row: list[Any]) -> str:
             dated = total.start()
         elif after := _THEN_DATED.match(prose, end):
             dated = end = after.end()
-        if not held and (after := then_named.match(prose[total.end() :].casefold())):
-            stop = total.end() + after.end()
+        if not held and (after := _named_after(prose[total.end() :].casefold(), names)):
+            stop = total.end() + after
             held = named(total.end(), stop)
             end = max(end, stop)
         if days and dated is not None:
@@ -431,9 +431,46 @@ def _names_key(cell: object, words: str, dates: list[str]) -> bool:
     name = _key_name(cell)
     if name in _DAYS:
         return any(name == said.casefold() for said in dates)
-    return name not in _NO_NAMES and bool(
-        re.search(rf"(?<!\w){re.escape(name)}(?!\w)", words)
-    )
+    if name in _NO_NAMES:
+        return False
+    at = words.find(name)
+    while at >= 0:
+        before, after = words[max(at - 1, 0) : at], words[at + len(name) :][:1]
+        if not _in_word(before) and not _in_word(after):
+            return True
+        at = words.find(name, at + 1)
+    return False
+
+
+def _in_word(char: str) -> bool:
+    """Tell whether a character, if there is one, is part of a word."""
+    return char.isalnum() or char == "_"
+
+
+def _named_after(rest: str, names: list[str]) -> int | None:
+    """Find where a name ends that follows a total, as in "825 events for Oslo".
+
+    A preposition leads up to the name, after at most three other words.
+    """
+    at = 0
+    for _ in range(4):
+        if naming := _NAMING.match(rest, at):
+            the = _THE.match(rest, naming.end())
+            for begin in [the.end(), naming.end()] if the else [naming.end()]:
+                for name in names:
+                    # A name may itself start with some of the space before it.
+                    start = begin - (len(name) - len(name.lstrip()))
+                    end = start + len(name)
+                    if (
+                        rest[:start][-1:].isspace()
+                        and rest.startswith(name, start)
+                        and not _in_word(rest[end : end + 1])
+                    ):
+                        return end
+        if not (word := _WORD_BETWEEN.match(rest, at)):
+            break
+        at = word.end()
+    return None
 
 
 def _dated(text: str) -> tuple[str, list[str]]:

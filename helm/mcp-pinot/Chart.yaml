@@ -2,8 +2,8 @@ apiVersion: v2
 name: mcp-pinot
 description: A production-grade MCP server for Apache Pinot
 type: application
-version: 6.5.0
-appVersion: "6.5.0"
+version: 6.6.0
+appVersion: "6.6.0"
 home: https://github.com/startreedata/mcp-pinot
 sources:
   - https://github.com/startreedata/mcp-pinot

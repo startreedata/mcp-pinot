@@ -542,6 +542,8 @@ class AgentProfile:
                 canonical_ids=True,
                 replays=self.service.replays,
                 usage=self.service.usage,
+                # A grant narrows what the upstream service allows, never widens it.
+                cost_classes=self.service.cost_classes & grant.allowed_cost_classes,
             )
             scoped.source.lock = source.lock
             self._scoped[key] = scoped

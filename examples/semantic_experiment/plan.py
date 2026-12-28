@@ -103,9 +103,14 @@ class Entry(_Frozen):
     # For a must-clarify case: the one scripted reply, and the gold of what follows.
     clarification_reply: str | None = Field(default=None, min_length=1, max_length=4000)
     after_expect: Expect | None = None
+    # The time that the reply asks for, if it is known. Like the gold, only analyze
+    # reads it.
+    after_time: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _second_turn(self) -> "Entry":
+        if self.after_time is not None and self.after_expect is None:
+            raise ValueError("after_time goes with after_expect")
         if (self.clarification_reply is None) != (self.after_expect is None):
             raise ValueError("clarification_reply and after_expect go together")
         if self.after_expect is not None and self.after_expect.rows is None:
@@ -258,6 +263,8 @@ def replies_digest(entries: Iterable[Entry]) -> str | None:
         entry.id: {
             "reply": entry.clarification_reply,
             "after": entry.after_expect.model_dump(mode="json"),
+            # Left out where it isn't given, as in reviews from before the field.
+            **({"time": entry.after_time} if entry.after_time is not None else {}),
         }
         for entry in entries
         if entry.after_expect is not None
@@ -273,8 +280,9 @@ def entries_digest(
     files' digests, it pins everything a reviewer approves about a session."""
     rows = sorted((e.model_dump(mode="json") for e in entries), key=lambda e: e["id"])
     for row in rows:
-        if row["dataset"] is None:  # As in reviews from before the field.
-            del row["dataset"]
+        for name in ("dataset", "after_time"):
+            if row[name] is None:  # As in reviews from before the field.
+                del row[name]
     return digest({"cases": rows, "partner_scopes": dict(partner_scopes or {})})
 
 

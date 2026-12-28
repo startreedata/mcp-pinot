@@ -130,6 +130,15 @@ def _entries(
             if isinstance(reply, str) and reply and isinstance(gold, dict):
                 entry["clarification_reply"] = reply
                 entry["after_expect"] = gold
+                asked = after.get("arguments")
+                time = asked.get("time") if isinstance(asked, dict) else None
+                if isinstance(time, str) and time.strip():
+                    try:
+                        time = json.loads(time)
+                    except (ValueError, RecursionError):
+                        found.append(f"{name}: unreadable time in after_reply")
+                if isinstance(time, dict) and time:
+                    entry["after_time"] = time
             else:
                 found.append(f"{name}: needs clarification_reply and after_reply")
         if isinstance(question, str) and question:

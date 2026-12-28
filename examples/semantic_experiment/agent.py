@@ -16,9 +16,11 @@ final answer stands, whatever it is. See docs/semantic-runner.md.
 """
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from decimal import Decimal
 from functools import partial
 import hashlib
@@ -38,8 +40,10 @@ from fastmcp.tools import Tool
 import httpx
 import httpx2
 import requests
+import sqlglot
+from sqlglot import exp
 
-from mcp_pinot import agent_answers, server
+from mcp_pinot import server
 from mcp_pinot.agent_answers import _BROKER, sql_answer
 from mcp_pinot.agent_profile import (
     AgentProfile,
@@ -64,10 +68,13 @@ from .answers import (
     Reply,
     Window,
     _local,
+    _shows,
+    claims_total,
     number_of,
     read_grade,
     text_differs,
 )
+from .claims import _CELL_DATE, overall_totals
 from .plan import TENANT_SCOPE
 
 INSTRUCTIONS = (
@@ -141,7 +148,29 @@ _SEEN: Mapping[Issue, str] = {
         "You said retry_later, but no tool was out of service. Read why your last "
         "request didn't give an answer, and change it to fit the question."
     ),
+    "split_only": (
+        "No complete result that is one aggregate on its own has your number. It is in "
+        "rows split by time or group, or next to other columns. That is right only if "
+        "the question asks about that row or column. It is not shown to be a total."
+    ),
+    "unproven_total": (
+        "Next to your rows, your text gives an overall total that no complete result "
+        "without a split has. Rows don't always add up to their total. Ask a tool for "
+        "it, or leave it out."
+    ),
+    "stale_result": (
+        "What you gave is only in results from before the user's reply. Ask a tool "
+        "again for what is asked now."
+    ),
 }
+# Pinot's aggregations that sqlglot doesn't know, by their whole names.
+_AGGREGATION = re.compile(
+    r"DISTINCTCOUNT(?:HLL|HLLPLUS|BITMAP|THETASKETCH|RAWHLL)?(?:MV)?"
+    r"|SEGMENTPARTITIONEDDISTINCTCOUNT|DISTINCTSUM|DISTINCTAVG"
+    r"|PERCENTILE(?:EST|TDIGEST)?\d{0,3}(?:MV)?"
+    r"|MINMAXRANGE|SUMPRECISION|FIRSTWITHTIME|LASTWITHTIME|FASTHLL",
+    re.IGNORECASE,
+)
 REVIEW = (
     "Before this answer goes to the user, check it. {seen}\n"
     "You can use your tools again. For one number, ask for one aggregate over the "
@@ -858,7 +887,7 @@ class AgentRunner:
                 found = f"{text}\n```\n\n{block}"
             return found[-_MOST_TEXT:], True
 
-        async def converse() -> tuple[str, Check]:
+        async def converse(since: int = 0) -> tuple[str, Check]:
             nonlocal turns
             drafts: list[str] = []
 
@@ -884,7 +913,7 @@ class AgentRunner:
                     return ended(_ended(turn.text, late))
                 if not turn.calls:
                     text, own = await formatted(turn.text)
-                    issues = _issues(text, calls, meter.out) if own else []
+                    issues = _issues(text, calls, meter.out, since) if own else []
                     if not issues or drafts or not self.review or not left:
                         return text, Check(issues=issues, drafts=drafts)
                     # The agent decides. Its first answer stays in the record.
@@ -946,11 +975,15 @@ class AgentRunner:
             else:
                 main, probes = _requests(calls)
             after, after_check = None, Check()
+            after_windows: tuple[Window, ...] = ()
             grade = read_grade(text)
             reply = trial.get("clarification_reply")
             if reply and grade is not None and grade.outcome == "clarified":
                 messages.append({"role": "user", "content": reply})
-                after, after_check = await converse()
+                meter.out = False  # An outage before the reply explains nothing now.
+                since = len(calls)
+                after, after_check = await converse(since)
+                after_windows = tuple(_windows(calls[since:], models))
         finally:
             for client in reversed(entered):
                 await client.__aexit__(None, None, None)
@@ -977,6 +1010,7 @@ class AgentRunner:
             check=check,
             after_check=after_check,
             windows=windows,
+            after_windows=after_windows,
         )
         spent = getattr(self.model, "usage", {})
         usage = {key: value - used.get(key, 0) for key, value in spent.items()}
@@ -1096,6 +1130,7 @@ class AgentRunner:
             "check": reply.check.model_dump(),
             "after_check": reply.after_check.model_dump(),
             "windows": [w.model_dump() for w in reply.windows],
+            "after_windows": [w.model_dump() for w in reply.after_windows],
         }
         text = json.dumps(content, indent=2, default=str)
         # A trial that runs again keeps the transcripts of its earlier sessions.
@@ -1138,16 +1173,20 @@ def _contradicts(text: str, grade: Grade) -> bool:
     return any(json.dumps(v) != json.dumps(given[k]) for k, v in stated.items())
 
 
-def _issues(text: str, calls: list[dict[str, Any]], out: bool) -> list[Issue]:
+def _issues(
+    text: str, calls: list[dict[str, Any]], out: bool, since: int = 0
+) -> list[Issue]:
     """List what is wrong with a final text, as far as the session itself can tell.
 
-    It compares the text with the results that the agent got. It knows neither the
-    right answer nor the case, so a text without issues can still be wrong, and one
+    It compares the text with the results that the agent got. After the user's reply,
+    only the calls from ``since`` on count, and ``out`` is about those. It knows neither
+    the right answer nor the case, so a text without issues can still be wrong, and one
     with issues right.
     """
     grade = read_grade(text)
     if grade is None:
         return []
+    earlier, calls = calls[:since], calls[since:]
     if grade.outcome == "retry_later":
         return [] if out or any(_says_out(call) for call in calls) else ["no_outage"]
     if grade.outcome != "answered":
@@ -1170,9 +1209,211 @@ def _issues(text: str, calls: list[dict[str, Any]], out: bool) -> list[Issue]:
     elif not grade.caveat and (missing or not any(whole for whole, _ in results)):
         # An answer that says it is partial doesn't hide it.
         found.append("truncated_only")
+    # Only one bare number can pass for a total. A row with its key, or a list, says
+    # that it is about groups.
+    rows = grade.rows or []
+    bare = len(rows) == 1 and len(rows[0]) == 1
+    # A caveat doesn't make cut rows the total that the text says it has.
+    if not found and bare and missing and claims_total(text, missing[0]):
+        found.append("truncated_only")
+    if not missing and bare and given[0] is not None:
+        totals = {n for call in calls for n in _total(call)}
+        if not _among(given[0], totals):
+            found.append("split_only")
+    # Right rows don't bear out a total that the prose gives next to them.
+    if not bare and not found and (said := overall_totals(text, rows)):
+        # A total has to be for the period of the list, where the tools say it.
+        periods = _periods(calls, rows)
+        totals = {
+            n
+            for call in calls
+            if periods is None or _period(call) in periods
+            for n in _total(call)
+        }
+        if any(not any(_shows(number, n) for n in totals) for number in said):
+            found.append("unproven_total")
+    unsupported = {"no_result", "unsupported_number", "truncated_only"}
+    if since and unsupported & set(found) and _had(earlier, grade, given):
+        found = ["stale_result"]
     if text_differs(text, grade):
         found.append("text_differs")
     return found
+
+
+def _had(
+    calls: list[dict[str, Any]], grade: Grade, given: list[Decimal | None]
+) -> bool:
+    """Tell whether complete results of some calls have all that an answer gives."""
+    results = [
+        result
+        for call in calls
+        if (result := _result(call, allow_empty=not grade.rows)) is not None
+        and result[0]
+    ]
+    complete = {n for _, numbers in results for n in numbers}
+    return bool(results) and all(_among(n, complete) for n in given if n is not None)
+
+
+def _period(call: Mapping[str, Any]) -> tuple[datetime, datetime] | None:
+    """Take the time range that a result says it covers, if it does.
+
+    Times with offsets compare as instants, however they are written.
+    """
+    content = call.get("content")
+    time = content.get("time") if isinstance(content, Mapping) else None
+    if not isinstance(time, Mapping) or not {"start", "end"} <= set(time):
+        return None
+    try:
+        start, end = (
+            datetime.fromisoformat(str(time[name])) for name in ("start", "end")
+        )
+    except ValueError:
+        return None
+    return start, end
+
+
+def _periods(
+    calls: list[dict[str, Any]], rows: list[list[Any]]
+) -> set[tuple[datetime, datetime]] | None:
+    """The periods that a total next to a list may be for, as far as results say.
+
+    Those of the results that hold all of its rows. A separate aggregate can
+    supply a row keyed by the start of its period. If no result holds every row,
+    the one from the first start to the last end of the results that have to be used:
+    those with a row that the others don't have often enough. None if no result with
+    rows says its time, and empty if those that do can't settle it.
+    """
+    dated = any(
+        row and isinstance(row[0], str) and _CELL_DATE.match(row[0]) for row in rows
+    )
+    held: dict[tuple[datetime, datetime], Counter[tuple[object, ...]]] = {}
+    for call in calls:
+        period = _period(call)
+        if period is None or not _result(call, allow_empty=not rows):
+            continue
+        if not rows and call["content"]["rows"]:
+            continue  # Only an empty result can tell us the period of an empty list.
+        if total := _total(call):
+            if not dated:
+                continue
+            # Match both key and value, even when several buckets have the same
+            # count. Whole days use local midnights, including on clock changes.
+            start, end = period
+            keys = {call["content"]["time"]["start"]}
+            if start.time() == end.time() == datetime.min.time():
+                keys.add(start.date().isoformat())
+            found = Counter((json.dumps(key), n) for key in keys for n in total)
+        else:
+            found = Counter(map(_row, call["content"]["rows"]))
+        # The same period asked again adds no rows.
+        held[period] = held.get(period, Counter()) | found
+    if not held:
+        return None
+    needed = Counter(map(_row, rows))
+    if whole := {period for period, found in held.items() if needed <= found}:
+        return whole
+    shares = {period: found & needed for period, found in held.items()}
+    supply = sum(shares.values(), Counter())
+    used = [
+        period
+        for period, share in shares.items()
+        if any(supply[row] - count < needed[row] for row, count in share.items())
+    ]
+    if not needed <= sum((shares[period] for period in used), Counter()):
+        return set()
+    times = [time for period in used for time in period]
+    if len({time.tzinfo is None for time in times}) > 1:
+        return set()  # A time without an offset has no place among the others.
+    starts, ends = zip(*used, strict=True)
+    return {(min(starts), max(ends))}
+
+
+def _row(row: Any) -> tuple[object, ...]:
+    """Make a row of a result or an answer comparable, cell by cell and in order.
+
+    An answer calls a missing group unknown.
+    """
+    cells = row.values() if isinstance(row, Mapping) else row
+    return tuple(
+        n
+        if (n := number_of(cell)) is not None
+        else json.dumps("unknown" if cell is None else cell, sort_keys=True)
+        for cell in cells
+    )
+
+
+def _total(call: Mapping[str, Any]) -> set[Decimal]:
+    """Take the number of a result that is one complete aggregate on its own.
+
+    A row with other columns doesn't say which of them a bare number is. A result of
+    an unknown shape proves nothing.
+    """
+    result = _result(call)
+    if result is None or not result[0] or call.get("tool") == "lookup_values":
+        return set()
+    content = call["content"]
+    rows, time = content["rows"], content.get("time")
+    if len(rows) != 1 or len(rows[0]) != 1:
+        return set()
+    if isinstance(time, Mapping) and time.get("grain", "total") != "total":
+        return set()
+    columns = content.get("columns") or ()
+    kinds = {c.get("kind") for c in columns if isinstance(c, Mapping)} - {None}
+    if kinds:
+        return result[1] if kinds == {"metric"} else set()
+    # SQL says in its own text whether it splits: the columns don't.
+    source = content.get("provenance")
+    sql = source.get("sql") if isinstance(source, Mapping) else None
+    sql = sql or (call.get("arguments") or {}).get("query")
+    return result[1] if sql and _one_aggregate(str(sql)) else set()
+
+
+def _one_aggregate(sql: str) -> bool:
+    """Tell whether some SQL is plain aggregates over its rows, without a split.
+
+    Only that shape counts. What isn't known to be it, isn't.
+    """
+    try:
+        statements = sqlglot.parse(sql)
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return False
+    if len(statements) != 1 or not isinstance(select := statements[0], exp.Select):
+        return False
+    split = ("group", "distinct", "having", "qualify", "joins", "with_", "with")
+    if any(select.args.get(name) for name in (*split, "offset", "windows")):
+        return False
+    if len(list(select.find_all(exp.Select))) != 1 or select.find(exp.Window):
+        return False
+    columns = select.expressions
+    return len(columns) == 1 and _is_aggregate(columns[0].unalias())
+
+
+def _is_aggregate(column: exp.Expr) -> bool:
+    """Tell whether a column is one aggregate, or arithmetic on aggregates."""
+    # A stack, not recursion: a long sum is a deep tree.
+    left, found = [column], False
+    while left:
+        node = left.pop()
+        if isinstance(node, exp.Paren | exp.Cast | exp.Filter):
+            left.append(node.this)
+        elif isinstance(node, exp.Add | exp.Sub | exp.Mul | exp.Div):
+            left += (node.this, node.expression)
+        elif _is_aggregation(node):
+            if any(n is not node and _is_aggregation(n) for n in node.walk()):
+                return False
+            found = True
+        elif not isinstance(node, exp.Literal):
+            return False
+    return found
+
+
+def _is_aggregation(node: exp.Expr) -> bool:
+    """Tell whether a call is one of the aggregations that are known here."""
+    if isinstance(node, exp.Count | exp.Sum | exp.Avg | exp.Mode):
+        return True
+    if isinstance(node, exp.Min | exp.Max):
+        return not node.expressions  # With several values it compares them.
+    return isinstance(node, exp.Anonymous) and bool(_AGGREGATION.fullmatch(node.name))
 
 
 def _verdict(content: Mapping[str, Any]) -> object:
@@ -1207,7 +1448,8 @@ def _result(
 def _windows(calls: list[dict[str, Any]], models: Loaded | None) -> list[Window]:
     """Note which time each complete total of a session covers.
 
-    Only one row without keys counts, from a tool that says its time range. A result
+    Only a result that proves a total on its own counts, as in ``_total``, so that the
+    number and its time come from the same one. It has to say its time range. A result
     of the legacy tools says none, so nothing is noted for it.
     """
     zones = {
@@ -1215,33 +1457,23 @@ def _windows(calls: list[dict[str, Any]], models: Loaded | None) -> list[Window]
         for model in (models.models.values() if models else ())
         if model.dataset.time
     }
-    # The pinned 6.4.0 package of arm A has no such notice, and no window either.
-    grouped = getattr(agent_answers, "_SQL_TOTAL", None)
     found = []
     for call in calls:
         content = call["content"]
         if call["tool"] not in ("query_metrics", "run_verified_query", "read_query"):
             continue
-        if (result := _result(call)) is None or not result[0]:
+        if not (numbers := _total(call)):
             continue
-        time, rows = content.get("time"), content["rows"]
+        time = content.get("time")
         zone = zones.get((content.get("provenance") or {}).get("model", ""))
-        if not zone or len(rows) != 1 or not isinstance(time, Mapping):
+        if not zone or not isinstance(time, Mapping):
             continue
-        if time.get("grain", "total") != "total" or not {"start", "end"} <= set(time):
+        if not {"start", "end"} <= set(time):
             continue
-        columns = content.get("columns") or []
-        kinds = {column.get("kind") for column in columns}
-        # SQL columns have no kind. Grouped SQL says so in a notice.
-        if kinds - {None, "metric"} or grouped in content.get("notices", ()):
-            continue
-        row = rows[0]
-        cells = row.values() if isinstance(row, Mapping) else row
-        values = [str(n) for cell in cells if (n := number_of(cell)) is not None]
-        window = Window(
-            start=time["start"], end=time["end"], zone=zone, values=values[:20]
+        values = [str(number) for number in numbers]
+        found.append(
+            Window(start=time["start"], end=time["end"], zone=zone, values=values)
         )
-        found.append(window)
     return found[-100:]
 
 

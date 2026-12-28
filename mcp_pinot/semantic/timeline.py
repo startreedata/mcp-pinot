@@ -36,6 +36,7 @@ _LENGTHS = {
     "millisecond": 1,
 }
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_UTC_NAMES = ("UTC", "Etc/UTC", "Z")
 # Years 1000 to 9999. Anything else is a marker for a missing time, not a time.
 FIRST_MS, _LAST_MS = -30_610_224_000_000, 253_402_300_799_999
 _DURATION = re.compile(
@@ -65,9 +66,17 @@ def format_duration(milliseconds: int) -> str:
     return " ".join(said) or "0 seconds"
 
 
+def same_zone(one: object, other: object) -> bool:
+    """Tell whether two names are one zone, where UTC has several names.
+
+    Other zones are only the same by name, whatever offsets they share.
+    """
+    return one == other or (one in _UTC_NAMES and other in _UTC_NAMES)
+
+
 def load_zone(name: str) -> tzinfo:
     """Look up an IANA time zone."""
-    if name in {"UTC", "Etc/UTC", "Z"}:
+    if name in _UTC_NAMES:
         return UTC
     try:
         # Pinot reads abbreviations such as EST or PST in its own way.

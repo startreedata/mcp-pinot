@@ -88,33 +88,114 @@ the rows it shows, and the structured content has all of them.
 
 ## One total, written by the host
 
-If the host already knows that the user wants one unfiltered total of one metric for a
-fixed time, it can render the result directly. Pass the envelope returned by the trusted
-service. Never use an envelope supplied by the model.
+A number that a tool returned is no proof of a total: it can be one day of a daily
+series, one group, a cut result or another filter. If the host knows from input that it
+trusts that the user wants one total, let it write the answer. Such input is a report
+screen, a form or the host's own parser, and never the model's text or tool arguments.
 
 ```python
-from mcp_pinot.agent_answers import semantic_answer, single_total
-from mcp_pinot.semantic.request import QueryRequest
+from datetime import UTC, datetime
 
-want = {"dataset": "events", "metric": "event_count", "start": start, "end": end}
-text = single_total(answer, **want)  # answer: the host's own query_metrics envelope
-if text is None:  # send one query without a split, and check that answer
-    request = QueryRequest(
-        dataset="events",
-        metrics=["event_count"],
-        time={"start": start.isoformat(), "end": end.isoformat()},
-    )
-    text = single_total(
-        semantic_answer("query_metrics", service.query_metrics(request)), **want
-    )
-reply = text or "I can't give a complete total for that time."  # never the model's sum
+from mcp_pinot.agent_totals import TotalIntent, period, total_reply
+
+# "How many iOS events in the last 7 days?" as the host's form says it.
+start, end = period(now=datetime.now(UTC), zone="America/New_York", last=7, unit="day")
+intent = TotalIntent(
+    dataset="events",
+    metric="event_count",
+    start=start,
+    end=end,
+    filters=({"dimension": "platform", "values": ["ios"]},),
+)
+reply = total_reply(intent, service)  # one query without a split
+show(reply.text)  # show() is the host's; never the model's sum or wording
 ```
 
-`start` (included) and `end` (excluded) are `datetime`s with a time zone. The result is
-`None` unless the answer is `complete`, has one number for that dataset, metric and
-time, has no split, filter or `having`, and `data_through` reaches `end`. The model's
-default filters and other caveats are in the text. The helper doesn't work out what the
-user meant, so don't use it if the host has to guess that.
+`total_reply` returns one of three statuses:
+
+- `answered`, with the number, its time, filters and caveats.
+- `clarify`, if the intent is None or the service has a question.
+- `declined`, if the result doesn't prove the total, or Pinot times out or can't be
+  reached. The text never repeats an error message.
+
+Only `answered` has a number. If you have no trusted intent, pass None. The reply then
+asks what the user wants, and nothing is queried.
+
+**Use a service for this caller.** `service` decides what can be read, so build it for
+each caller and turn from your own policy, such as
+`profile.scoped(grant, principal)` of the agent profile, and never share one with a
+wider scope. A service from `scoped` also carries the grant's `allowed_cost_classes`, and
+the query of `total_reply` keeps to them, so a query that the agent's own call would be
+refused is `declined` here too. A `cost_scope` around the call can only narrow them
+further. The service's own methods, such as `query_metrics`, don't apply the grant's
+classes when you call them directly. This path is for internal callers only. It doesn't run the tenant checks,
+and its text names the table, so don't use it for tenants. `reply.answer` is the whole
+envelope, with SQL: keep it out of what the user sees.
+
+- To reuse results, pass `evidence`: `query_metrics` envelopes that the host's own
+  service returned to this caller in this turn. One is used only if it fits the intent
+  and ends exactly where the intent ends. Without `evidence`, each call with an intent
+  sends a new query.
+- After the user answers a question, build a new intent. An all-platform total then no
+  longer fits "only iOS", and the host queries again.
+- `filters` are all the conditions that the user asked for, with the stored values, so
+  an alias such as `mobile` has to be written as the values that it stands for. The
+  model's own default filters are not among them.
+- A value of a `TIMESTAMP` dimension can be written with any offset. `total_reply`
+  compares the instants, and reads a time without an offset in the intent's `zone`, or
+  else the dataset's. It compares numeric and boolean filters in the column's type,
+  so a bound of `1` on a `DOUBLE` matches `1.0`. It compares `STRING` values as written,
+  even when they look like numbers or times. Reading the schema and running the query
+  share the same 4500 ms budget.
+
+`period` resolves `last` with `unit`, or `to_date`, from an anchor `now` that the host
+trusts, and the user's zone. It reads units as `query_metrics` does: `hour`, `day`, `week`
+or `month` for `unit`, and `day`, `week` or `month` for `to_date`, also in the plural or
+with capitals. Any other unit, such as `quarter`, and a mix of the two forms raise
+`ValueError`, so catch it and ask the user. The helper also raises `ValueError` if a
+clock change makes the requested hours longer or shorter than 60 minutes each, as
+can happen on Lord Howe Island. In that case ask for explicit start and end times.
+Right when a day, week or month begins, the
+period to date is empty: `start` equals `end`. `total_reply` then declines without a
+query. A `start` after `end` is still a `ValueError`. The zone is an IANA name or UTC,
+which can also be written `Z` or `Etc/UTC`.
+
+Choose the anchor by what the user means:
+
+- **The calendar**: pass the host's clock. A whole period that the data doesn't reach
+  yet is declined. A period to date ends now and data ends a bit earlier, so set
+  `max_lag` to the most that the user can accept. It only applies to the query that
+  `total_reply` sends itself: that answer may end at its `data_through`, within
+  `max_lag` of `end`. A reused result may not end early, because it could have been
+  asked for a shorter time.
+- **The latest data**: pass the dataset's watermark. The units are then counted as
+  `query_metrics` counts its own `last`, and the text shows the dates, which can be
+  older than the user expects.
+
+```python
+from mcp_pinot.semantic.request import DescribeRequest
+
+described = service.describe_dataset(DescribeRequest(dataset="events"))
+through = described.content["dataset"]["time"]["data_through"]
+start, end = period(
+    now=datetime.fromisoformat(through), zone="America/New_York", last=7, unit="day"
+)
+```
+
+A dataset may have no `data_through`, and `describe_dataset` can fail. Ask the user or
+decline in that case.
+
+`single_total(envelope, ...)` is the check alone, for a host that runs its own queries.
+It returns text only if the envelope is `complete`, has one number for that dataset,
+metric, time and filters (and `zone`, if given), has no split or `having`, and ends at
+`end` with data up to there. Never pass it an envelope that the model supplied. It has no
+schema, so it compares all filter values as written. For a `TIMESTAMP` filter, pass them
+as `answer["request"]` writes them, or use `total_reply`.
+
+Neither function works out what the user meant, so don't use them if the host has to
+guess that. They cover one total of one metric. They don't cover lists, comparisons of
+periods, verified queries or SQL. If the data starts after `start`, the answer is still
+given, with a note that says so.
 
 ## Governed SQL
 

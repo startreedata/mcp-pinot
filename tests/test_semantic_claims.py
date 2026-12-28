@@ -380,6 +380,27 @@ def test_a_row_with_its_key_is_held_to_its_number(prose, differs):
     assert answers.text_differs(said, answers.read_grade(said)) is differs
 
 
+@pytest.mark.parametrize("key", ["Oslo", "New York", "Friday", None])
+@pytest.mark.parametrize(
+    ("prose", "differs"),
+    [
+        ("The total for {} was 825.", True),
+        ("The total for {} was 109.", False),
+        ("The total was 825 for {}.", True),
+        ("There were 825 in total for {}.", True),
+        ("The total was 109 for {}, total overall was 825.", False),
+        ("Compared with a total of 825 overall, the total for {} was 825.", True),
+        ("The total for {} was 109, while the weekly total was 825.", False),
+        ("The weekly total was 825.", False),
+        ("The weekly total was 109.", False),
+    ],
+)
+def test_a_named_total_is_held_to_the_row_of_its_key(key, prose, differs):
+    said = prose.format("UNKNOWN" if key is None else key)
+    said = f"{said}\n{block('answered', rows=[[key, 109]])}"
+    assert answers.text_differs(said, answers.read_grade(said)) is differs
+
+
 # A length of time, a year, and an amount.
 
 

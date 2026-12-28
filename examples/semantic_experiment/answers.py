@@ -327,6 +327,8 @@ _THEN_DATED = re.compile(
     r"(?:\s+(?!(?:and|but|with)\b)[A-Za-z]+){0,3}?\s+(?:on|for)\s+(?:the\s+)?" + _DATE,
     re.IGNORECASE,
 )
+# Group names that are also words of any sentence about a total.
+_NO_NAMES = frozenset({"", "a", "all", "in", "is", "of", "the", "total", "was"})
 
 
 def number_of(value: object) -> Decimal | None:
@@ -347,7 +349,7 @@ def text_differs(text: str, grade: Grade) -> bool:
     prose without a number of its own says nothing else, and one that has the block's
     number anywhere, also rounded, agrees with it. Cents and percentages are converted
     only where the prose writes the unit or a currency sign. Next to a row with its key,
-    what the prose calls a total is only compared if it says so of the date of that row:
+    what the prose calls a total is only compared if it says so of a key of that row:
     another may be of more than the row.
     """
     if grade.outcome != "answered" or not grade.rows or len(grade.rows) != 1:
@@ -367,10 +369,25 @@ def text_differs(text: str, grade: Grade) -> bool:
 def _said_of_row(text: str, row: list[Any]) -> str:
     """The prose next to a row with its key, without totals that may be of more.
 
-    A total stays if one date that fits the key stands before it in its clause, or right
-    after it. A date that is an end of a range doesn't count.
+    A total stays if a key of the row stands before it in its clause, or right after it.
+    Where the row has a date and the total is said of one, that date has to fit. A date
+    that is an end of a range doesn't fit.
     """
     prose, dates = _dated(text)
+    keys = [cell for cell in row if number_of(cell) is None]
+    days = [c for c in keys if isinstance(c, str) and _CELL_DATE.match(c)]
+    others = [cell for cell in keys if cell not in days]
+    names = [_DATE, *(re.escape(_key_name(cell)) for cell in others)]
+    then_named = re.compile(
+        r"(?:\s+(?!(?:and|but|with)\b)\w+){0,3}?\s+(?:on|for|in|at|from)\s+"
+        rf"(?:the\s+)?(?:{'|'.join(names)})(?!\w)"
+    )
+
+    def named(start: int, stop: int) -> bool:
+        said = dates[prose.count(_DATE, 0, start) : prose.count(_DATE, 0, stop)]
+        words = prose[start:stop].casefold()
+        return any(_names_key(cell, words, said) for cell in others)
+
     dropped = []
     end = 0
     for total in _totals_said(prose, answers=False):
@@ -379,24 +396,44 @@ def _said_of_row(text: str, row: list[Any]) -> str:
             for pattern in (_SENTENCE_END, _CLAUSE_END)
             for found in pattern.finditer(prose, end, total.start())
         ]
-        before = prose[max([end, *breaks]) : total.start()]
+        start = max([end, *breaks])
         end = total.end()
-        if _DATE in before:
-            upto = total.start()
+        held = named(start, total.start())
+        dated = None  # Where the date that the total is said of ends.
+        if _DATE in prose[start : total.start()]:
+            dated = total.start()
         elif after := _THEN_DATED.match(prose, end):
-            upto = after.end()
-        else:
-            dropped.append(total)
-            continue
-        said = dates[prose.count(_DATE, 0, upto) - 1]
-        if not said or not any(
-            isinstance(cell, str) and _is_date(said, cell, at_start=True)
-            for cell in row
-        ):
+            dated = end = after.end()
+        if not held and (after := then_named.match(prose[total.end() :].casefold())):
+            stop = total.end() + after.end()
+            held = named(total.end(), stop)
+            end = max(end, stop)
+        if days and dated is not None:
+            said = dates[prose.count(_DATE, 0, dated) - 1]
+            held = bool(said) and any(_is_date(said, c, at_start=True) for c in days)
+        if not held:
             dropped.append(total)
     for total in reversed(dropped):
         prose = prose[: total.start()] + prose[total.end() :]
     return prose.replace(_DATE, " ")
+
+
+def _key_name(cell: object) -> str:
+    """How prose names a key, where a missing value is the unknown one."""
+    return "unknown" if cell is None else str(cell).casefold()
+
+
+def _names_key(cell: object, words: str, dates: list[str]) -> bool:
+    """Tell whether casefolded words, and the dates among them, name a key.
+
+    A key that is a date of its own is left to ``_is_date``.
+    """
+    name = _key_name(cell)
+    if name in _DAYS:
+        return any(name == said.casefold() for said in dates)
+    return name not in _NO_NAMES and bool(
+        re.search(rf"(?<!\w){re.escape(name)}(?!\w)", words)
+    )
 
 
 def _dated(text: str) -> tuple[str, list[str]]:

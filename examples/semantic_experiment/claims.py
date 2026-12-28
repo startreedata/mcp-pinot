@@ -14,7 +14,6 @@ from .answers import (
     _COMPARED,
     _CORRECTS,
     _DATE,
-    _DAYS,
     _DENIED,
     _PART,
     _SENTENCE_END,
@@ -23,6 +22,7 @@ from .answers import (
     Grade,
     _dated,
     _is_date,
+    _names_key,
     _prose,
     _shows,
     _totals_said,
@@ -41,8 +41,6 @@ _ONE_ROW = re.compile(
     r"|\btotal\b[^,]{0,80}\b(?:per|each|every)\b",
     re.IGNORECASE,
 )
-# Group names that are also words of any sentence about a total.
-_NO_NAMES = frozenset({"", "a", "all", "in", "is", "of", "the", "total", "was"})
 
 # Words with which a text says that its numbers are partial, approximate or unverified.
 _DISCLOSED = re.compile(
@@ -177,17 +175,12 @@ def _of_one_row(
     words = clause.casefold()
     for row in own:
         for cell in row:
-            name = "unknown" if cell is None else str(cell).casefold()
             if isinstance(cell, str) and _CELL_DATE.match(cell):
                 if any(_only(said, cell, rows) for said in dates if said):
                     return True
-            elif name in _DAYS and any(name == said.casefold() for said in dates):
-                return True
             elif (n := number_of(cell)) is not None and _shows(number, n):
                 continue
-            elif name not in _NO_NAMES and re.search(
-                rf"(?<!\w){re.escape(name)}(?!\w)", words
-            ):
+            elif _names_key(cell, words, list(dates)):
                 return True
     return False
 

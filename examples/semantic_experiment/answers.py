@@ -281,6 +281,15 @@ _PART = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_END = re.compile(r"(?<=[.?!])\s+|\n+")
+# Words before a total that say it is only there to compare, or of a smaller scope.
+_COMPARED = re.compile(
+    r"\b(?:(?:for|by|in) comparison|compared|yesterday|partial|daily|hourly|highest"
+    r"|lowest|busiest|peak"
+    r"|(?:first|second|third|previous|prior|next)\s+(?:day|week|month|quarter|year)"
+    rf"|last\s+(?:day|hour)|first\s+{PERIOD})\b",
+    re.IGNORECASE,
+)
+_CORRECTS = re.compile(r"\b(?:correction|corrected|actually)\b", re.IGNORECASE)
 _SCALES = {"thousand": 3, "k": 3, "million": 6, "m": 6, "billion": 9, "b": 9}
 
 
@@ -298,10 +307,10 @@ def text_differs(text: str, grade: Grade) -> bool:
     """Tell whether the prose of an answer gives another number than its block.
 
     Only an answer of one number is compared. Dates and times don't count. Prose that
-    names a total or the answer is held to the last one that it names. Other prose
-    without a number of its own says nothing else, and one that has the block's number
-    anywhere, also rounded, agrees with it. Cents and percentages are converted only
-    where the prose writes the unit or a currency sign.
+    names a total or the answer is held to every one that ``_claimed`` keeps. Other
+    prose without a number of its own says nothing else, and one that has the block's
+    number anywhere, also rounded, agrees with it. Cents and percentages are converted
+    only where the prose writes the unit or a currency sign.
     """
     if grade.outcome != "answered" or not grade.rows or len(grade.rows) != 1:
         return False
@@ -309,11 +318,31 @@ def text_differs(text: str, grade: Grade) -> bool:
     if len(numbers) != 1:
         return False
     prose = _prose(text)
-    if totals := _totals_said(prose):
-        return not _shows(totals[-1], numbers[0])
+    if totals := _claimed(prose):
+        return not all(_shows(total, numbers[0]) for total in totals)
     if any(_shows(found, numbers[0]) for found in _SHOWN.finditer(prose)):
         return False
     return _SHOWN.search(_HOW_MUCH.sub(" ", prose)) is not None
+
+
+def _claimed(prose: str) -> list[re.Match[str]]:
+    """The totals that the block of an answer has to agree with.
+
+    Totals that are there to compare, or of a smaller scope, only count if the prose
+    names no other. A correction drops those of its kind that came before it.
+    """
+    own: list[re.Match[str]] = []
+    compared: list[re.Match[str]] = []
+    end = 0
+    for total in _totals_said(prose):
+        before = prose[end : total.start()]
+        end = total.end()
+        scoped = _COMPARED.search(_SENTENCE_END.split(before)[-1])
+        kind = compared if scoped else own
+        if _CORRECTS.search(before):
+            kind.clear()
+        kind.append(total)
+    return own or compared
 
 
 def _prose(text: str) -> str:

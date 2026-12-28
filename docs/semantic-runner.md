@@ -137,12 +137,14 @@ The runner compares each final answer with the results that the session got from
 | `split_only` | the answer is one bare number that results have, but no complete result that is one aggregate on its own: one row with one column and no split |
 | `unproven_total` | the answer is a list or a row with keys, and its prose gives an overall total that no complete result without a split has |
 | `stale_result` | after the scripted reply, the answer is backed only by results from before the reply |
-| `text_differs` | for an answer of one number, the prose gives another number than the block. Prose that names a total or the answer is held to the last one that it names |
+| `text_differs` | for an answer of one number, the prose gives another number than the block. Prose that names a total or the answer is held to them, as described below |
 | `no_outage` | `retry_later`, although no tool or model was out of service. `DATA_NOT_READY` is not an outage |
 
 If there is one, the agent is asked once to check its answer. The message says what was seen, and never what is right. The tools stay open, and the agent can get a complete result, refuse, or give the same answer again. Its next final answer counts, whatever it is. Nothing is rewritten or replaced, and a wrong answer that it repeats is still a silent error. The words are the same in every arm. The answer to a scripted reply is checked in the same way. The question uses up one of `--max-turns`; in the last turn there is none.
 
 The answers file keeps the record: `check` (and `after_check` for the second answer) has the `issues` that the final text still has, and the questioned texts as `drafts`. So the results describe an agent whose host asks once. An MCP server can't do that, and most hosts don't. Count the sessions with `drafts` before you compare them with production. `AgentRunner(..., review=False)` only records the issues and asks nothing. Use one setting for a whole study. The command line always asks.
+
+Where the prose of a one-number answer names several totals, `text_differs` sets aside those that the words before them, in the same sentence, mark as a comparison or a smaller scope, such as "for comparison", "yesterday's" or "the first day's". All the others have to agree with the block, so "The overall total is 109. The weekly total is 825." is left for a person. A total after "correction", "corrected" or "actually" replaces the earlier ones, as in "The total was 109. Correction, the total is 825." If every total is marked, as in an answer about yesterday alone, they are the ones compared. These are plain English wordings only.
 
 An answer without issues can still be wrong. The runner has no trusted intent, so it can't guarantee that the number is for the metric, period or filters that the question asked for. A complete result for something else can have the same number. A host that knows the intent can use [`total_reply`](agent-answers.md#one-total-written-by-the-host) instead.
 

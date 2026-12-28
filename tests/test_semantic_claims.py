@@ -287,6 +287,34 @@ def test_only_a_few_stated_totals_are_looked_at():
     assert [number["number"] for number in found] == [str(n) for n in range(1490, 1500)]
 
 
+# An overall total and one that is only there to compare.
+
+
+@pytest.mark.parametrize(
+    ("prose", "differs"),
+    [
+        ("The total is 825. The first day's total was 109.", False),
+        ("The total is 825, and yesterday's total was 109.", False),
+        ("The overall total is 825. For comparison, yesterday's total was 109.", False),
+        ("Yesterday's total was 109. The overall total was 825.", False),
+        ("The overall total is 109. For comparison, yesterday's total was 825.", True),
+        ("The total for the 7 days was 109. The first day's total was 825.", True),
+        ("The overall total was 109. The weekly total was 825.", True),
+        ("The overall total was 825. The weekly total was 109.", True),
+        ("The total was 109. Correction, the total is 825.", False),
+        ("The total was 109.\nCorrection.\nThe total is 825.", False),
+        ("The total was 109. Correction, the total for 7 days is 825.", False),
+        ("The total was 825. Correction, the total is 109.", True),
+        ("I first read 109, but the total is 825.", False),
+        ("Yesterday's total was 825.", False),
+        ("Yesterday's total was 109.", True),
+    ],
+)
+def test_a_comparison_does_not_replace_the_overall_total(prose, differs):
+    said = f"{prose}\n{block('answered', rows=[[825]])}"
+    assert answers.text_differs(said, answers.read_grade(said)) is differs
+
+
 # A length of time, a year, and an amount.
 
 

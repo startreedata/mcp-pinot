@@ -1384,16 +1384,16 @@ wheels = [
 
 [[package]]
 name = "pinotdb"
-version = "10.0.1"
+version = "10.0.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ciso8601" },
     { name = "httpx2" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d1/a2/c070018ac580ad74fc3aa12a2b2e5bd192c82619fec91fb1b17daec6c829/pinotdb-10.0.1.tar.gz", hash = "sha256:9495ae635688fa519101df63470bacf392d3a6787b856eb8e9652366d6987d7c", size = 34787, upload-time = "2026-12-18T10:09:06.832Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ad/52/1828dbe177ada773fb13b9f5e2d39fb710f786a177a6279ba7d5ead8c79e/pinotdb-10.0.3.tar.gz", hash = "sha256:156ecd419501612e59812381d69bf594099aa6bce65605368be7e04a50d385df", size = 35191, upload-time = "2026-12-19T01:32:45.858Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8c/75/a4d21103f9aaceec03260ad81d729d7fae49f30630f77cbb69cc78aa4dac/pinotdb-10.0.1-py3-none-any.whl", hash = "sha256:c55f64a7b579e268516658cd7eda6cf111cef044f28fe0c5b7e00794ee6bf1d6", size = 29303, upload-time = "2026-12-18T10:09:07.544Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/9a/d6ad97c035011b8a3baaf07105c481048bbade7d12fb3d8397b57c69c6c4/pinotdb-10.0.3-py3-none-any.whl", hash = "sha256:4c2a0c382a6bd2aa41b4fbeafd0137cb96a5a559f5e4d0f83b0debebc4ef6366", size = 29662, upload-time = "2026-12-19T01:32:46.713Z" },
 ]
 
 [[package]]

@@ -19,7 +19,7 @@ from test_semantic_answer_checks import (
     mark,
     run,
 )
-from test_semantic_runner import Scripted, block, call, models  # noqa: F401
+from test_semantic_runner import block, call, models  # noqa: F401
 
 from mcp_pinot.agent_answers import single_total
 from mcp_pinot.agent_profile import AgentProfile, Grant, Policy

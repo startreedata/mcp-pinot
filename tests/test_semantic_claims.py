@@ -401,6 +401,55 @@ def test_a_named_total_is_held_to_the_row_of_its_key(key, prose, differs):
     assert answers.text_differs(said, answers.read_grade(said)) is differs
 
 
+@pytest.mark.parametrize("key", ["Oslo", "New York", "Friday", "2026-10-30"])
+@pytest.mark.parametrize(
+    ("prose", "differs", "overall"),
+    [
+        # A correction that names nothing new keeps the scope of what it corrects.
+        ("For {}, the total was 825, actually the total was 109.", False, []),
+        ("For {}, the total was 825. Correction, the total was 109.", False, []),
+        ("For {}, the total was 825. Correction: 109.", False, []),
+        ("The total for {} was 825 events. Actually, the total was 109.", False, []),
+        ("For {}, the total was 109, actually the total was 825.", True, ["825"]),
+        ("For {}, the total was 109. Correction, the total was 825.", True, ["825"]),
+        # One that switches the scope leaves the other total as it was.
+        (
+            "For {}, the total was 825. Correction, the weekly total was 825.",
+            True,
+            ["825", "825"],
+        ),
+        (
+            "For {}, the total was 109. Correction, the weekly total was 825.",
+            False,
+            ["825"],
+        ),
+        (
+            "For {}, the total was 109. Correction, the total was 825 across all.",
+            False,
+            ["825"],
+        ),
+        (
+            "The weekly total was 825. Correction, the total for {} was 109.",
+            False,
+            ["825"],
+        ),
+        (
+            "The weekly total was 999. Correction, the total was 825. "
+            "For {}, the total was 109.",
+            False,
+            ["825"],
+        ),
+    ],
+)
+def test_a_correction_keeps_the_scope_of_its_total(key, prose, differs, overall):
+    named = "October 30" if key == "2026-10-30" else key
+    prose, rows = prose.format(named), [[key, 109]]
+    said = f"{prose}\n{block('answered', rows=rows)}"
+    assert answers.text_differs(said, answers.read_grade(said)) is differs
+    found = claims.overall_totals(prose, rows)
+    assert sorted({n["number"] for n in found}) == sorted(set(overall))
+
+
 # A length of time, a year, and an amount.
 
 

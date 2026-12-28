@@ -24,6 +24,7 @@ from .answers import (
     _is_date,
     _names_key,
     _prose,
+    _row_totals,
     _shows,
     _totals_said,
     number_of,
@@ -101,14 +102,23 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
     highest, isn't one. Neither are a part, a question, a percentage, or a number of
     rows, groups or units of time that the text names as such. As in ``_claimed``, a
     correction drops the totals of its kind that came before it, unless it is about
-    one row.
+    one row. Next to a list of one row, ``_row_totals`` says which totals are of that
+    row, and a correction of one of those drops only its like.
     """
-    # Keyed by whether a total is only there to compare, and by its words.
-    found: dict[tuple[bool, str], re.Match[str]] = {}
+    # Keyed by whether a total is only there to compare, whether it is said of the
+    # only row, and by its words.
+    found: dict[tuple[bool, bool, str], re.Match[str]] = {}
     prose, dates = _dated(text)
+    of_row = set()
+    if len(rows) == 1:
+        totals = _row_totals(prose, dates, list(rows[0]))
+        of_row = {total.start("number") for total, held in totals if held}
     corrects = False
+    at = 0
     for sentence in _SENTENCE_END.split(prose):
         for clause in _CLAUSE_END.split(sentence):
+            at = prose.index(clause, at)
+            offset, at = at, at + len(clause)
             count = clause.count(_DATE)
             named, dates = dates[:count], dates[count:]
             partial = _PART.search(_DENIED.sub(" ", clause))
@@ -121,14 +131,23 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
                 corrects = corrects or bool(_CORRECTS.search(before))
                 if _counts_rows(clause, number):
                     continue
-                if _of_one_row(clause, number, named, rows):
-                    corrects = False
-                    continue
+                scoped = offset + number.start("number") in of_row
                 compared = bool(_COMPARED.search(before))
+                # The number of the row, said of the row, is no overall total.
+                own = _of_one_row(clause, number, named, rows) or (
+                    scoped
+                    and any(
+                        (n := number_of(c)) is not None and _shows(number, n)
+                        for c in rows[0]
+                    )
+                )
                 if corrects:
-                    found = {k: v for k, v in found.items() if k[0] != compared}
+                    dropped = (compared, scoped or own)
+                    found = {k: v for k, v in found.items() if k[:2] != dropped}
                     corrects = False
-                found[compared, number[0]] = number
+                if own:
+                    continue
+                found[compared, scoped, number[0]] = number
                 if len(found) > _MOST_CLAIMS:
                     del found[next(iter(found))]
             corrects = corrects or bool(_CORRECTS.search(clause[end:]))

@@ -301,6 +301,14 @@ _COMPARED = re.compile(
     re.IGNORECASE,
 )
 _CORRECTS = re.compile(r"\b(?:correction|corrected|actually)\b", re.IGNORECASE)
+# All that may stand before and after a corrected total that names nothing new: a
+# plural, such as "events", and before it also the words of the correction itself.
+_SAME_SUBJECT = re.compile(
+    r"(?:\s*[a-z]+s\b)?(?:[\s,.;:!\u2013\u2014-]|\b(?:correction|corrected|correct"
+    r"|actually|the|total|is|was)\b)*",
+    re.IGNORECASE,
+)
+_NOTHING_MORE = re.compile(r"(?:\s+[a-z]+s)?\s*(?=[.!,;]|$)", re.IGNORECASE)
 _SCALES = {"thousand": 3, "k": 3, "million": 6, "m": 6, "billion": 9, "b": 9}
 # The mark that takes the place of a date, and what says how dates relate.
 _DATE = "\ue000"
@@ -371,13 +379,24 @@ def text_differs(text: str, grade: Grade) -> bool:
 
 
 def _said_of_row(text: str, row: list[Any]) -> str:
-    """The prose next to a row with its key, without totals that may be of more.
-
-    A total stays if a key of the row stands before it in its clause, or right after it.
-    Where the row has a date and the total is said of one, that date has to fit. A date
-    that is an end of a range doesn't fit.
-    """
+    """The prose next to a row with its key, without totals that may be of more."""
     prose, dates = _dated(text)
+    for total, held in reversed(_row_totals(prose, dates, row)):
+        if not held:
+            prose = prose[: total.start()] + prose[total.end() :]
+    return prose.replace(_DATE, " ")
+
+
+def _row_totals(
+    prose: str, dates: list[str], row: list[Any]
+) -> list[tuple[re.Match[str], bool]]:
+    """Each total in dated prose, and whether it is said of this row.
+
+    It is if a key of the row stands before it in its clause, or right after it. Where
+    the row has a date and the total is said of one, that date has to fit. A date that
+    is an end of a range doesn't fit. A correction that names nothing new is said of
+    what the total before it was said of.
+    """
     keys = [cell for cell in row if number_of(cell) is None]
     days = [c for c in keys if isinstance(c, str) and _CELL_DATE.match(c)]
     others = [cell for cell in keys if cell not in days]
@@ -388,9 +407,16 @@ def _said_of_row(text: str, row: list[Any]) -> str:
         words = prose[start:stop].casefold()
         return any(_names_key(cell, words, said) for cell in others)
 
-    dropped = []
+    totals: list[tuple[re.Match[str], bool]] = []
     end = 0
     for total in _totals_said(prose, answers=False):
+        before = prose[end : total.start()]
+        same = bool(
+            totals
+            and _CORRECTS.search(before)
+            and _SAME_SUBJECT.fullmatch(before)
+            and _NOTHING_MORE.match(prose, total.end())
+        )
         breaks = [
             found.end()
             for pattern in (_SENTENCE_END, _CLAUSE_END)
@@ -411,11 +437,8 @@ def _said_of_row(text: str, row: list[Any]) -> str:
         if days and dated is not None:
             said = dates[prose.count(_DATE, 0, dated) - 1]
             held = bool(said) and any(_is_date(said, c, at_start=True) for c in days)
-        if not held:
-            dropped.append(total)
-    for total in reversed(dropped):
-        prose = prose[: total.start()] + prose[total.end() :]
-    return prose.replace(_DATE, " ")
+        totals.append((total, totals[-1][1] if same else held))
+    return totals
 
 
 def _key_name(cell: object) -> str:

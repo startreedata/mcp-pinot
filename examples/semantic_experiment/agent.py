@@ -1315,7 +1315,9 @@ def _periods(
     needed = Counter(map(_row, rows))
     for results in (listed, held):
         if whole := {period for period, found in results.items() if needed <= found}:
-            return whole
+            # Identical lists can come from different periods. An aggregate
+            # for just one of them cannot tell us which list was used.
+            return whole if len(whole) == 1 else set()
     shares = {period: found & needed for period, found in held.items()}
     supply = sum(shares.values(), Counter())
     used = [

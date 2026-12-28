@@ -15,6 +15,7 @@ from .answers import (
     _CORRECTS,
     _DATE,
     _DENIED,
+    _ONE_ROW,
     _PART,
     _SENTENCE_END,
     _SHOWN,
@@ -32,17 +33,6 @@ from .answers import (
 
 # How many stated totals of one text are looked at, from its end.
 _MOST_CLAIMS = 10
-# Words that say that a total is the one of a single row.
-_ONE_ROW = re.compile(
-    # "The last week" is what the list covers, and "the last day" one row of it.
-    rf"\b(?:first|last)\b(?!\s*(?:{PERIOD}|(?:week|month|year)\b))"
-    r"|\b(?:second|third|highest|lowest|largest|smallest|biggest|busiest|quietest|peak"
-    r"|top|best|worst|leading|subtotal)\b"
-    r"|\b(?:hourly|daily)\s+(?:\w{1,30}\s+){0,2}total\b"
-    r"|\btotal\b[^,]{0,80}\b(?:per|each|every)\b",
-    re.IGNORECASE,
-)
-
 # Words with which a text says that its numbers are partial, approximate or unverified.
 _DISCLOSED = re.compile(
     r"\b(?:partial\w*|truncated|incomplete|unverified|approximat\w+|approx|roughly"
@@ -109,10 +99,8 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
     # only row, and by its words.
     found: dict[tuple[bool, bool, str], re.Match[str]] = {}
     prose, dates = _dated(text)
-    of_row = set()
-    if len(rows) == 1:
-        totals = _row_totals(prose, dates, list(rows[0]))
-        of_row = {total.start("number") for total, held in totals if held}
+    keyed = len(rows) == 1 and any(number_of(c) is None for c in rows[0])
+    scopes = _row_totals(prose, dates, list(rows[0])) if keyed else {}
     corrects = False
     at = 0
     for sentence in _SENTENCE_END.split(prose):
@@ -131,16 +119,17 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
                 corrects = corrects or bool(_CORRECTS.search(before))
                 if _counts_rows(clause, number):
                     continue
-                scoped = offset + number.start("number") in of_row
-                compared = bool(_COMPARED.search(before))
-                # The number of the row, said of the row, is no overall total.
-                own = _of_one_row(clause, number, named, rows) or (
-                    scoped
-                    and any(
+                scoped = scopes.get(offset + number.start("number")) == "row"
+                compared = not scoped and bool(_COMPARED.search(before))
+                # For one keyed row use the same scope as text_differs. A
+                # different number later in this clause can name the same key.
+                if keyed:
+                    own = scoped and any(
                         (n := number_of(c)) is not None and _shows(number, n)
                         for c in rows[0]
                     )
-                )
+                else:
+                    own = _of_one_row(clause, number, named, rows)
                 if corrects:
                     dropped = (compared, scoped or own)
                     found = {k: v for k, v in found.items() if k[:2] != dropped}
@@ -191,7 +180,6 @@ def _of_one_row(
         return True  # Several totals side by side, and no key.
     if _ONE_ROW.search(clause):
         return True
-    words = clause.casefold()
     for row in own:
         for cell in row:
             if isinstance(cell, str) and _CELL_DATE.match(cell):
@@ -199,7 +187,7 @@ def _of_one_row(
                     return True
             elif (n := number_of(cell)) is not None and _shows(number, n):
                 continue
-            elif _names_key(cell, words, list(dates)):
+            elif _names_key(cell, clause, list(dates)):
                 return True
     return False
 

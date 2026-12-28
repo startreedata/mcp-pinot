@@ -310,6 +310,18 @@ _SAME_SUBJECT = re.compile(
 )
 _NOTHING_MORE = re.compile(r"(?:\s+[a-z]+s)?\s*(?=[.!,;]|$)", re.IGNORECASE)
 _SCALES = {"thousand": 3, "k": 3, "million": 6, "m": 6, "billion": 9, "b": 9}
+# Words that say that a total is the one of a single row.
+_ONE_ROW = re.compile(
+    # "The last week" is what the list covers, and "the last day" one row of it.
+    rf"\b(?:first|last)\b(?!\s*(?:{PERIOD}|(?:week|month|year)\b))"
+    r"|\b(?:second|third|highest|lowest|largest|smallest|biggest|busiest|quietest|peak"
+    r"|top|best|worst|leading|subtotal)\b"
+    r"|\b(?:hourly|daily)\s+(?:\w{1,30}\s+){0,2}total\b"
+    r"|\btotal for (?:the|that|this) (?:day|hour)\b"
+    r"|\btotal\b[^,]{0,80}\b(?:per|each|every)\b",
+    re.IGNORECASE,
+)
+
 # The mark that takes the place of a date, and what says how dates relate.
 _DATE = "\ue000"
 _CLAUSE_END = re.compile(
@@ -321,7 +333,8 @@ _CONNECTS = re.compile(
     re.IGNORECASE,
 )
 _BOUNDS = re.compile(
-    r"\b(?:since|from|to|until|till|through|after|before|starting|ending)\s*(?:on\s*)?$",
+    r"\b(?:since|from|to|until|till|through|after|before|"
+    r"starting|beginning|ending|week of)\s*(?:on\s*)?$",
     re.IGNORECASE,
 )
 _MONTH_SPAN = re.compile(r"\b(?:to|through|until|and)\b|[-\u2013]")
@@ -332,13 +345,25 @@ _MONTH_NAMES = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "
 _CELL_DATE = re.compile(r"(\d{4})-(\d{2})(?:-(\d{2}))?(?:$|[T ])")
 # A date right after a total, as in "825 events on October 30".
 _THEN_DATED = re.compile(
-    r"(?:\s+(?!(?:and|but|with)\b)[A-Za-z]+){0,3}?\s+(?:on|for)\s+(?:the\s+)?" + _DATE,
+    r"(?:\s+(?!(?:and|but|with)\b)[A-Za-z]+){0,3}?\s+(?:on|for|that)\s+(?:the\s+)?"
+    + _DATE,
     re.IGNORECASE,
 )
 # What may stand between a total and the name of a group after it.
 _WORD_BETWEEN = re.compile(r"\s+(?!(?:and|but|with)\b)\w+")
 _NAMING = re.compile(r"\s+(?:on|for|in|at|from)\s+")
 _THE = re.compile(r"the\s+")
+_QUOTE = re.compile(r"""['"\u2018\u201c]""")
+_LABEL = re.compile(r"""\b(?:for|in|on|at|from)\s+['"\u2018\u201c]?""", re.I)
+_THEN_DAY = re.compile(
+    r"\s+(?:[a-z]+\s+)?(?:on|for) (?:that|the|this) (?:day|hour)\b", re.I
+)
+# An explicitly named, different group cannot borrow the aggregate either.
+# Limit this fallback to a quoted label or a proper name after "for".
+_GROUP = r"""(?i:for)\s+(?:['"\u2018\u201c]|[A-Z][a-z]+\b)"""
+_FOR_GROUP = re.compile(r"\b" + _GROUP)
+_THEN_GROUP = re.compile(r"\s+(?:[a-z]+\s+)?" + _GROUP)
+type _Scope = Literal["row", "overall", "other"]
 # Group names that are also words of any sentence about a total.
 _NO_NAMES = frozenset({"", "a", "all", "in", "is", "of", "the", "total", "was"})
 
@@ -361,53 +386,59 @@ def text_differs(text: str, grade: Grade) -> bool:
     prose without a number of its own says nothing else, and one that has the block's
     number anywhere, also rounded, agrees with it. Cents and percentages are converted
     only where the prose writes the unit or a currency sign. Next to a row with its key,
-    what the prose calls a total is only compared if it says so of a key of that row:
-    another may be of more than the row.
+    row totals must agree with the row. An explicit claim about a different key
+    needs a grader. A wider total is checked separately against its own aggregate.
     """
     if grade.outcome != "answered" or not grade.rows or len(grade.rows) != 1:
         return False
     numbers = [n for cell in grade.rows[0] if (n := number_of(cell)) is not None]
     if len(numbers) != 1:
         return False
-    keyed = len(grade.rows[0]) > 1
-    prose = _said_of_row(text, grade.rows[0]) if keyed else _prose(text)
-    if totals := _claimed(prose):
-        return not all(_shows(total, numbers[0]) for total in totals)
-    if any(_shows(found, numbers[0]) for found in _SHOWN.finditer(prose)):
-        return False
-    return _SHOWN.search(_HOW_MUCH.sub(" ", prose)) is not None
+    scopes: dict[int, _Scope] = {}
+    if len(grade.rows[0]) > 1:
+        prose, dates = _dated(text)
+        scopes = _row_totals(prose, dates, grade.rows[0])
+    else:
+        prose = _prose(text)
+    if totals := _claimed(prose, scopes):
+        return any(
+            scopes.get(total.start("number")) == "other"
+            or not _shows(total, numbers[0])
+            for total in totals
+        )
+    # An overall total is checked against a separate aggregate. Keep the
+    # remaining numbers in the prose for the usual plain-number comparison.
+    differs = False
+    for found in _SHOWN.finditer(prose):
+        if scopes.get(found.start("number")) == "overall":
+            continue
+        if _shows(found, numbers[0]):
+            return False
+        if not _HOW_MUCH.match(prose, found.start("number")):
+            differs = True
+    return differs
 
 
-def _said_of_row(text: str, row: list[Any]) -> str:
-    """The prose next to a row with its key, without totals that may be of more."""
-    prose, dates = _dated(text)
-    for total, held in reversed(_row_totals(prose, dates, row)):
-        if not held:
-            prose = prose[: total.start()] + prose[total.end() :]
-    return prose.replace(_DATE, " ")
+def _row_totals(prose: str, dates: list[str], row: list[Any]) -> dict[int, _Scope]:
+    """The scope of each total, keyed by the position of its number.
 
-
-def _row_totals(
-    prose: str, dates: list[str], row: list[Any]
-) -> list[tuple[re.Match[str], bool]]:
-    """Each total in dated prose, and whether it is said of this row.
-
-    It is if a key of the row stands before it in its clause, or right after it. Where
-    the row has a date and the total is said of one, that date has to fit. A date that
-    is an end of a range doesn't fit. A correction that names nothing new is said of
-    what the total before it was said of.
+    A key before or just after a total ties it to the row. A different day
+    needs its own evidence, whereas a range can refer to the whole list.
+    A correction that names nothing new keeps the preceding scope.
     """
     keys = [cell for cell in row if number_of(cell) is None]
     days = [c for c in keys if isinstance(c, str) and _CELL_DATE.match(c)]
     others = [cell for cell in keys if cell not in days]
-    names = [_DATE, *(_key_name(cell) for cell in others)]
+    # The prose also has date marks inside labels such as "Black Friday".
+    names = [_DATE, *(_DATES.sub(f" {_DATE} ", _key_name(c)) for c in others)]
 
     def named(start: int, stop: int) -> bool:
         said = dates[prose.count(_DATE, 0, start) : prose.count(_DATE, 0, stop)]
-        words = prose[start:stop].casefold()
+        words = prose[start:stop]
         return any(_names_key(cell, words, said) for cell in others)
 
-    totals: list[tuple[re.Match[str], bool]] = []
+    totals: dict[int, _Scope] = {}
+    scope: _Scope = "overall"
     end = 0
     for total in _totals_said(prose, answers=False):
         before = prose[end : total.start()]
@@ -417,27 +448,52 @@ def _row_totals(
             and _SAME_SUBJECT.fullmatch(before)
             and _NOTHING_MORE.match(prose, total.end())
         )
+        # A preceding number takes its own key with it, as in
+        # "October 30 had 109 events, for a weekly total of 825".
         breaks = [
             found.end()
-            for pattern in (_SENTENCE_END, _CLAUSE_END)
+            for pattern in (_SENTENCE_END, _CLAUSE_END, _SHOWN)
             for found in pattern.finditer(prose, end, total.start())
         ]
         start = max([end, *breaks])
         end = total.end()
-        held = named(start, total.start())
+        context = prose[start : total.start()]
+        held = named(start, total.start()) or bool(_ONE_ROW.search(context))
         dated = None  # Where the date that the total is said of ends.
-        if _DATE in prose[start : total.start()]:
+        if _DATE in context:
             dated = total.start()
         elif after := _THEN_DATED.match(prose, end):
             dated = end = after.end()
+            held = held or named(total.end(), end)
+        elif days and (after := _THEN_DAY.match(prose, end)):
+            end = after.end()
+            held = True
         if not held and (after := _named_after(prose[total.end() :].casefold(), names)):
             stop = total.end() + after
             held = named(total.end(), stop)
             end = max(end, stop)
-        if days and dated is not None:
-            said = dates[prose.count(_DATE, 0, dated) - 1]
-            held = bool(said) and any(_is_date(said, c, at_start=True) for c in days)
-        totals.append((total, totals[-1][1] if same else held))
+        if not same:
+            scope = "row" if held else "overall"
+            if days and dated is not None:
+                said = dates[prose.count(_DATE, 0, dated) - 1]
+                if not said:  # A bound of a range.
+                    scope = "overall"
+                elif any(_is_date(said, c, at_start=True) for c in days):
+                    scope = "row"
+                elif any(_is_date(said, c) for c in days):
+                    scope = "overall"  # A month or year containing the row.
+                else:
+                    # A different date is not proven by the whole period's total.
+                    scope = "other"
+            elif (
+                others
+                and not held
+                and (
+                    _FOR_GROUP.search(context) or _THEN_GROUP.match(prose, total.end())
+                )
+            ):
+                scope = "other"
+        totals[total.start("number")] = scope
     return totals
 
 
@@ -447,7 +503,7 @@ def _key_name(cell: object) -> str:
 
 
 def _names_key(cell: object, words: str, dates: list[str]) -> bool:
-    """Tell whether casefolded words, and the dates among them, name a key.
+    """Tell whether words, and the dates among them, name a key.
 
     A key that is a date of its own is left to ``_is_date``.
     """
@@ -455,7 +511,22 @@ def _names_key(cell: object, words: str, dates: list[str]) -> bool:
     if name in _DAYS:
         return any(name == said.casefold() for said in dates)
     if name in _NO_NAMES:
-        return False
+        # "for IN" names a group. An ordinary "in total" does not.
+        return bool(
+            name
+            and isinstance(cell, str)
+            and cell.isupper()
+            and any(
+                words.startswith(cell, m.end())
+                and not _in_word(words[m.end() + len(cell) :][:1])
+                for m in _LABEL.finditer(words)
+            )
+        )
+    if _DATE in words and any(day in name for day in _DAYS):
+        # Restore weekday words in compound names, not dates outside this span.
+        said = iter(dates)
+        words = re.sub(f" {_DATE} ", lambda _: next(said, ""), words)
+    words = words.casefold()
     at = words.find(name)
     while at >= 0:
         before, after = words[max(at - 1, 0) : at], words[at + len(name) :][:1]
@@ -480,15 +551,25 @@ def _named_after(rest: str, names: list[str]) -> int | None:
         if naming := _NAMING.match(rest, at):
             the = _THE.match(rest, naming.end())
             for begin in [the.end(), naming.end()] if the else [naming.end()]:
+                quoted = _QUOTE.match(rest, begin)
+                if quoted:
+                    begin = quoted.end()
                 for name in names:
                     # A name may itself start with some of the space before it.
                     start = begin - (len(name) - len(name.lstrip()))
                     end = start + len(name)
                     if (
-                        rest[:start][-1:].isspace()
+                        (quoted or rest[:start][-1:].isspace())
                         and rest.startswith(name, start)
                         and not _in_word(rest[end : end + 1])
                     ):
+                        if quoted and rest[end : end + 1] in {
+                            "'",
+                            '"',
+                            "\u2019",
+                            "\u201d",
+                        }:
+                            end += 1
                         return end
         if not (word := _WORD_BETWEEN.match(rest, at)):
             break
@@ -556,7 +637,7 @@ def _is_date(said: str, cell: str, *, at_start: bool = False) -> bool:
     return not at_start or day == "01"
 
 
-def _claimed(prose: str) -> list[re.Match[str]]:
+def _claimed(prose: str, scopes: dict[int, _Scope]) -> list[re.Match[str]]:
     """The totals that the block of an answer has to agree with.
 
     Totals that are there to compare, or of a smaller scope, only count if the prose
@@ -568,8 +649,16 @@ def _claimed(prose: str) -> list[re.Match[str]]:
     for total in _totals_said(prose):
         before = prose[end : total.start()]
         end = total.end()
-        scoped = _COMPARED.search(_SENTENCE_END.split(before)[-1])
-        kind = compared if scoped else own
+        # Consume the correction together with the total it belongs to, even
+        # when that total is checked separately against a wider period.
+        if scopes.get(total.start("number")) == "overall":
+            continue
+        # "Daily" is a comparison for a bare weekly answer, but names
+        # the row itself when the answer is a single daily bucket.
+        comparison = total.start("number") not in scopes and _COMPARED.search(
+            _SENTENCE_END.split(before)[-1]
+        )
+        kind = compared if comparison else own
         if _CORRECTS.search(before):
             kind.clear()
         kind.append(total)
@@ -582,7 +671,7 @@ def _prose(text: str) -> str:
 
 
 _REPLACES = re.compile(r"\.\s+correction\s*[:,]\s*", re.IGNORECASE)
-_END_OF_VALUE = re.compile(r"\s*(?:[.!](?=\s|$)|$)")
+_END_OF_VALUE = re.compile(r"(?:\s+[a-z]+s)?\s*(?:[.!](?=\s|$)|$)", re.I)
 
 
 def _plain(text: str) -> str:

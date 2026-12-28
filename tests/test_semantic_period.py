@@ -210,22 +210,28 @@ def test_a_total_next_to_daily_rows_is_for_their_period(
     assert runner(trial("C"), "?", []).check.issues == issues
 
 
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
-    ("end", "said", "issues"),
+    ("cut", "end", "said", "issues"),
     [
-        ("2026-10-31", 109, ["unproven_total"]),
-        ("2026-11-06", RIGHT, []),
+        ("2026-11-02", "2026-10-31", 109, ["unproven_total"]),
+        ("2026-11-02", "2026-11-06", RIGHT, []),
+        # October 31 and November 5 both count 117.
+        ("2026-11-05", "2026-11-05", 708, ["unproven_total"]),
+        ("2026-11-05", "2026-11-06", RIGHT, []),
     ],
 )
 def test_a_total_next_to_rows_of_two_queries_is_for_both(
     models,  # noqa: F811
+    reverse,
+    cut,
     end,
     said,
     issues,
 ):
     halves = [
-        {**ASKED, "time": {**RANGE, "end": "2026-11-02", "grain": "day"}},
-        {**ASKED, "time": {**RANGE, "start": "2026-11-02", "grain": "day"}},
+        {**ASKED, "time": {**RANGE, "end": cut, "grain": "day"}},
+        {**ASKED, "time": {**RANGE, "start": cut, "grain": "day"}},
     ]
     service = serve(events_pinot(), events_model())
     listed = [
@@ -237,7 +243,7 @@ def test_a_total_next_to_rows_of_two_queries_is_for_both(
         )["rows"]
     ]
     model = Scripted(
-        *[call("query_metrics", **half) for half in halves],
+        *[call("query_metrics", **half) for half in halves[:: -1 if reverse else 1]],
         call("query_metrics", **ASKED, time={**RANGE, "end": end}),
         Turn(f"The total was {said}.\n{block('answered', rows=listed)}"),
     )

@@ -16,6 +16,7 @@ final answer stands, whatever it is. See docs/semantic-runner.md.
 """
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -1226,7 +1227,7 @@ def _issues(
         totals = {
             n
             for call in calls
-            if not periods or _period(call) in periods
+            if periods is None or _period(call) in periods
             for n in _total(call)
         }
         if any(not any(_shows(number, n) for n in totals) for number in said):
@@ -1253,81 +1254,73 @@ def _had(
     return bool(results) and all(_among(n, complete) for n in given if n is not None)
 
 
-def _period(call: Mapping[str, Any]) -> tuple[str, str] | None:
-    """Take the time range that a result says it covers, if it does."""
+def _period(call: Mapping[str, Any]) -> tuple[datetime, datetime] | None:
+    """Take the time range that a result says it covers, if it does.
+
+    Times with offsets compare as instants, however they are written.
+    """
     content = call.get("content")
     time = content.get("time") if isinstance(content, Mapping) else None
     if not isinstance(time, Mapping) or not {"start", "end"} <= set(time):
         return None
-    return str(time["start"]), str(time["end"])
+    try:
+        start, end = (
+            datetime.fromisoformat(str(time[name])) for name in ("start", "end")
+        )
+    except ValueError:
+        return None
+    return start, end
 
 
 def _periods(
     calls: list[dict[str, Any]], rows: list[list[Any]]
-) -> set[tuple[str, str]]:
+) -> set[tuple[datetime, datetime]] | None:
     """The periods that a total next to a list may be for, as far as results say.
 
-    Those of the results, other than totals, that hold all of its numbers. If none
-    does, the one period from the first start to the last end of the fewest results
-    that hold its rows together. Nothing if some row is in no result with a time.
+    Those of the results, other than totals, that hold all of its rows. If none does,
+    the one from the first start to the last end of the results that have to be used:
+    those with a row that the others don't have often enough. None if no result with
+    rows says its time, and empty if those that do can't settle it.
     """
-    timed = [
-        (period, call["content"]["rows"], result[1])
-        for call in calls
-        if (period := _period(call)) and not _total(call) and (result := _result(call))
-    ]
-    given = [n for row in rows for cell in row if (n := number_of(cell)) is not None]
-    if whole := {p for p, _, found in timed if all(_among(n, found) for n in given)}:
+    held: dict[tuple[datetime, datetime], Counter[tuple[object, ...]]] = {}
+    for call in calls:
+        if (period := _period(call)) and not _total(call) and _result(call):
+            found = Counter(map(_row, call["content"]["rows"]))
+            # The same period asked again adds no rows.
+            held[period] = held.get(period, Counter()) | found
+    if not held:
+        return None
+    needed = Counter(map(_row, rows))
+    if whole := {period for period, found in held.items() if needed <= found}:
         return whole
-    held: list[set[int]] = [set() for _ in timed]
-    for at, row in enumerate(rows):
-        # An answer may rename a key, so its numbers count if no whole row matches.
-        holders = [
-            index
-            for index, (_, found, _) in enumerate(timed)
-            if any(_same_row(row, other) for other in found)
-        ] or [
-            index
-            for index, (_, _, found) in enumerate(timed)
-            if all(_among(n, found) for c in row if (n := number_of(c)) is not None)
-        ]
-        for index in holders:
-            held[index].add(at)
-    left, used = set(range(len(rows))), []
-    while left:
-        # The most rows that are left, and of equals the shortest time.
-        best = max(
-            range(len(timed)),
-            key=lambda i: (
-                len(held[i] & left),
-                _clock(timed[i][0][0]) - _clock(timed[i][0][1]),
-            ),
-            default=None,
-        )
-        if best is None or not held[best] & left:
-            return set()
-        used.append(timed[best][0])
-        left -= held[best]
+    shares = {period: found & needed for period, found in held.items()}
+    supply = sum(shares.values(), Counter())
+    used = [
+        period
+        for period, share in shares.items()
+        if any(supply[row] - count < needed[row] for row, count in share.items())
+    ]
+    if not needed <= sum((shares[period] for period in used), Counter()):
+        return set()
+    times = [time for period in used for time in period]
+    if len({time.tzinfo is None for time in times}) > 1:
+        return set()  # A time without an offset has no place among the others.
     starts, ends = zip(*used, strict=True)
-    return {(min(starts, key=_clock), max(ends, key=_clock))}
+    return {(min(starts), max(ends))}
 
 
-def _same_row(row: list[Any], other: Any) -> bool:
-    """Tell whether a result row has all the cells of a row of an answer."""
-    cells = other.values() if isinstance(other, Mapping) else other
-    numbers = {n for cell in cells if (n := number_of(cell)) is not None}
-    words = [str(cell) for cell in cells if number_of(cell) is None]
-    return all(
-        _among(n, numbers)
+def _row(row: Any) -> tuple[object, ...]:
+    """Make a row of a result or an answer comparable, cell by cell and in order.
+
+    An answer calls a missing group unknown.
+    """
+    cells = row.values() if isinstance(row, Mapping) else row
+    return tuple(
+        n
         if (n := number_of(cell)) is not None
-        else any(word.startswith(str(cell)) for word in words)
-        for cell in row
+        else json.dumps("unknown" if cell is None else cell, sort_keys=True)
+        for cell in cells
     )
-
-
-def _clock(text: str) -> datetime:
-    """Read a time of a result as the local time it shows, to put times in order."""
-    return datetime.fromisoformat(text).replace(tzinfo=None)
 
 
 def _total(call: Mapping[str, Any]) -> set[Decimal]:

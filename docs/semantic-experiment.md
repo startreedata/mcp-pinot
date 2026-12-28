@@ -220,10 +220,13 @@ A case that expects `needs_clarification` carries the one scripted reply and the
 ```json
 {"id": "ask.no_time_range", "kind": "refuse", "source": "reviewed",
  "clarification_reply": "In October 2026.",
- "after_expect": {"status": "complete", "columns": ["orders"], "rows": [[120]]}}
+ "after_expect": {"status": "complete", "columns": ["orders"], "rows": [[120]]},
+ "after_time": {"start": "2026-10-01", "end": "2026-11-01"}}
 ```
 
-`prepare` copies both from the benchmark manifest. The plan shows the runner `clarification_reply` and never the gold. Since this gold isn't in the case file, the review record also has to approve `replies_sha256`. When it doesn't, the error prints the digest to review. A must-clarify case without these two fields plans as not binding, and a session that asks back on it stays ungraded.
+`after_time` is optional: the time that the reply asks for, in the form of the `time` of `query_metrics`. With it, `analyze` checks the [period of the second answer](semantic-runner.md#the-period-of-a-total). It is part of what a reviewer approves, so adding it, or preparing again a build whose `after_reply` has a time, needs a new approval of `entries_sha256` and `replies_sha256`. Manifests without it keep their digests. The plan and the runner never show it.
+
+`prepare` copies them from the benchmark manifest. The plan shows the runner `clarification_reply` and never the gold. Since this gold isn't in the case file, the review record also has to approve `replies_sha256`. When it doesn't, the error prints the digest to review. A must-clarify case without `clarification_reply` and `after_expect` plans as not binding, and a session that asks back on it stays ungraded.
 
 ### No partner
 

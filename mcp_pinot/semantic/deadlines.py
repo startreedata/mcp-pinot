@@ -94,7 +94,11 @@ _costs: ContextVar[CostScope | None] = ContextVar("agent_costs", default=None)
 
 @contextmanager
 def cost_scope(allowed: Collection[str]) -> Iterator[CostScope]:
-    """Narrow the cost classes of every model to some, for the calls in this block."""
+    """Narrow the cost classes of every model to some, for the calls in this block.
+
+    Inside another scope, only classes that both allow are left. The outer scope then
+    also gets what admission found here, so that an audit around it still says it.
+    """
     outer = _costs.get()
     narrowed = frozenset(allowed)
     scope = CostScope(narrowed if outer is None else narrowed & outer.allowed)
@@ -103,6 +107,8 @@ def cost_scope(allowed: Collection[str]) -> Iterator[CostScope]:
         yield scope
     finally:
         _costs.reset(token)
+        if outer is not None and scope.predicted:
+            outer.model, outer.predicted = scope.model, scope.predicted
 
 
 def costs() -> CostScope | None:

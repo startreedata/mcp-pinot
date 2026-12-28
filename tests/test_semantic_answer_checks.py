@@ -206,8 +206,14 @@ def test_a_deferral_in_an_outage_runs_again(record):
 
 
 def result(verdict: Any, rows: list[Any]) -> dict[str, Any]:
+    """A call of either kind, which shows that its one number is an aggregate."""
     content = {"verdict": verdict, "rows": rows}
-    return {"is_error": False, "result": "", "content": content}
+    asked: dict[str, Any] = {}
+    if isinstance(verdict, str):
+        content["columns"] = [{"name": "n", "kind": "metric"}]
+    else:
+        asked = {"query": "SELECT COUNT(*) AS n FROM events"}
+    return {"is_error": False, "result": "", "content": content, "arguments": asked}
 
 
 @pytest.mark.parametrize("cell", ["London", None, False, 0])

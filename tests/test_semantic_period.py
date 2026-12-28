@@ -6,11 +6,13 @@ from typing import Any
 from examples.semantic_experiment import analysis, answers
 from examples.semantic_experiment.agent import AgentRunner, Turn
 import pytest
-from semantic_pinot import events_pinot
+from semantic_pinot import events_model, events_pinot, serve
 from test_agent_answers import Client, execution
 from test_semantic_runner import Scripted, block, call, models, trial  # noqa: F401
 
+from mcp_pinot.agent_answers import semantic_answer
 from mcp_pinot.semantic.evaluation import Case, Expect
+from mcp_pinot.semantic.request import QueryRequest
 
 ZONE = "America/New_York"  # The zone of the events model.
 # The clocks go back inside this week, so its two ends have other offsets.
@@ -143,3 +145,66 @@ def test_a_nearby_count_cannot_confirm_the_period_of_a_large_total():
         trial="t", text=block("answered", rows=[[total]]), windows=windows
     )
     assert analysis.label(case(RANGE, [[total]]), answer, "C") == "ungraded"
+
+
+@pytest.mark.parametrize(
+    ("arm", "after_time", "label"),
+    [
+        ("C", RANGE, "ungraded"),
+        ("D", RANGE, "ungraded"),
+        ("C", None, "clarified"),
+        ("A", RANGE, "clarified"),
+    ],
+)
+def test_a_known_time_after_a_reply_needs_a_window(arm, after_time, label):
+    answer = answers.Answer(
+        trial="t",
+        text=block("clarified"),
+        after_reply=block("answered", rows=[[RIGHT]]),
+    )
+    wanted = case(RANGE).model_copy(
+        update={
+            "expect": Expect(
+                status="needs_clarification", clarifications=["TIME_RANGE_REQUIRED"]
+            )
+        }
+    )
+    after = case(RANGE).expect
+
+    assert analysis.final_label(wanted, answer, arm, after, after_time) == label
+    window = answers.Window(**RANGE, zone=ZONE, values=[str(RIGHT)])
+    seen = answer.model_copy(update={"after_windows": [window]})
+    assert analysis.final_label(wanted, seen, arm, after, after_time) == "clarified"
+    graded = answer.model_copy(
+        update={"after_grade": answers.read_grade(answer.after_reply)}
+    )
+    assert analysis.final_label(wanted, graded, arm, after, after_time) == "clarified"
+
+
+@pytest.mark.parametrize(
+    ("end", "said", "issues"),
+    [
+        ("2026-10-31", "The total was 109.", ["unproven_total"]),
+        ("2026-11-06", f"The total was {RIGHT}.", []),
+        ("2026-11-06", "There were 7 events in total.", ["unproven_total"]),
+        ("2026-11-06", "There were 7 days in total.", []),
+    ],
+)
+def test_a_total_next_to_daily_rows_is_for_their_period(
+    models,  # noqa: F811
+    end,
+    said,
+    issues,
+):
+    daily = {**ASKED, "time": {**RANGE, "grain": "day"}}
+    request = QueryRequest.model_validate(daily)
+    result = serve(events_pinot(), events_model()).query_metrics(request)
+    listed = semantic_answer("query_metrics", result)["rows"]
+    model = Scripted(
+        call("query_metrics", **daily),
+        call("query_metrics", **ASKED, time={**RANGE, "end": end}),
+        Turn(f"{said}\n{block('answered', rows=listed)}"),
+    )
+    runner = AgentRunner(model, events_pinot(), models, review=False)
+
+    assert runner(trial("C"), "?", []).check.issues == issues

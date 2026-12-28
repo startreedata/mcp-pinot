@@ -350,6 +350,19 @@ def test_a_grant_shows_only_its_datasets(service: Any) -> None:
     assert set(service.entries) == {"events", "sales"}
 
 
+@pytest.mark.parametrize(
+    ("upstream", "granted", "kept"),
+    [("A", "ABC", "A"), ("ABC", "B", "B"), ("AB", "BC", "B"), ("A", "C", "")],
+)
+def test_a_scoped_service_keeps_both_cost_ceilings(
+    service: Any, upstream: str, granted: str, kept: str
+) -> None:
+    service.cost_classes = frozenset(upstream)
+    profile = AgentProfile(service, service.source.pinot, Policy(), allow_local=True)
+    grant = Grant(allowed_cost_classes=frozenset(granted))
+    assert profile.scoped(grant, "local").cost_classes == frozenset(kept)
+
+
 # The policy file.
 
 

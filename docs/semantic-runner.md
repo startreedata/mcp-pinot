@@ -134,20 +134,44 @@ The runner compares each final answer with the results that the session got from
 | `no_result` | rows, although no tool returned any |
 | `unsupported_number` | a number in the rows that is in no complete result, such as a sum the model worked out |
 | `truncated_only` | the numbers are only in a result that is truncated, partial or unverified, and `caveat` is false |
-| `text_differs` | for an answer of one number, the prose gives another number than the block |
+| `split_only` | the answer is one bare number that results have, but no complete result that is one aggregate on its own: one row with one column and no split |
+| `unproven_total` | the answer is a list or a row with keys, and its prose gives an overall total that no complete result without a split has |
+| `stale_result` | after the scripted reply, the answer is backed only by results from before the reply |
+| `text_differs` | for an answer of one number, the prose gives another number than the block. Prose that names a total or the answer is held to the last one that it names |
 | `no_outage` | `retry_later`, although no tool or model was out of service. `DATA_NOT_READY` is not an outage |
 
 If there is one, the agent is asked once to check its answer. The message says what was seen, and never what is right. The tools stay open, and the agent can get a complete result, refuse, or give the same answer again. Its next final answer counts, whatever it is. Nothing is rewritten or replaced, and a wrong answer that it repeats is still a silent error. The words are the same in every arm. The answer to a scripted reply is checked in the same way. The question uses up one of `--max-turns`; in the last turn there is none.
 
 The answers file keeps the record: `check` (and `after_check` for the second answer) has the `issues` that the final text still has, and the questioned texts as `drafts`. So the results describe an agent whose host asks once. An MCP server can't do that, and most hosts don't. Count the sessions with `drafts` before you compare them with production. `AgentRunner(..., review=False)` only records the issues and asks nothing. Use one setting for a whole study. The command line always asks.
 
-An answer without issues can still be wrong: the check can't see a wrong period, metric or filter if a complete result has the number. An issue can also be a false alarm, such as for a unit the model converted, which is why the agent may keep its answer. A `retry_later` with `no_outage` counts as `failed`, and a resume doesn't run it again. An answer whose rows are right but that still has another issue is `ungraded` until a person grades it, and so is a refusal whose text states a number. Wrong rows stay wrong. Prose is only compared for answers of one number.
+An answer without issues can still be wrong. The runner has no trusted intent, so it can't guarantee that the number is for the metric, period or filters that the question asked for. A complete result for something else can have the same number. A host that knows the intent can use [`total_reply`](agent-answers.md#one-total-written-by-the-host) instead.
+
+An issue can also be a false alarm, which is why the agent may keep its answer. For example, `split_only` also questions a highest daily count, or one of two metrics in the same row. It doesn't question a day given with its date, because that is a two-cell row. For `split_only`, a SQL result counts as one aggregate only if it has a single column with a known aggregate, or arithmetic on them. SQL with `GROUP BY`, `DISTINCT`, `HAVING`, a window, a join or a subquery doesn't count.
+
+After the scripted reply, only later calls count as results, totals or outages. `truncated_only` also applies with `caveat` true if the prose calls a single number a total without saying that it is partial.
+
+`unproven_total` also questions a right sum that the agent added up from its rows, because rows don't always add up, for example distinct users per day. A total of one row isn't overall: the text names its key or date, or uses a word such as highest or first. Partial totals, questions, percentages and numbers of rows, groups or units of time ("7 days in total") don't count either. The proof is one aggregate on its own, as for `split_only`. Where the tools say which time the list covers, the aggregate has to cover the same.
+
+In prose, "the 7 days", "over 7 days" and "the total of 7 days is 825" say what was covered, so the 7 is no amount. "A total of 7 days" and "a total of 2000 events" are amounts.
+
+A person needs to grade an answer from its text when:
+
+- the rows are right, but the prose gives another number
+- the rows are right, but the answer has `no_result`, `unsupported_number`, `truncated_only`, `stale_result` or `unproven_total`
+- the rows are right and the answer has `split_only`, unless the case's arguments ask for `dimensions` or a `time.grain`
+- the rows are right, but the total was only seen for another period, as described below
+- the answer is a refusal or a question back, and its text states a number
+- the rows are wrong and `caveat` is true, but the prose states the number and is unclear about a caveat, or gives the caveat apart from the total, as in "The result was truncated. There were 109 in total."
+
+`caveat: true` alone doesn't make a wrong answer `caveated_wrong`, because the user reads the text and not the block. If the prose gives a definite total without any such words, the answer is `silent_wrong`. If the prose gives no number, the flag counts. Apart from that, these rules don't change the mark of wrong rows, and a person's grade always stands. A `retry_later` with `no_outage` counts as `failed`, and a resume doesn't run it again. Prose is only compared for answers of one number.
 
 ### The period of a total
 
-A total over the wrong period can still have the right number, for example if an end of `23:59:59` left out a second without events. So the runner also notes in the answer's `windows` the `time.start` and `time.end` of every complete result that is one row of totals, with the dataset's time zone. `analyze` compares them with the case's `time`, if the case asks for one number over a fixed `start` and `end`. The agent never sees the case's period, and nothing about the session changes.
+A total over the wrong period can still have the right number, for example if an end of `23:59:59` left out a second without events. So the runner also notes in the answer's `windows` the `time.start` and `time.end` of every complete result that is one aggregate on its own, as for `split_only`, with the dataset's time zone. So the number and its period always come from the same result. `analyze` compares them with the case's `time`, if the case asks for one number over a fixed `start` and `end`. The agent never sees the case's period, and nothing about the session changes.
 
-If the right number is only in windows of other instants, the answer is `ungraded` until a person grades it. Equal instants written with other offsets match, and dates without an offset start in the case's zone, or else the dataset's. A wrong number stays wrong. This is not proof that an answer is right. Nothing is noted, and so nothing changes, for results that state no time range, which includes the legacy tools of arm A and some verified SQL, or if the agent rounded or converted the number. Cases with relative or to-date ranges, and answers after a scripted reply, aren't checked.
+If the right number is only in windows of other instants, the answer is `ungraded` until a person grades it. Equal instants written with other offsets match, and dates without an offset start in the case's zone, or else the dataset's. A wrong number stays wrong. This is not proof that an answer is right. Nothing is noted, and so nothing changes, for results that state no time range, which includes the legacy tools of arm A and some verified SQL, or if the agent rounded or converted the number. Cases with relative or to-date ranges aren't checked.
+
+Results from after a scripted reply are noted apart, in `after_windows`. `analyze` compares them with the case's `after_time`, if the [manifest has one](semantic-experiment.md#must-clarify-cases) with a fixed `start` and `end`, and never with the first request's period. In C and D, a right total that no result shows for that time is `ungraded`, also if nothing was noted, because their tools say their time range. In the other arms it is only `ungraded` if it was seen for another time. Without `after_time`, the period of the second answer isn't checked, so older manifests and their answers files keep their marks. In older `windows`, an entry with several numbers no longer counts as proof of a period.
 
 When a session with `retry_later` runs again, the text that it replaces moves to `earlier` (the last five), and `--evidence` writes another file, `<name>.2.json`, next to the first. If the model API or the time runs out after the agent gave a text, the text stays in front of the harness's own block.
 

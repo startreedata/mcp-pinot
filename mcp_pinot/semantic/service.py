@@ -95,15 +95,19 @@ class Service:
         canonical_ids: bool = False,
         replays: Evidence | None = None,
         usage: UsageLog | None = None,
+        cost_classes: frozenset[str] = deadlines.COST_CLASSES,
     ) -> None:
         """Serve the approved models, and with ``drafts`` the others, too.
 
         With ``replays``, a verified query whose last replay was wrong doesn't answer.
-        ``usage`` notes on which day each verified query last did.
+        ``usage`` notes on which day each verified query last did. ``cost_classes`` are
+        what the caller that this service is for may run. ``total_reply`` enters them as
+        a ``cost_scope``. The methods here don't, and only follow a scope around them.
         """
         self.source = Source(pinot, now, call_id)
         self.replays, self.usage = replays, usage
         self.canonical_ids = canonical_ids
+        self.cost_classes = cost_classes
         # The datasets that the log has named, because their SQL runs without a check,
         # and whether that is because their table can't be read.
         self._unchecked: Cache[tuple[str, bool], None] = Cache(600)

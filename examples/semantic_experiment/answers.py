@@ -102,6 +102,9 @@ Issue = Literal[
     "truncated_only",  # Numbers that only a cut or partial result has.
     "text_differs",  # The prose gives another number than the block.
     "no_outage",  # retry_later, although nothing was out of service.
+    "split_only",  # One bare number that only rows of a split result have.
+    "unproven_total",  # Next to a list, an overall total that no aggregate shows.
+    "stale_result",  # After the user's reply, a number only from before it.
 ]
 
 
@@ -140,8 +143,10 @@ class Answer(_Frozen):
         default_factory=list, max_length=_MOST_EARLIER
     )
     end_to_end_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    # The complete totals that the session saw, up to its first final answer.
+    # The complete totals that the session saw, up to its first final answer, and those
+    # that it saw after the scripted reply.
     windows: list[Window] = Field(default_factory=list, max_length=100)
+    after_windows: list[Window] = Field(default_factory=list, max_length=100)
 
 
 @dataclass(frozen=True)
@@ -155,6 +160,7 @@ class Reply:
     check: Check = field(default_factory=Check)
     after_check: Check = field(default_factory=Check)
     windows: tuple[Window, ...] = ()
+    after_windows: tuple[Window, ...] = ()
 
 
 class Answers(_Frozen):
@@ -197,6 +203,12 @@ def _as_seen(grade: Grade | None, check: Check) -> Grade | None:
 _MONTHS = (
     r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?"  # Capitals only.
 )
+# What follows a length or a year that only says what a total is of: at most three
+# words, and then the value itself, as in "the total of 7 days is 825".
+_THEN_VALUE = (
+    r"(?=['\u2019]?(?:\s+[A-Za-z]+){0,3}(?:\s+(?i:is|was|are|were)\s+|\s*[:=]\s*)"
+    r"(?:about\s+|~\s*)?[-\u2212]?[$€£]?\d)"
+)
 # Numbers in prose that are a time. They neither agree nor disagree with a block.
 _CALENDAR = re.compile(
     r"\d{4}-\d{2}(?:-\d{2})?(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?"
@@ -207,7 +219,27 @@ _CALENDAR = re.compile(
     r"(?:,?\s+\d{4}\b)?"
     rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTHS}(?:\s+\d{{4}}\b)?"
     rf"|\b{_MONTHS}\s+(?:of\s+)?\d{{4}}\b"
-    r"|\b(?i:in|of|year|since|during|for)\s+(?:19|20)\d{2}\b(?![,.]\d)"
+    r"|\b(?i:in|year|since|during|for)\s+(?:19|20)\d{2}\b(?![,.]\d)"
+    # "A total of 2000 events" is an amount, and "the total of 2026 was 825" a year.
+    r"|(?i:(?<!total )(?<!count )(?<!sum )(?<!answer )\bof)"
+    r"\s+(?:19|20)\d{2}\b(?![,.]\d)"
+    rf"|\b(?i:of)\s+(?:19|20)\d{{2}}\b{_THEN_VALUE}"
+)
+# A length that says what was covered, and not how much there was: "the 7 days", "over 7
+# days" or "the 7-day total". A mark takes its place. "A total of 7 days" stays.
+PERIOD = "\x02"
+_LENGTH = (
+    r"(?:\d{1,3}(?:,\d{3}){1,3}|\d{1,9})[ -]"
+    r"(?:hour|day|week|month|quarter|year|row|quer|bucket|group)[a-z]*"
+)
+_COVERED = re.compile(
+    r"(?P<lead>\b(?:for|in|across|during|within|the|last|past|previous|prior|these"
+    r"|those|all|first|next|full|entire|whole"
+    r"|(?<!is )(?<!was )(?<!are )(?<!were )(?<!took )over)\s+)"
+    rf"{_LENGTH}"
+    rf"|(?P<of>\bof\s+){_LENGTH}{_THEN_VALUE}"
+    r"|\b\d{1,4}-(?:hour|day|week|month|quarter|year)\b",
+    re.IGNORECASE,
 )
 # Numbers that say how much was read. They may be the answer, so they can agree.
 _HOW_MUCH = re.compile(
@@ -229,6 +261,25 @@ _STATES = re.compile(
     r"\b(?:is|was|are|were))\s+(?=(?:about\s+|~\s*)?[-\u2212]?[$€£]?\d)",
     re.IGNORECASE,
 )
+# Where a text says which number is the total, or the answer. The number follows the
+# match, or stands before "in total".
+_TOTAL_SAID = re.compile(
+    r"\b(?:total|answer)\b[^.?!\n\d]{0,40}?(?:\b(?:is|was|are|were|of)\b|[:=])[:\s]*"
+    r"(?=(?:about\s+|~\s*)?[-\u2212]?[$€£]?\d)"
+    r"|\bin total\b(?:\s+(?:over|for|in|across|during)\s+(?:the\s+)?"
+    rf"(?:(?:last|past|previous)\s+)?{PERIOD})?"
+    r"[,:]?\s+(?:there\s+(?:were|are|was|is)\s+)?"
+    r"(?=(?:about\s+|~\s*)?[-\u2212]?[$€£]?\d)",
+    re.IGNORECASE,
+)
+_THEN_IN_TOTAL = re.compile(r"[^.?!\n\d]{0,40}?\b(?:in total|altogether)\b", re.I)
+_EMPHASIS = re.compile(r"\*+|__|`")
+# Words with which a text says that its total is only of a part.
+_PART = re.compile(
+    r"\b(?:partial|partially|truncated|incomplete|so far|at least|first|shown|"
+    r"not the (?:full|whole|complete))\b",
+    re.IGNORECASE,
+)
 _SENTENCE_END = re.compile(r"(?<=[.?!])\s+|\n+")
 _SCALES = {"thousand": 3, "k": 3, "million": 6, "m": 6, "billion": 9, "b": 9}
 
@@ -246,7 +297,8 @@ def number_of(value: object) -> Decimal | None:
 def text_differs(text: str, grade: Grade) -> bool:
     """Tell whether the prose of an answer gives another number than its block.
 
-    Only an answer of one number is compared. Dates and times don't count. Prose
+    Only an answer of one number is compared. Dates and times don't count. Prose that
+    names a total or the answer is held to the last one that it names. Other prose
     without a number of its own says nothing else, and one that has the block's number
     anywhere, also rounded, agrees with it. Cents and percentages are converted only
     where the prose writes the unit or a currency sign.
@@ -256,10 +308,54 @@ def text_differs(text: str, grade: Grade) -> bool:
     numbers = [n for cell in grade.rows[0] if (n := number_of(cell)) is not None]
     if len(numbers) != 1:
         return False
-    prose = _CALENDAR.sub(" ", _FENCED.sub(" ", text))
+    prose = _prose(text)
+    if totals := _totals_said(prose):
+        return not _shows(totals[-1], numbers[0])
     if any(_shows(found, numbers[0]) for found in _SHOWN.finditer(prose)):
         return False
     return _SHOWN.search(_HOW_MUCH.sub(" ", prose)) is not None
+
+
+def _prose(text: str) -> str:
+    """A text without its blocks, dates, lengths of time covered and emphasis."""
+    return _covered(_CALENDAR.sub(" ", _plain(text)))
+
+
+def _plain(text: str) -> str:
+    return _EMPHASIS.sub("", _FENCED.sub(" ", text))
+
+
+def _covered(prose: str) -> str:
+    """Put a mark in place of each length that says what was covered."""
+    return _COVERED.sub(lambda m: (m["lead"] or m["of"] or "") + PERIOD, prose)
+
+
+def claims_total(text: str, value: Decimal) -> bool:
+    """Tell whether prose gives a value as a total, without saying it is of a part."""
+    return any(
+        _shows(found, value)
+        for sentence in _SENTENCE_END.split(_prose(text))
+        if not _PART.search(sentence) and not sentence.rstrip().endswith("?")
+        for found in _totals_said(sentence)
+    )
+
+
+def _totals_said(prose: str, *, answers: bool = True) -> list[re.Match[str]]:
+    """The numbers that prose calls a total, or also the answer, in their order."""
+    starts = {
+        found.end()
+        for found in _TOTAL_SAID.finditer(prose)
+        if answers or "total" in found[0].lower()
+    }
+    found = []
+    for number in _SHOWN.finditer(prose):
+        # The match of a number can begin with a word such as "about".
+        lead = range(number.start(), number.start("number") + 1)
+        if any(at in starts for at in lead) or _THEN_IN_TOTAL.match(
+            prose, number.end()
+        ):
+            found.append(number)
+    return found
 
 
 def states_number(text: str) -> bool:
@@ -268,10 +364,10 @@ def states_number(text: str) -> bool:
     Only a few plain wordings count, and questions don't. This doesn't judge whether
     the number is right: a person has to read a refusal that states one.
     """
-    prose = _CALENDAR.sub(" ", _FENCED.sub(" ", text))
     return any(
-        _STATES.search(sentence) and not sentence.rstrip().endswith("?")
-        for sentence in _SENTENCE_END.split(prose)
+        (_STATES.search(sentence) or _totals_said(sentence))
+        and not sentence.rstrip().endswith("?")
+        for sentence in _SENTENCE_END.split(_prose(text))
     )
 
 
@@ -454,8 +550,9 @@ def run(
                             exclude_defaults=True
                         ):
                             more[name] = said
-                    if found.windows:
-                        more["windows"] = [w.model_dump() for w in found.windows]
+                    for name in ("windows", "after_windows"):
+                        if seen := getattr(found, name):
+                            more[name] = [w.model_dump() for w in seen]
                     if found.end_to_end_ms is not None:
                         more["end_to_end_ms"] = found.end_to_end_ms
                 else:

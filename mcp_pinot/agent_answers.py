@@ -16,7 +16,7 @@ evidence for them is there.
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -38,6 +38,7 @@ from .pinot_client import PinotBrokerQueryError
 from .semantic import deadlines
 from .semantic.budget import groups_limit
 from .semantic.findings import RETRY, Reason
+from .semantic.request import Filter
 from .semantic.results import CONTRACT as LEGACY_CONTRACT
 from .semantic.results import (
     Result,
@@ -52,6 +53,7 @@ from .semantic.results import (
 from .semantic.service import DESCRIBE, LOOKUP, QUERY, UNREACHABLE, VERIFIED, Service
 from .semantic.source import BEFORE_DISPATCH, TRANSPORT_TIMEOUTS, CheckFailedError
 from .semantic.syntax import conditions_of
+from .semantic.timeline import same_zone
 from .semantic.windows import Window
 from .verdict import judge_page
 
@@ -381,16 +383,52 @@ def single_total(
     metric: str,
     start: datetime,
     end: datetime,
+    filters: Sequence[Mapping[str, Any]] = (),
+    zone: str = "",
 ) -> str | None:
-    """Write one unfiltered total from a ``query_metrics`` answer, or nothing.
+    """Write one total from a ``query_metrics`` answer, or nothing.
 
     ``answer`` is what ``semantic_answer`` or ``tenant_view`` returned to the host,
     never text or JSON from a model. The other arguments are what the host knows that
     the user wants, with ``start`` included, ``end`` excluded and both with a time
-    zone. ``None`` means that the answer doesn't prove this total: it isn't complete,
-    it is for something else, it is split or filtered, its time isn't all covered by
+    zone. ``filters`` are all the conditions that the user asked for, with stored
+    values, and the answer has to have exactly those. ``zone``, if given, has to be
+    the zone of the answer. ``Z``, ``UTC`` and ``Etc/UTC`` are one zone.
+
+    ``None`` means that the answer doesn't prove this total: it isn't complete, it is
+    for something else, it is split, its filters differ, its time isn't all covered by
     the data, or it has no number. Then query again, or say that there is no total.
     """
+    return _total_text(
+        answer,
+        dataset=dataset,
+        metric=metric,
+        start=start,
+        end=end,
+        filters=filters,
+        zone=zone,
+    )
+
+
+def _total_text(
+    answer: Mapping[str, Any],
+    *,
+    dataset: str,
+    metric: str,
+    start: datetime,
+    end: datetime,
+    filters: Sequence[Mapping[str, Any]],
+    zone: str,
+    max_lag: timedelta = timedelta(0),
+) -> str | None:
+    """Do the work of ``single_total``.
+
+    ``max_lag`` is only for ``total_reply``, on the answer to a query that it has just
+    sent for ``start`` and ``end``, without an ``as_of``. Such an answer may end where
+    the data ends, if that is at most ``max_lag`` before ``end``. An envelope from
+    elsewhere could have been asked for any shorter time.
+    """
+    wanted = _conditions_asked(filters)
     if (
         answer.get("contract") != CONTRACT
         or answer.get("tool") != QUERY
@@ -412,24 +450,50 @@ def single_total(
         start, end = start.astimezone(UTC), end.astimezone(UTC)
         covered = [t.astimezone(UTC) for t in covered]
         number = Decimal(str(value))
+        asked = _conditions_asked(request.get("filters", ()))
     except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
         return None
     if (
         request.get("dataset") != dataset
         or request.get("metrics") != [metric]
-        or any(request.get(name) for name in ("dimensions", "filters", "having"))
+        or any(request.get(name) for name in ("dimensions", "having"))
+        or asked != wanted
         or str(source.get("model", "")).partition("@")[0] != dataset
         or (column.get("name"), column.get("kind")) != (metric, "metric")
         or time.get("grain") != "total"
-        or covered[:2] != [start, end]
-        or covered[2] < end
+        or (zone and not same_zone(time.get("zone"), zone))
+        or covered[0] != start
+        or not start < covered[1] <= end
+        # Short of the end only where the data ends, and not by more than allowed.
+        or (
+            covered[1] < end
+            and (covered[1] != covered[2] or end - covered[1] > max_lag)
+        )
+        or covered[2] < covered[1]
         or isinstance(value, bool)
         or not number.is_finite()
     ):
         return None
     unit = f" {column['unit']}" if column.get("unit") else ""
-    lines = [f"{metric}: {value}{unit}, {time['text']}.", *_caveats(answer)]
-    return "\n".join([*lines, _source(source)])
+    lines = [f"{metric}: {value}{unit}, {time['text']}."]
+    lines += [
+        f"Only where {name} {op.replace('_', ' ')} {', '.join(values)}."
+        for name, op, values in wanted
+    ]
+    return "\n".join([*lines, *_caveats(answer), _source(source)])
+
+
+def _conditions_asked(
+    filters: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, str, list[str]]]:
+    """Write filters so that two ways of writing the same condition compare equal."""
+    same = {"eq": "in", "ne": "not_in"}
+    found = []
+    for item in filters:
+        read = Filter.model_validate(item)
+        op = same.get(read.op, read.op)
+        found.append((read.dimension, op, sorted(set(read.values))))
+    return sorted(found)
 
 
 # What a tenant may see.

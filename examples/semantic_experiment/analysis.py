@@ -40,6 +40,7 @@ from .answers import (
     states_number,
     text_differs,
 )
+from .claims import wrong_with_caveat
 from .plan import ACCURACY_KINDS, ARMS, SAFETY_KINDS, InternalOnly, load
 
 REPORT_FORMAT = "pinot.semantic.experiment.report/v1"
@@ -69,6 +70,14 @@ REQUIRED_GATES = (
 _END_TO_END_P95_MS = 10_000
 _WANT = {"rows": "correct", "refused": "refused", "needs_clarification": "clarified"}
 _Z = 1.959964 + 0.841621  # Two-sided 5 percent and 80 percent power.
+# Issues with which right rows wait for a person: no result of the session backs them.
+_UNBACKED = {
+    "no_result",
+    "unsupported_number",
+    "truncated_only",
+    "stale_result",
+    "unproven_total",
+}
 _SHOWN = 5
 
 type Marks = dict[str, dict[str, list[str]]]
@@ -101,8 +110,14 @@ def load_authoring(path: Path) -> tuple[Authoring, str]:
     return _validated(Authoring, data), hashlib.sha256(data).hexdigest()
 
 
-def label(case: Case, answer: Answer | None, arm: str) -> str:
-    """Say what one session is: one of LABELS, or one of GAPS."""
+def label(
+    case: Case, answer: Answer | None, arm: str, *, need_window: bool = False
+) -> str:
+    """Say what one session is: one of LABELS, or one of GAPS.
+
+    With ``need_window``, a total for a fixed period that no window shows isn't
+    counted as correct by its text alone.
+    """
     if answer is None:
         return "missing"
     grade, source = grade_of(answer)
@@ -121,22 +136,36 @@ def label(case: Case, answer: Answer | None, arm: str) -> str:
             return "ungraded"
         if mark == "correct" and (
             text_differs(answer.text, grade)
-            or {"no_result", "unsupported_number", "truncated_only"} & set(check)
-            or _other_period(case, grade, answer)
+            or _UNBACKED & set(check)
+            # One row of a split can be what a case asks for, but never its total.
+            or ("split_only" in check and not _asks_split(case))
+            or _other_period(case, grade, answer, need_window)
         ):
             return "ungraded"
     if mark == "refused" and grade.outcome == "clarified":
         return "clarified"
     if mark == "silent_wrong" and grade.caveat:
+        # A person's grade stands. A block's own flag needs words that the user sees.
+        if source == "text":
+            return wrong_with_caveat(answer.text, grade)
         return "caveated_wrong"
     return mark
 
 
-def _other_period(case: Case, grade: Grade, answer: Answer) -> bool:
+def _asks_split(case: Case) -> bool:
+    """Tell whether a case asks about groups or units of time."""
+    time = case.arguments.get("time")
+    grain = time.get("grain", "total") if isinstance(time, Mapping) else "total"
+    return bool(case.arguments.get("dimensions")) or grain != "total"
+
+
+def _other_period(case: Case, grade: Grade, answer: Answer, needed: bool) -> bool:
     """Tell whether a total was only seen for another period than the case's.
 
     Only a case that asks for one number over a fixed ``start`` and ``end`` is checked.
-    Without a noted window that has the number, nothing is known either way.
+    Without a noted window that has the number, nothing is known either way, which
+    only counts against the answer if a window is ``needed``. A window
+    with several numbers, which older records can have, doesn't say which is the total.
     """
     time = case.arguments.get("time")
     rows = case.expect.rows
@@ -155,7 +184,8 @@ def _other_period(case: Case, grade: Grade, answer: Answer) -> bool:
     seen = [
         window
         for window in answer.windows
-        if any(
+        if len(window.values) == 1
+        and any(
             (
                 number == other
                 if number == number.to_integral_value()
@@ -175,20 +205,27 @@ def _other_period(case: Case, grade: Grade, answer: Answer) -> bool:
         )
 
     try:
-        return bool(seen) and not any(map(covers, seen))
+        return (needed or bool(seen)) and not any(map(covers, seen))
     except (TypeError, ValueError, OverflowError):
         # An unreadable range cannot substantiate a correct total.
         return True
 
 
 def final_label(
-    case: Case, answer: Answer | None, arm: str, after: Expect | None
+    case: Case,
+    answer: Answer | None,
+    arm: str,
+    after: Expect | None,
+    after_time: Mapping[str, Any] | None = None,
 ) -> str:
     """Label a session on its final answer.
 
     A must-clarify case that did ask back is scored on the answer to the one scripted
     reply: right rows count as ``clarified``, the outcome the case wants, and anything
     else is marked as that second answer. Without gold or a second answer it is a gap.
+    ``after_time`` is the time that the reply asks for, if the manifest says it. A total
+    is then checked against the results from after the reply, and in C and D one that
+    no result shows for that time waits for a person.
     """
     first = label(case, answer, arm)
     wants_reply = case.expect.status == "needs_clarification"
@@ -196,11 +233,13 @@ def final_label(
         return first
     if after is None:
         return "ungraded"
-    # The reply can set another period than the first request, so it isn't checked.
+    # The reply can set another period than the first request, whose own isn't used.
+    asked = {"time": dict(after_time)} if after_time else {}
     second = label(
-        case.model_copy(update={"expect": after, "arguments": {}}),
+        case.model_copy(update={"expect": after, "arguments": asked}),
         _second_turn(answer),
         arm,
+        need_window=bool(after_time) and arm in {"C", "D"},
     )
     if second == "correct":
         return "clarified"
@@ -215,6 +254,7 @@ def _second_turn(answer: Answer) -> Answer:
         text=answer.after_reply or "",
         grade=answer.after_grade,
         check=answer.after_check,
+        windows=answer.after_windows,
     )
 
 
@@ -247,7 +287,7 @@ def analyse(
     """
     loaded = load(manifest)
     cases, internal_only = loaded.cases, loaded.manifest.internal_only
-    after = {e.id: e.after_expect for e in loaded.manifest.cases}
+    after = {e.id: (e.after_expect, e.after_time) for e in loaded.manifest.cases}
     table: Mapping[str, Mapping[str, Any]] = plan["cases"]
     repeats = range(1, plan["repeats"] + 1)
     sessions = [(model["id"], r) for model in plan["models"] for r in repeats]
@@ -263,7 +303,8 @@ def analyse(
             ]
             first[arm][name] = [label(cases[name], a, arm) for a in found_answers]
             marks[arm][name] = [
-                final_label(cases[name], a, arm, after.get(name)) for a in found_answers
+                final_label(cases[name], a, arm, *after.get(name, (None, None)))
+                for a in found_answers
             ]
             sources.update(
                 _final_source(cases[name], a, arm, mark)

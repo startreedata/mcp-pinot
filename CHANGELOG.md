@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.6.0] - 2026-12-28
+
+### Added
+
+- Hosts that know what the user wants can have one total written from trusted intent
+  with [total_reply](docs/agent-answers.md#one-total-written-by-the-host), including
+  filters and relative periods. It keeps to the cost classes of the grant that its
+  service was scoped to. `single_total` now also checks filters and zone.
+
+### Fixed
+
+- The experiment runner asks about one bare number that no single aggregate shows,
+  about answers backed only from before the user's reply, and about prose whose stated
+  total differs from its answer block. `analyze` leaves such right answers, and
+  refusals that state a total, for a person to grade.
+- The runner also asks about an overall total next to a list that no aggregate shows.
+- `analyze` counts a definite wrong total as `silent_wrong` even if its answer block says
+  `caveat: true`, takes a total and its period from the same result, and can check the
+  period of the answer after a scripted reply.
+
 ## [6.5.0] - 2026-12-27
 
 ### Added

@@ -358,6 +358,20 @@ def test_a_comparison_does_not_replace_the_overall_total(prose, differs):
     assert answers.text_differs(said, answers.read_grade(said)) is differs
 
 
+@pytest.mark.parametrize(
+    ("prose", "differs"),
+    [
+        ("On October 30 there were 825 events.", True),
+        ("On October 30 there were 109 events.", False),
+        ("The weekly total was 825.", False),
+        ("The weekly total was 825. On October 30 there were 825 events.", True),
+    ],
+)
+def test_a_row_with_its_key_is_held_to_its_number(prose, differs):
+    said = f"{prose}\n{block('answered', rows=[['2026-10-30', 109]])}"
+    assert answers.text_differs(said, answers.read_grade(said)) is differs
+
+
 # A length of time, a year, and an amount.
 
 

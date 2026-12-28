@@ -332,3 +332,109 @@ def test_separate_aggregates_do_not_prove_an_overall_total(
     assert len(reply.windows) == len(calls)
     assert reply.check.issues == issues
     assert mark(reply, case(time, rows)) == ("ungraded" if issues else "correct")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("totals", [("week",), ("day",), ("week", "day")])
+@pytest.mark.parametrize("said", [109, RIGHT])
+def test_a_one_row_list_is_for_the_period_of_its_split(
+    models,  # noqa: F811
+    reverse,
+    totals,
+    said,
+):
+    # Only October 30 is below 110, but the list is still of the whole week.
+    having = [{"metric": "event_count", "op": "lt", "value": 110}]
+    daily = {**ASKED, "time": {**RANGE, "grain": "day"}, "having": having}
+    request = QueryRequest.model_validate(daily)
+    result = serve(events_pinot(), events_model()).query_metrics(request)
+    rows = semantic_answer("query_metrics", result)["rows"]
+    assert rows == [["2026-10-30", 109]]
+    ends = {"week": RANGE["end"], "day": "2026-10-31"}
+    calls = [
+        call("query_metrics", **daily),
+        *[
+            call("query_metrics", **ASKED, time={**RANGE, "end": ends[name]})
+            for name in totals
+        ],
+    ]
+    text = f"The weekly total was {said}.\n{block('answered', rows=rows)}"
+    model = Scripted(*calls[:: -1 if reverse else 1], Turn(text))
+    runner = AgentRunner(model, events_pinot(), models, review=False)
+    reply = runner(trial("C"), "?", [])
+    proven = said == RIGHT and "week" in totals
+
+    assert reply.check.issues == ([] if proven else ["unproven_total"])
+    wanted = case(daily["time"], rows)
+    assert mark(reply, wanted) == ("correct" if proven else "ungraded")
+
+
+@pytest.mark.parametrize(
+    ("prose", "issues"),
+    [
+        (
+            "The weekly total was 109, of which 109 were on October 30.",
+            ["unproven_total"],
+        ),
+        ("The weekly total was 825, of which 109 were on October 30.", []),
+        ("October 30 had 109 events, for a weekly total of 109.", ["unproven_total"]),
+        ("October 30 had 109 events, for a weekly total of 825.", []),
+        ("The total for the week of October 30 was 109.", ["unproven_total"]),
+        ("The total for the week of October 30 was 825.", []),
+        ("The total was 825 that Friday.", ["text_differs"]),
+        ("The total was 825 on Friday, October 30.", ["text_differs"]),
+        ("The highest daily total was 825.", ["text_differs"]),
+        ("The total for October 31 was 825.", ["text_differs"]),
+        (
+            "For October 30, the total was 825. Correction, the weekly total was 825. "
+            "For October 30, the total was 109.",
+            ["text_differs"],
+        ),
+        (
+            "For October 30, the total was 825. Correction, the total was 109. "
+            "The weekly total was 825.",
+            [],
+        ),
+    ],
+)
+def test_daily_and_weekly_totals_have_separate_evidence(models, prose, issues):  # noqa: F811
+    rows = [["2026-10-30", 109]]
+    daily = {
+        **ASKED,
+        "time": {**RANGE, "grain": "day"},
+        "having": [{"metric": "event_count", "op": "lt", "value": 110}],
+    }
+    model = Scripted(
+        call("query_metrics", **daily),
+        call("query_metrics", **ASKED, time={**RANGE, "end": "2026-10-31"}),
+        call("query_metrics", **ASKED, time=RANGE),
+        Turn(f"{prose}\n{block('answered', rows=rows)}"),
+    )
+    runner = AgentRunner(model, events_pinot(), models, review=False)
+    reply = runner(trial("C"), "?", [])
+    assert reply.check.issues == issues
+    assert mark(reply, case(daily["time"], rows)) == (
+        "ungraded" if issues else "correct"
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_splits_with_the_same_row_do_not_establish_one_period(models, reverse):  # noqa: F811
+    rows = [["2026-10-30", 109]]
+    day = {**RANGE, "end": "2026-10-31"}
+    daily = {
+        **ASKED,
+        "time": {**RANGE, "grain": "day"},
+        "having": [{"metric": "event_count", "op": "lt", "value": 110}],
+    }
+    calls = [
+        call("query_metrics", **daily),
+        call("query_metrics", **ASKED, time={**day, "grain": "day"}),
+        call("query_metrics", **ASKED, time=day),
+    ]
+    text = f"The weekly total was 109.\n{block('answered', rows=rows)}"
+    model = Scripted(*calls[:: -1 if reverse else 1], Turn(text))
+    runner = AgentRunner(model, events_pinot(), models, review=False)
+    reply = runner(trial("C"), "?", [])
+    assert reply.check.issues == ["unproven_total"]
+    assert mark(reply, case(daily["time"], rows)) == "ungraded"

@@ -219,8 +219,10 @@ def test_a_wrong_total_next_to_right_rows_is_questioned(models, arm, repair):  #
     reply, model = run(models, call("query_metrics", **DAILY), *first, said, arm=arm)
 
     assert reply.check.issues == ["unproven_total"] and len(reply.check.drafts) == 1
-    shown = json.dumps([messages for messages, _ in model.seen])
-    assert "overall total" in shown and str(RIGHT) not in shown
+    # Check the review prompt. Tool timestamps can contain "825" milliseconds.
+    prompt = model.seen[-1][0][-1]
+    assert prompt["role"] == "user" and "overall total" in prompt["content"]
+    assert str(RIGHT) not in prompt["content"]
     assert label(reply, case(DAILY, ROWS)) == "ungraded"
 
 
@@ -358,6 +360,98 @@ def test_a_comparison_does_not_replace_the_overall_total(prose, differs):
     assert answers.text_differs(said, answers.read_grade(said)) is differs
 
 
+@pytest.mark.parametrize(
+    ("prose", "differs"),
+    [
+        ("On October 30 there were 825 events.", True),
+        ("On October 30 there were 109 events.", False),
+        ("The weekly total was 825.", False),
+        ("The weekly total was 825. On October 30 there were 825 events.", True),
+        ("The total on October 30 was 825.", True),
+        ("The total on October 30 was 109.", False),
+        ("The total was 825 on October 30.", True),
+        ("On October 30, the total was 825.", True),
+        ("The total on October 30 was 109, and the weekly total was 825.", False),
+        ("The total from October 30 to November 5 was 825.", False),
+        ("The total was 825 for October 30 through November 5.", False),
+        ("The weekly total was 109.", False),
+    ],
+)
+def test_a_row_with_its_key_is_held_to_its_number(prose, differs):
+    said = f"{prose}\n{block('answered', rows=[['2026-10-30', 109]])}"
+    assert answers.text_differs(said, answers.read_grade(said)) is differs
+
+
+@pytest.mark.parametrize("key", ["Oslo", "New York", "Friday", None])
+@pytest.mark.parametrize(
+    ("prose", "differs"),
+    [
+        ("The total for {} was 825.", True),
+        ("The total for {} was 109.", False),
+        ("The total was 825 for {}.", True),
+        ("There were 825 in total for {}.", True),
+        ("The total was 109 for {}, total overall was 825.", False),
+        ("Compared with a total of 825 overall, the total for {} was 825.", True),
+        ("The total for {} was 109, while the weekly total was 825.", False),
+        ("The weekly total was 825.", False),
+        ("The weekly total was 109.", False),
+    ],
+)
+def test_a_named_total_is_held_to_the_row_of_its_key(key, prose, differs):
+    said = prose.format("UNKNOWN" if key is None else key)
+    said = f"{said}\n{block('answered', rows=[[key, 109]])}"
+    assert answers.text_differs(said, answers.read_grade(said)) is differs
+
+
+@pytest.mark.parametrize("key", ["Oslo", "New York", "Friday", "2026-10-30"])
+@pytest.mark.parametrize(
+    ("prose", "differs", "overall"),
+    [
+        # A correction that names nothing new keeps the scope of what it corrects.
+        ("For {}, the total was 825, actually the total was 109.", False, []),
+        ("For {}, the total was 825. Correction, the total was 109.", False, []),
+        ("For {}, the total was 825. Correction: 109.", False, []),
+        ("The total for {} was 825 events. Actually, the total was 109.", False, []),
+        ("For {}, the total was 109, actually the total was 825.", True, ["825"]),
+        ("For {}, the total was 109. Correction, the total was 825.", True, ["825"]),
+        # One that switches the scope leaves the other total as it was.
+        (
+            "For {}, the total was 825. Correction, the weekly total was 825.",
+            True,
+            ["825", "825"],
+        ),
+        (
+            "For {}, the total was 109. Correction, the weekly total was 825.",
+            False,
+            ["825"],
+        ),
+        (
+            "For {}, the total was 109. Correction, the total was 825 across all.",
+            False,
+            ["825"],
+        ),
+        (
+            "The weekly total was 825. Correction, the total for {} was 109.",
+            False,
+            ["825"],
+        ),
+        (
+            "The weekly total was 999. Correction, the total was 825. "
+            "For {}, the total was 109.",
+            False,
+            ["825"],
+        ),
+    ],
+)
+def test_a_correction_keeps_the_scope_of_its_total(key, prose, differs, overall):
+    named = "October 30" if key == "2026-10-30" else key
+    prose, rows = prose.format(named), [[key, 109]]
+    said = f"{prose}\n{block('answered', rows=rows)}"
+    assert answers.text_differs(said, answers.read_grade(said)) is differs
+    found = claims.overall_totals(prose, rows)
+    assert sorted({n["number"] for n in found}) == sorted(set(overall))
+
+
 # A length of time, a year, and an amount.
 
 
@@ -384,3 +478,92 @@ def test_a_comparison_does_not_replace_the_overall_total(prose, differs):
 def test_a_length_is_told_apart_from_an_amount(prose, value, differs):
     said = f"{prose}\n{block('answered', rows=[[value]])}"
     assert answers.text_differs(said, answers.read_grade(said)) is differs
+
+
+@pytest.mark.parametrize(
+    ("key", "template"),
+    [
+        ("Oslo", 'The total was {} for "Oslo".'),
+        ("New York", "The total was {} for 'New York'."),
+        ("IN", "The total for IN was {}."),
+        ("IN", "The total was {} for IN."),
+        ("A", "The total for A was {}."),
+        ("Black Friday", "The total for Black Friday was {}."),
+        ("Black Friday", "The total was {} for Black Friday."),
+        ("2026-10-30", "The total was {} that Friday."),
+        ("2026-10-30", "The total was {} on Friday, October 30."),
+        ("2026-10-30", "The highest daily total was {}."),
+        ("2026-10-30", "The total for the day was {}."),
+        ("2026-10-30", "The daily total was {}."),
+        ("2026-10-30", "The overall total for October 30 was {}."),
+        ("2026-10-30", "The total was {} events for that day."),
+        ("Friday", "The total was {} that Friday."),
+    ],
+)
+@pytest.mark.parametrize("value", [109, 825])
+def test_a_named_row_is_not_the_weekly_aggregate(key, template, value):
+    rows = [[key, 109]]
+    prose = template.format(value)
+    text = f"{prose}\n{block('answered', rows=rows)}"
+    assert answers.text_differs(text, answers.read_grade(text)) is (value != 109)
+    if value == 109:
+        assert not claims.overall_totals(prose, rows)
+
+
+@pytest.mark.parametrize(
+    ("key", "prose"),
+    [
+        ("IN", "There were 825 in total."),
+        ("A", "A total of 825 events."),
+        ("Oslo", "The weekly total was 825, including Oslo."),
+        ("Black Friday", "The weekly total was 825."),
+        ("Oslo", "Oslo had 109 events, for an overall total of 825."),
+        ("2026-10-30", "The total for October 2026 was 825."),
+        ("2026-10-30", "The total for 2026-10 was 825."),
+        ("2026-10-30", "The total for 2026 was 825."),
+    ],
+)
+def test_a_wider_total_is_checked_separately(key, prose):
+    rows = [[key, 109]]
+    text = f"{prose}\n{block('answered', rows=rows)}"
+    assert not answers.text_differs(text, answers.read_grade(text))
+    assert [n["number"] for n in claims.overall_totals(prose, rows)] == ["825"]
+
+
+@pytest.mark.parametrize(
+    ("prose", "differs"),
+    [
+        ("The daily total was 825. Actually, the total was 109.", False),
+        ("The total on October 30 was 109. Correction: 825 events.", True),
+        ("For October 30, the total was 109. Actually, the daily total was 825.", True),
+        ("The total on October 30 was 109. The daily total was 825.", True),
+        (
+            "The total on October 30 was 109. Actually the total was 825 for that day.",
+            True,
+        ),
+    ],
+)
+def test_the_daily_total_still_refers_to_the_row(prose, differs):
+    rows = [["2026-10-30", 109]]
+    text = f"{prose}\n{block('answered', rows=rows)}"
+    assert answers.text_differs(text, answers.read_grade(text)) is differs
+    if not differs:
+        assert not claims.overall_totals(prose, rows)
+
+
+@pytest.mark.parametrize(
+    ("prose", "differs"),
+    [
+        ('The total was 825 for "Oslo". Actually, the total was 109.', False),
+        ('The total was 109 for "Oslo". Actually, the total was 825.', True),
+        ("The total for Bergen was 825.", True),
+        ("The total was 825 for Bergen.", True),
+        ("The total was 109 for Oslofjord.", True),
+    ],
+)
+def test_a_weekly_aggregate_cannot_confirm_a_different_group(prose, differs):
+    rows = [["Oslo", 109]]
+    text = f"{prose}\n{block('answered', rows=rows)}"
+    assert answers.text_differs(text, answers.read_grade(text)) is differs
+    if not differs:
+        assert not claims.overall_totals(prose, rows)

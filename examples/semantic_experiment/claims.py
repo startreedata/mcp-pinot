@@ -5,23 +5,27 @@ tell is left to a person: ``analysis.label`` then says ``ungraded``.
 """
 
 from collections.abc import Sequence
-from datetime import date
 import re
 from typing import Any
 
 from .answers import (
-    _CALENDAR,
+    _CELL_DATE,
+    _CLAUSE_END,
     _COMPARED,
     _CORRECTS,
+    _DATE,
     _DENIED,
+    _ONE_ROW,
     _PART,
     _SENTENCE_END,
     _SHOWN,
     PERIOD,
     Grade,
-    _covered,
-    _plain,
+    _dated,
+    _is_date,
+    _names_key,
     _prose,
+    _row_totals,
     _shows,
     _totals_said,
     number_of,
@@ -29,38 +33,6 @@ from .answers import (
 
 # How many stated totals of one text are looked at, from its end.
 _MOST_CLAIMS = 10
-_DATE = "\ue000"
-_CLAUSE_END = re.compile(
-    r";|\s+(?:but|while|whereas)\s+|\s+and\s+(?=(?:the|there|a|in total)\b)", re.I
-)
-_CONNECTS = re.compile(
-    r"\s*,?\s*(?:to|through|until|till|and|up to|[-\u2013\u2014])\s*"
-    r"(?:and including\s*)?",
-    re.IGNORECASE,
-)
-_BOUNDS = re.compile(
-    r"\b(?:since|from|to|until|till|through|after|before|starting|ending)\s*(?:on\s*)?$",
-    re.IGNORECASE,
-)
-_MONTH_SPAN = re.compile(r"\b(?:to|through|until|and)\b|[-\u2013]")
-# Words that say that a total is the one of a single row.
-_ONE_ROW = re.compile(
-    # "The last week" is what the list covers, and "the last day" one row of it.
-    rf"\b(?:first|last)\b(?!\s*(?:{PERIOD}|(?:week|month|year)\b))"
-    r"|\b(?:second|third|highest|lowest|largest|smallest|biggest|busiest|quietest|peak"
-    r"|top|best|worst|leading|subtotal)\b"
-    r"|\b(?:hourly|daily)\s+(?:\w{1,30}\s+){0,2}total\b"
-    r"|\btotal\b[^,]{0,80}\b(?:per|each|every)\b",
-    re.IGNORECASE,
-)
-_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-_DATES = re.compile(rf"{_CALENDAR.pattern}|\b(?i:{'|'.join(_DAYS)})\b")
-_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
-           "dec")  # fmt: skip
-_CELL_DATE = re.compile(r"(\d{4})-(\d{2})(?:-(\d{2}))?(?:$|[T ])")
-# Group names that are also words of any sentence about a total.
-_NO_NAMES = frozenset({"", "a", "all", "in", "is", "of", "the", "total", "was"})
-
 # Words with which a text says that its numbers are partial, approximate or unverified.
 _DISCLOSED = re.compile(
     r"\b(?:partial\w*|truncated|incomplete|unverified|approximat\w+|approx|roughly"
@@ -120,14 +92,21 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
     highest, isn't one. Neither are a part, a question, a percentage, or a number of
     rows, groups or units of time that the text names as such. As in ``_claimed``, a
     correction drops the totals of its kind that came before it, unless it is about
-    one row.
+    one row. Next to a list of one row, ``_row_totals`` says which totals are of that
+    row, and a correction of one of those drops only its like.
     """
-    # Keyed by whether a total is only there to compare, and by its words.
-    found: dict[tuple[bool, str], re.Match[str]] = {}
+    # Keyed by whether a total is only there to compare, whether it is said of the
+    # only row, and by its words.
+    found: dict[tuple[bool, bool, str], re.Match[str]] = {}
     prose, dates = _dated(text)
+    keyed = len(rows) == 1 and any(number_of(c) is None for c in rows[0])
+    scopes = _row_totals(prose, dates, list(rows[0])) if keyed else {}
     corrects = False
+    at = 0
     for sentence in _SENTENCE_END.split(prose):
         for clause in _CLAUSE_END.split(sentence):
+            at = prose.index(clause, at)
+            offset, at = at, at + len(clause)
             count = clause.count(_DATE)
             named, dates = dates[:count], dates[count:]
             partial = _PART.search(_DENIED.sub(" ", clause))
@@ -140,14 +119,24 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
                 corrects = corrects or bool(_CORRECTS.search(before))
                 if _counts_rows(clause, number):
                     continue
-                if _of_one_row(clause, number, named, rows):
-                    corrects = False
-                    continue
-                compared = bool(_COMPARED.search(before))
+                scoped = scopes.get(offset + number.start("number")) == "row"
+                compared = not scoped and bool(_COMPARED.search(before))
+                # For one keyed row use the same scope as text_differs. A
+                # different number later in this clause can name the same key.
+                if keyed:
+                    own = scoped and any(
+                        (n := number_of(c)) is not None and _shows(number, n)
+                        for c in rows[0]
+                    )
+                else:
+                    own = _of_one_row(clause, number, named, rows)
                 if corrects:
-                    found = {k: v for k, v in found.items() if k[0] != compared}
+                    dropped = (compared, scoped or own)
+                    found = {k: v for k, v in found.items() if k[:2] != dropped}
                     corrects = False
-                found[compared, number[0]] = number
+                if own:
+                    continue
+                found[compared, scoped, number[0]] = number
                 if len(found) > _MOST_CLAIMS:
                     del found[next(iter(found))]
             corrects = corrects or bool(_CORRECTS.search(clause[end:]))
@@ -158,26 +147,6 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
             ):
                 corrects = False
     return list(found.values())
-
-
-def _dated(text: str) -> tuple[str, list[str]]:
-    """Put a mark in place of each date, and list what each says.
-
-    A date that is an end of a range says nothing of one row, so it is an empty text.
-    """
-    plain = _plain(text).replace(_DATE, " ")
-    found = list(_DATES.finditer(plain))
-    said = [match[0] for match in found]
-    for at, match in enumerate(found):
-        if match[0][0].isalpha() and _MONTH_SPAN.search(match[0]):
-            said[at] = ""
-        if _BOUNDS.search(plain[max(0, match.start() - 20) : match.start()]):
-            said[at] = ""
-        if at and match.start() - found[at - 1].end() < 30:
-            between = plain[found[at - 1].end() : match.start()]
-            if _CONNECTS.fullmatch(between):
-                said[at - 1] = said[at] = ""
-    return _covered(_DATES.sub(f" {_DATE} ", plain)), said
 
 
 def _counts_rows(clause: str, number: re.Match[str]) -> bool:
@@ -211,20 +180,14 @@ def _of_one_row(
         return True  # Several totals side by side, and no key.
     if _ONE_ROW.search(clause):
         return True
-    words = clause.casefold()
     for row in own:
         for cell in row:
-            name = "unknown" if cell is None else str(cell).casefold()
             if isinstance(cell, str) and _CELL_DATE.match(cell):
                 if any(_only(said, cell, rows) for said in dates if said):
                     return True
-            elif name in _DAYS and any(name == said.casefold() for said in dates):
-                return True
             elif (n := number_of(cell)) is not None and _shows(number, n):
                 continue
-            elif name not in _NO_NAMES and re.search(
-                rf"(?<!\w){re.escape(name)}(?!\w)", words
-            ):
+            elif _names_key(cell, clause, list(dates)):
                 return True
     return False
 
@@ -235,43 +198,3 @@ def _only(said: str, cell: str, rows: Sequence[Sequence[Any]]) -> bool:
         return False
     same = [r for r in rows if any(isinstance(c, str) and _is_date(said, c) for c in r)]
     return len(same) == 1
-
-
-def _is_date(said: str, cell: str, *, at_start: bool = False) -> bool:
-    """Tell whether a date in prose, or a day of the week, fits the date of a cell.
-
-    A row for a month or year starts on its first day. Other rows anywhere in the
-    same period mean that its name alone does not single out that row.
-    """
-    found = _CELL_DATE.match(cell)
-    if found is None:
-        return False
-    year, month, day = found[1], found[2], found[3] or "01"
-    weekday = said.casefold()
-    if weekday in _DAYS:
-        try:
-            return date(int(year), int(month), int(day)).weekday() == _DAYS.index(
-                weekday
-            )
-        except ValueError:
-            return False
-    if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", said):
-        return cell[11:].startswith(said.zfill(5)[:5])
-    if re.match(r"\d{4}-\d{2}", said):
-        if len(said) > 10:
-            return cell.replace(" ", "T").startswith(said.replace(" ", "T")[:16])
-        if len(said) == 7:
-            return f"{year}-{month}" == said and (not at_start or day == "01")
-        return f"{year}-{month}-{day}" == said
-    named = re.search(r"\b(" + "|".join(_MONTHS) + r")[a-z]*", said, re.IGNORECASE)
-    years = re.search(r"\d{4}", said)
-    if years and years[0] != year:
-        return False
-    if named is None:
-        return bool(years) and (not at_start or (month, day) == ("01", "01"))
-    days = re.search(r"(?<!\d)\d{1,2}(?!\d)", said)
-    if month != f"{_MONTHS.index(named[1].lower()) + 1:02}":
-        return False
-    if days:
-        return int(day) == int(days[0])
-    return not at_start or day == "01"

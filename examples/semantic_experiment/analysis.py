@@ -29,6 +29,7 @@ from mcp_pinot.semantic.evaluation import (
     _read,
     _validated,
 )
+from mcp_pinot.semantic.request import TimeSpec
 from mcp_pinot.semantic.timeline import load_zone, parse_instant
 
 from .answers import (
@@ -154,9 +155,13 @@ def label(
 
 def _asks_split(case: Case) -> bool:
     """Tell whether a case asks about groups or units of time."""
-    time = case.arguments.get("time")
-    grain = time.get("grain", "total") if isinstance(time, Mapping) else "total"
-    return bool(case.arguments.get("dimensions")) or grain != "total"
+    if case.arguments.get("dimensions"):
+        return True
+    try:
+        spec = TimeSpec.model_validate(case.arguments.get("time") or {})
+        return spec.grain != "total"
+    except ValueError:
+        return False
 
 
 def _other_period(case: Case, grade: Grade, answer: Answer, needed: bool) -> bool:
@@ -169,14 +174,14 @@ def _other_period(case: Case, grade: Grade, answer: Answer, needed: bool) -> boo
     """
     time = case.arguments.get("time")
     rows = case.expect.rows
-    if not isinstance(time, Mapping) or not rows or len(rows) != 1 or len(rows[0]) != 1:
+    if not time or not rows or len(rows) != 1 or len(rows[0]) != 1:
         return False
-    span = time.get("range", time)
-    if (
-        not isinstance(span, Mapping)
-        or time.get("grain", "total") != "total"
-        or not {"start", "end"} <= set(span)
-    ):
+    try:
+        spec = TimeSpec.model_validate(time)
+    except ValueError:
+        return True
+    span = spec.range
+    if spec.grain != "total" or not (span.start and span.end):
         return False
     number = number_of(grade.rows[0][0]) if grade.rows else None
     if number is None:
@@ -197,10 +202,10 @@ def _other_period(case: Case, grade: Grade, answer: Answer, needed: bool) -> boo
     ]
 
     def covers(window: Window) -> bool:
-        zone = load_zone(time.get("zone") or window.zone)
+        zone = load_zone(spec.zone or window.zone)
         return all(
             parse_instant(getattr(window, edge), zone)
-            == parse_instant(span[edge], zone)
+            == parse_instant(getattr(span, edge), zone)
             for edge in ("start", "end")
         )
 

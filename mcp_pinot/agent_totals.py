@@ -19,7 +19,7 @@ from .semantic.deadlines import agent_budget, cost_scope
 from .semantic.request import QueryRequest, TimeRange, misfits
 from .semantic.service import QUERY, UNREACHABLE, Service
 from .semantic.source import TRANSPORT_TIMEOUTS, CheckFailedError
-from .semantic.timeline import bucket_start, load_zone, shift
+from .semantic.timeline import HOUR, bucket_start, load_zone, shift
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _WHICH = "Which metric, filters and time should the one total cover?"
@@ -96,7 +96,8 @@ def period(
 
     ``unit`` is hour, day, week or month, and ``to_date`` is day, week or month. They
     are read as ``query_metrics`` reads them, so ``months`` and ``Month`` are a month.
-    Any other unit, and a mix of the two forms, raise ValueError.
+    Any other unit and a mix of the two forms raise ValueError. So does a clock
+    change that makes the resolved hours differ from the elapsed hours requested.
     """
     if now.utcoffset() is None:
         raise ValueError("now needs a time zone")
@@ -118,9 +119,13 @@ def period(
     if asked.to_date is not None:
         return at(bucket_start(instant, asked.to_date, place)), at(instant)
     end = bucket_start(instant, asked.unit, place)
-    return at(shift(end, -asked.last, asked.unit, place)), at(end)
+    start = shift(end, -asked.last, asked.unit, place)
+    if asked.unit == "hour" and end - start != asked.last * HOUR:
+        raise ValueError("a clock change prevents resolving whole hours in this zone")
+    return at(start), at(end)
 
 
+@agent_budget()
 def total_reply(
     intent: TotalIntent | None,
     service: Service,
@@ -140,8 +145,8 @@ def total_reply(
     what the user wants. After the user answers a question, build a new intent, so that
     evidence for the old one no longer fits.
 
-    A filter on a TIMESTAMP dimension is compared by its instants, so the intent with
-    filters reads the schema of the table, if the service doesn't have it yet.
+    A filtered intent reads the schema to compare values in their column types.
+    This check and the query share one time budget.
     """
     if intent is None:
         return TotalReply("clarify", _WHICH)
@@ -155,15 +160,14 @@ def total_reply(
         "filters": intent.filters,
         "zone": intent.zone,
     }
-    times = {}
+    types = {}
     if intent.filters:
         try:
-            with agent_budget():
-                times = service.time_zones(intent.dataset)
+            types = service.filter_types(intent.dataset)
         except (TimeoutError, CheckFailedError, *TRANSPORT_TIMEOUTS, *UNREACHABLE):
             pass  # Without the types, values only match as written.
     for answer in reversed(evidence):
-        if text := _total_text(answer, **want, times=times):
+        if text := _total_text(answer, **want, types=types):
             return TotalReply("answered", text, answer)
     time = {"start": intent.start.isoformat(), "end": intent.end.isoformat()}
     if intent.zone:
@@ -177,12 +181,12 @@ def total_reply(
         }
     )
     try:
-        with agent_budget(), cost_scope(service.cost_classes):
+        with cost_scope(service.cost_classes):
             answer = semantic_answer(QUERY, service.query_metrics(request))
     except (TimeoutError, CheckFailedError, *TRANSPORT_TIMEOUTS, *UNREACHABLE):
         # The words of the error can name servers and tables, so none are passed on.
         return TotalReply("declined", _UNAVAILABLE, queried=True)
-    if text := _total_text(answer, **want, max_lag=intent.max_lag, times=times):
+    if text := _total_text(answer, **want, max_lag=intent.max_lag, types=types):
         return TotalReply("answered", text, answer, True)
     if answer["verdict"] == "needs_clarification":
         asked = [str(item.get("question", "")) for item in answer.get("questions", [])]

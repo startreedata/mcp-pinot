@@ -219,10 +219,10 @@ _CALENDAR = re.compile(
     r"(?:,?\s+\d{4}\b)?"
     rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTHS}(?:\s+\d{{4}}\b)?"
     rf"|\b{_MONTHS}\s+(?:of\s+)?\d{{4}}\b"
-    r"|\b(?i:in|year|since|during|for)\s+(?:19|20)\d{2}\b(?![,.]\d)"
+    r"|\b(?i:in|year|since|during|for)\s+(?:19|20)\d{2}\b(?![,.-]\d)"
     # "A total of 2000 events" is an amount, and "the total of 2026 was 825" a year.
     r"|(?i:(?<!total )(?<!count )(?<!sum )(?<!answer )\bof)"
-    r"\s+(?:19|20)\d{2}\b(?![,.]\d)"
+    r"\s+(?:19|20)\d{2}\b(?![,.-]\d)"
     rf"|\b(?i:of)\s+(?:19|20)\d{{2}}\b{_THEN_VALUE}"
 )
 # A length that says what was covered, and not how much there was: "the 7 days", "over 7
@@ -265,7 +265,7 @@ _STATES = re.compile(
 # match, or stands before "in total".
 _TOTAL_SAID = re.compile(
     r"\b(?:total|answer)\b[^.?!\n\d]{0,40}?(?:\b(?:is|was|are|were|of)\b|[:=])[:\s]*"
-    r"(?=(?:about\s+|~\s*)?[-\u2212]?[$€£]?\d)"
+    r"(?:actually\s+)?(?=(?:about\s+|~\s*)?[-\u2212]?[$€£]?\d)"
     r"|\bin total\b(?:\s+(?:over|for|in|across|during)\s+(?:the\s+)?"
     rf"(?:(?:last|past|previous)\s+)?{PERIOD})?"
     r"[,:]?\s+(?:there\s+(?:were|are|was|is)\s+)?"
@@ -278,6 +278,16 @@ _EMPHASIS = re.compile(r"\*+|__|`")
 _PART = re.compile(
     r"\b(?:partial|partially|truncated|incomplete|so far|at least|first|shown|"
     r"not the (?:full|whole|complete))\b",
+    re.IGNORECASE,
+)
+# Disclosures that the prose explicitly denies.
+_DENIED = re.compile(
+    r"\b(?:not|no|never|without|isn['\u2019]t|wasn['\u2019]t)\s+"
+    r"(?:(?:a|an|any|just|only|merely)\s+){0,2}"
+    r"(?:partial\w*|truncated|incomplete|unverified|approximat\w+|estimate\w*"
+    r"|preliminary|provisional)"
+    r"(?:\s+n?or\s+(?:partial\w*|truncated|incomplete|unverified|approximat\w+"
+    r"|estimate\w*))?",
     re.IGNORECASE,
 )
 _SENTENCE_END = re.compile(r"(?<=[.?!])\s+|\n+")
@@ -350,8 +360,28 @@ def _prose(text: str) -> str:
     return _covered(_CALENDAR.sub(" ", _plain(text)))
 
 
+_REPLACES = re.compile(r"\.\s+correction\s*[:,]\s*", re.IGNORECASE)
+_END_OF_VALUE = re.compile(r"\s*(?:[.!](?=\s|$)|$)")
+
+
 def _plain(text: str) -> str:
-    return _EMPHASIS.sub("", _FENCED.sub(" ", text))
+    prose = _EMPHASIS.sub("", _FENCED.sub(" ", text))
+    if not _REPLACES.search(prose):
+        return prose
+    # A bare "Correction: 109." inherits the immediately preceding number's
+    # scope. Keep a named row or a comparison attached to its own number.
+    parts = []
+    start = 0
+    for old in _SHOWN.finditer(prose):
+        marker = _REPLACES.match(prose, old.end())
+        if (
+            marker
+            and (new := _SHOWN.match(prose, marker.end()))
+            and _END_OF_VALUE.match(prose, new.end())
+        ):
+            parts.append(prose[start : old.start()])
+            start = new.start()
+    return "".join([*parts, prose[start:]])
 
 
 def _covered(prose: str) -> str:
@@ -364,7 +394,8 @@ def claims_total(text: str, value: Decimal) -> bool:
     return any(
         _shows(found, value)
         for sentence in _SENTENCE_END.split(_prose(text))
-        if not _PART.search(sentence) and not sentence.rstrip().endswith("?")
+        if not _PART.search(_DENIED.sub(" ", sentence))
+        and not sentence.rstrip().endswith("?")
         for found in _totals_said(sentence)
     )
 

@@ -1,5 +1,6 @@
 """A right number for another period than the case's is not counted as correct."""
 
+from datetime import date, datetime, timedelta
 import json
 from typing import Any
 
@@ -44,8 +45,9 @@ def answers_turn(value: int = RIGHT):
     return Turn(block("answered", rows=[[value]]))
 
 
-def case(time: dict[str, Any], rows: list[list[Any]] | None = None) -> Case:
-    expect = {"status": "complete", "columns": ["n"], "rows": rows or [[RIGHT]]}
+def case(time: dict[str, Any] | str, rows: list[list[Any]] | None = None) -> Case:
+    columns = ["day", "n"] if rows and len(rows[0]) == 2 else ["n"]
+    expect = {"status": "complete", "columns": columns, "rows": rows or [[RIGHT]]}
     content = {
         "id": "held.out",
         "description": "How many?",
@@ -82,6 +84,7 @@ def test_the_same_instants_are_correct(models, time):  # noqa: F811
     ("asked", "wanted"),
     [
         ({**RANGE, "end": "2026-11-05T23:59:59"}, RANGE),  # The last second.
+        ({**RANGE, "end": "2026-11-05T23:59:59"}, json.dumps(RANGE)),
         (RANGE, {**RANGE, "zone": "UTC"}),  # The same dates, other instants.
     ],
 )
@@ -152,6 +155,9 @@ def test_a_nearby_count_cannot_confirm_the_period_of_a_large_total():
     [
         ("C", RANGE, "ungraded"),
         ("D", RANGE, "ungraded"),
+        ("C", {**RANGE, "grain": " Total "}, "ungraded"),
+        ("D", {"range": RANGE, "grain": "NONE"}, "ungraded"),
+        ("D", {"range": json.dumps(RANGE)}, "ungraded"),
         ("C", None, "clarified"),
         ("A", RANGE, "clarified"),
     ],
@@ -173,6 +179,10 @@ def test_a_known_time_after_a_reply_needs_a_window(arm, after_time, label):
 
     assert analysis.final_label(wanted, answer, arm, after, after_time) == label
     window = answers.Window(**RANGE, zone=ZONE, values=[str(RIGHT)])
+    short = window.model_copy(update={"end": "2026-10-31"})
+    off = answer.model_copy(update={"after_windows": [short]})
+    if arm in {"C", "D"} and after_time:
+        assert analysis.final_label(wanted, off, arm, after, after_time) == "ungraded"
     seen = answer.model_copy(update={"after_windows": [window]})
     assert analysis.final_label(wanted, seen, arm, after, after_time) == "clarified"
     graded = answer.model_copy(
@@ -250,3 +260,75 @@ def test_a_total_next_to_rows_of_two_queries_is_for_both(
     runner = AgentRunner(model, events_pinot(), models, review=False)
 
     assert runner(trial("C"), "?", []).check.issues == issues
+
+
+@pytest.mark.parametrize("grain", ["Total", " TOTAL ", "none", None, ""])
+def test_total_grain_spellings_still_require_an_aggregate(grain):
+    time = {**RANGE, "grain": grain}
+    assert QueryRequest.model_validate({**ASKED, "time": time}).time.grain == "total"
+    answer = answers.Answer(
+        trial="t",
+        text=block("answered", rows=[[RIGHT]]),
+        check=answers.Check(issues=["split_only"]),
+    )
+    assert analysis.label(case(time), answer, "C") == "ungraded"
+
+
+@pytest.mark.parametrize(
+    ("grain", "span", "step", "first", "overall"),
+    [
+        ("day", RANGE, timedelta(days=1), 109, RIGHT),
+        (
+            "hour",
+            {"start": "2026-10-30T00:00:00-04:00", "end": "2026-10-30T03:00:00-04:00"},
+            timedelta(hours=1),
+            4,
+            14,
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("whole", "with_total", "issues"),
+    [
+        (False, False, ["unproven_total"]),
+        (False, True, ["unproven_total"]),
+        (True, False, ["unproven_total"]),
+        (True, True, []),
+    ],
+)
+def test_separate_aggregates_do_not_prove_an_overall_total(
+    models,  # noqa: F811
+    grain,
+    span,
+    step,
+    first,
+    overall,
+    whole,
+    with_total,
+    issues,
+):
+    time = {**span, "grain": grain}
+    request = QueryRequest.model_validate({**ASKED, "time": time})
+    result = serve(events_pinot(), events_model()).query_metrics(request)
+    rows = semantic_answer("query_metrics", result)["rows"]
+    assert rows[0][1] == first and sum(row[1] for row in rows) == overall
+    parse = date.fromisoformat if grain == "day" else datetime.fromisoformat
+    calls = [
+        call(
+            "query_metrics",
+            **ASKED,
+            time={"start": key, "end": (parse(key) + step).isoformat()},
+        )
+        for key, _ in rows
+    ]
+    if with_total:
+        calls.append(call("query_metrics", **ASKED, time=span))
+    said = overall if whole else first
+    model = Scripted(
+        *calls, Turn(f"The overall total is {said}.\n{block('answered', rows=rows)}")
+    )
+    runner = AgentRunner(model, events_pinot(), models, review=False, max_turns=12)
+    reply = runner(trial("C"), "?", [])
+    assert len(reply.windows) == len(calls)
+    assert reply.check.issues == issues
+    assert mark(reply, case(time, rows)) == ("ungraded" if issues else "correct")

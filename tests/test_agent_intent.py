@@ -167,6 +167,7 @@ def test_an_old_empty_result_does_not_back_a_later_empty_answer():
     [
         ("There were {n} events in total.", ["truncated_only"]),
         ("The total is {n}.", ["truncated_only"]),
+        ("The total is {n}, not a partial result.", ["truncated_only"]),
         ("The partial total is {n}.", []),
         ("The first day had {n}; the result is truncated.", []),
     ],
@@ -443,6 +444,52 @@ def test_a_text_that_looks_like_a_time_is_compared_as_written():
     assert single_total(reply.answer, **want, filters=spelled) is None
 
 
+@pytest.mark.parametrize(
+    ("dimension", "value", "stored", "total"),
+    [("score", "1", "1.0", 211), ("level", "1.0", "1", 291)],
+)
+def test_numeric_bounds_are_compared_in_the_type_of_the_column(
+    dimension, value, stored, total
+):
+    model = events_model()
+    model["dimensions"].append({"id": "score", "column": "score"})
+    service = serve(events_pinot(), model)
+    wanted = intent(filters=at(value, "gte", dimension))
+    reply = total_reply(wanted, service)
+
+    assert reply.status == "answered" and reply.answer["rows"] == [[total]]
+    assert reply.answer["request"]["filters"][0]["values"] == [stored]
+    assert not total_reply(wanted, service, [reply.answer]).queried
+    changed = intent(filters=at("2", "gte", dimension))
+    assert total_reply(changed, service, [reply.answer]).queried
+
+
+def test_schema_and_query_share_one_budget(monkeypatch):
+    pinot = events_pinot()
+    service = serve(pinot, events_model())
+    now = 1000.0
+    read = pinot.get_table_definition
+
+    def slow_schema(table):
+        nonlocal now
+        now += 3.9
+        return read(table)
+
+    def slow_check(sql, payload):
+        nonlocal now
+        if len(pinot.queries) == 1:
+            now += 1.5
+
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    monkeypatch.setattr(pinot, "get_table_definition", slow_schema)
+    pinot.tamper = slow_check
+    reply = total_reply(intent(filters=IOS), service)
+
+    assert reply.status == "declined"
+    [check] = pinot.queries
+    assert 0 < check.timeout_ms <= 601
+
+
 def test_the_host_asks_or_declines_instead_of_guessing():
     service = serve(events_pinot(), events_model())
     assert total_reply(None, service).status == "clarify"
@@ -509,6 +556,26 @@ def test_a_period_reads_its_unit_as_the_service_does(last, unit):
 def test_a_period_that_is_not_known_or_mixed_is_an_error(form):
     with pytest.raises(ValueError, match=r"unit|last|to_date"):
         period(now=START, zone="UTC", **form)
+
+
+@pytest.mark.parametrize("now", ["2026-10-03T15:45:00Z", "2026-04-04T15:15:00Z"])
+def test_a_half_hour_clock_change_cannot_make_one_hour_into_ninety_minutes(now):
+    with pytest.raises(ValueError, match="whole hours"):
+        period(
+            now=datetime.fromisoformat(now),
+            zone="Australia/Lord_Howe",
+            last=1,
+            unit="hour",
+        )
+
+
+@pytest.mark.parametrize("now", ["2026-03-08T07:30:00Z", "2026-11-01T06:30:00Z"])
+def test_a_whole_hour_survives_a_skipped_or_repeated_hour(now):
+    start, end = period(
+        now=datetime.fromisoformat(now), zone="America/New_York", last=1, unit="hour"
+    )
+    assert end.timestamp() - start.timestamp() == 3600
+    assert start.utcoffset() != end.utcoffset()
 
 
 def test_periods_to_date_are_read_as_the_service_does():

@@ -132,6 +132,11 @@ def _entries(
                 entry["after_expect"] = gold
                 asked = after.get("arguments")
                 time = asked.get("time") if isinstance(asked, dict) else None
+                if isinstance(time, str) and time.strip():
+                    try:
+                        time = json.loads(time)
+                    except (ValueError, RecursionError):
+                        found.append(f"{name}: unreadable time in after_reply")
                 if isinstance(time, dict) and time:
                     entry["after_time"] = time
             else:

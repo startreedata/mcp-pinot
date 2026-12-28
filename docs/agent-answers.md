@@ -143,14 +143,19 @@ envelope, with SQL: keep it out of what the user sees.
   model's own default filters are not among them.
 - A value of a `TIMESTAMP` dimension can be written with any offset. `total_reply`
   compares the instants, and reads a time without an offset in the intent's `zone`, or
-  else the dataset's. `STRING` values, also ones that look like times, are compared as
-  written.
+  else the dataset's. It compares numeric and boolean filters in the column's type,
+  so a bound of `1` on a `DOUBLE` matches `1.0`. It compares `STRING` values as written,
+  even when they look like numbers or times. Reading the schema and running the query
+  share the same 4500 ms budget.
 
 `period` resolves `last` with `unit`, or `to_date`, from an anchor `now` that the host
 trusts, and the user's zone. It reads units as `query_metrics` does: `hour`, `day`, `week`
 or `month` for `unit`, and `day`, `week` or `month` for `to_date`, also in the plural or
 with capitals. Any other unit, such as `quarter`, and a mix of the two forms raise
-`ValueError`, so catch it and ask the user. Right when a day, week or month begins, the
+`ValueError`, so catch it and ask the user. The helper also raises `ValueError` if a
+clock change makes the requested hours longer or shorter than 60 minutes each, as
+can happen on Lord Howe Island. In that case ask for explicit start and end times.
+Right when a day, week or month begins, the
 period to date is empty: `start` equals `end`. `total_reply` then declines without a
 query. A `start` after `end` is still a `ValueError`. The zone is an IANA name or UTC,
 which can also be written `Z` or `Etc/UTC`.

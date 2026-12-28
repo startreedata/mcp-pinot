@@ -425,3 +425,82 @@ def test_sql_says_in_dates_which_time_it_covers(zone, start, end, text):
     assert first.date().isoformat() == start
     assert text in render_answer(answer)
     assert not any("GROUP BY" in item for item in answer["notices"])
+
+
+@pytest.mark.parametrize(
+    ("prose", "differs"),
+    [
+        ("The total was 825. Correction: 109.", True),
+        ("The total was 109. Correction: 825.", False),
+        ("The total was 825. Correction: the total is actually 109.", True),
+        ("The total was 109. Correction: the total is actually 825.", False),
+        ("The total was 825. Correction: 109 on Friday.", False),
+        ("The total was 109. Correction: 825 on Friday.", True),
+        ("The total was 825. Yesterday's total was 110. Correction: 109.", False),
+    ],
+)
+def test_a_bare_number_can_correct_the_preceding_total(models, prose, differs):  # noqa: F811
+    reply, _ = run(
+        models,
+        call("query_metrics", **TOTAL),
+        answered(RIGHT, text=prose),
+        review=False,
+    )
+    assert reply.check.issues == (["text_differs"] if differs else [])
+    assert mark(reply) == ("ungraded" if differs else "correct")
+
+
+@pytest.mark.parametrize(
+    ("said", "with_day", "issues"),
+    [
+        ("The total is 109.", False, ["unproven_total"]),
+        ("The total is 109.", True, ["unproven_total"]),
+        ("No matching rows.", False, []),
+    ],
+)
+def test_an_empty_list_still_needs_evidence_for_a_total(
+    models,  # noqa: F811
+    said,
+    with_day,
+    issues,
+):
+    time = {
+        "start": "2026-10-30T00:01:00",
+        "end": "2026-10-30T00:01:01",
+        "grain": "day",
+    }
+    assert ask(time=time)["rows"] == []
+    calls = [call("query_metrics", **ASKED, time=time)]
+    if with_day:
+        day = {"start": "2026-10-30", "end": "2026-10-31"}
+        calls.append(call("query_metrics", **ASKED, time=day))
+    reply, _ = run(
+        models,
+        *calls,
+        Turn(f"{said}\n{block('answered', rows=[])}"),
+        review=False,
+    )
+    assert reply.check.issues == issues
+    assert mark(reply, []) == ("ungraded" if issues else "correct")
+
+
+@pytest.mark.parametrize(
+    ("said", "issues"),
+    [
+        ("The total was 825. Correction: 109.", ["unproven_total"]),
+        ("The total was 109. Correction: 825.", []),
+        ("The total was 825. Correction: 109 on Friday.", []),
+        ("The total was 109. Correction: 825 on Friday.", ["unproven_total"]),
+        ("Friday's total was 110. Correction: 109.", []),
+    ],
+)
+def test_a_bare_number_can_correct_a_list_total(models, said, issues):  # noqa: F811
+    rows = ask(**DAILY)["rows"]
+    reply, _ = run(
+        models,
+        call("query_metrics", **DAILY),
+        call("query_metrics", **TOTAL),
+        Turn(f"{said}\n{block('answered', rows=rows)}"),
+        review=False,
+    )
+    assert reply.check.issues == issues

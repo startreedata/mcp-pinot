@@ -288,16 +288,16 @@ class Service:
         )
         return None
 
-    def time_zones(self, dataset: str) -> dict[str, tzinfo]:
-        """Give the zone of each dimension of a dataset that holds times."""
+    def filter_types(self, dataset: str) -> dict[str, tuple[str, tzinfo]]:
+        """Give each non-text dimension's stored type and default time zone."""
         entry = self._find(dataset, Findings())
         if entry is None:
             return {}
         dimensions = self._open(entry).bound.dimensions
         return {
-            name: item.zone
+            name: (item.column.type, item.zone)
             for name, item in dimensions.items()
-            if item.column.type == "TIMESTAMP"
+            if item.column.type != "STRING"
         }
 
     # The tools.

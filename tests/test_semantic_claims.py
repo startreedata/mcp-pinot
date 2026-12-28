@@ -189,6 +189,9 @@ def test_the_time_after_a_reply_reaches_the_analysis_and_no_runner():
     }
     [entry], _ = _entries([item], {found.id: found for found in corpus.cases})
     assert entry["after_time"] == TOTAL["time"]
+    item["after_reply"]["arguments"] = {**TOTAL, "time": json.dumps(TOTAL["time"])}
+    [encoded], _ = _entries([item], {found.id: found for found in corpus.cases})
+    assert encoded["after_time"] == entry["after_time"]
 
     parsed = plan.Entry.model_validate_json(json.dumps(entry))
     bare = parsed.model_copy(update={"after_time": None})
@@ -246,6 +249,12 @@ def test_one_aggregate_bears_out_a_total_next_to_a_list(
         ("The total for October 30 was 109.", ROWS),
         ("The total on 2026-10-30 was 109.", ROWS),
         ("On Friday, the total was 109.", ROWS),
+        ("The total for Friday was 109.", [["Friday", 109], ["Saturday", 117]]),
+        ("The total for 2026 was 109.", [["2026-01-01", 109], ["2027-01-01", 117]]),
+        (
+            "The total for November 2026 was 109.",
+            [["2026-11-01", 109], ["2026-12-01", 117]],
+        ),
         ("The highest daily total was 129.", ROWS),
         ("The partial total is 109.", ROWS),
         ("Is the total 109?", ROWS),
@@ -270,6 +279,17 @@ def test_a_total_of_one_row_or_part_is_not_an_overall_one(prose, rows):
         ("The total for the last 7 days was 109.", ROWS),
         ("The total from October 30 through November 5 was 109.", ROWS),
         ("The total since October 30 was 109.", ROWS),
+        ("The total from Friday through Thursday was 109.", ROWS),
+        ("The total for 2026-10-30 to 2026-11-05 was 109.", ROWS),
+        ("The total since Friday was 109.", ROWS),
+        ("The total was 109, not a partial result.", ROWS),
+        ("The total was 109, not truncated or incomplete.", ROWS),
+        (
+            "The total for November 2026 was 109.",
+            [["2026-11-01", 109], ["2026-11-02", 117]],
+        ),
+        ("The total for 2026-11 was 109.", [["2026-11-01", 109], ["2026-11-02", 117]]),
+        ("The total for 2026 was 109.", [["2026-01-01", 109], ["2026-02-01", 117]]),
         ("The total for October 2026 was 109.", ROWS),
         ("The daily counts are below, and the total was 109.", ROWS),
         ("In total, there were 109 events.", CITIES),

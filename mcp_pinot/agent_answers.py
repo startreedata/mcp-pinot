@@ -39,6 +39,7 @@ from .pinot_client import PinotBrokerQueryError
 from .semantic import deadlines
 from .semantic.budget import groups_limit
 from .semantic.findings import RETRY, Reason
+from .semantic.physical import coerce, shown_value
 from .semantic.request import Filter
 from .semantic.results import CONTRACT as LEGACY_CONTRACT
 from .semantic.results import (
@@ -54,7 +55,7 @@ from .semantic.results import (
 from .semantic.service import DESCRIBE, LOOKUP, QUERY, UNREACHABLE, VERIFIED, Service
 from .semantic.source import BEFORE_DISPATCH, TRANSPORT_TIMEOUTS, CheckFailedError
 from .semantic.syntax import conditions_of
-from .semantic.timeline import format_instant, load_zone, parse_instant, same_zone
+from .semantic.timeline import format_instant, load_zone, same_zone
 from .semantic.windows import Window
 from .verdict import judge_page
 
@@ -421,12 +422,12 @@ def _total_text(
     filters: Sequence[Mapping[str, Any]],
     zone: str,
     max_lag: timedelta = timedelta(0),
-    times: Mapping[str, tzinfo] = MappingProxyType({}),
+    types: Mapping[str, tuple[str, tzinfo]] = MappingProxyType({}),
 ) -> str | None:
     """Do the work of ``single_total``.
 
-    ``times`` has the zone of each TIMESTAMP dimension, as the model has it. The
-    values of those are compared as instants, and all others as written.
+    ``types`` lets us compare filters in their column types, including TIMESTAMP
+    values by instant. Without a schema, all values must match as written.
 
     ``max_lag`` is only for ``total_reply``, on the answer to a query that it has just
     sent for ``start`` and ``end``, without an ``as_of``. Such an answer may end where
@@ -458,11 +459,11 @@ def _total_text(
         # A time without an offset is one in the zone of its request.
         asked = _conditions_asked(
             request.get("filters", ()),
-            times,
-            load_zone(time["zone"]) if times else None,
+            types,
+            load_zone(time["zone"]) if types else None,
         )
         expected = _conditions_asked(
-            filters, times, load_zone(zone) if times and zone else None
+            filters, types, load_zone(zone) if types and zone else None
         )
     except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
         return None
@@ -498,7 +499,7 @@ def _total_text(
 
 def _conditions_asked(
     filters: Sequence[Mapping[str, Any]],
-    times: Mapping[str, tzinfo] = MappingProxyType({}),
+    types: Mapping[str, tuple[str, tzinfo]] = MappingProxyType({}),
     zone: tzinfo | None = None,
 ) -> list[tuple[str, str, list[str]]]:
     """Write filters so that two ways of writing the same condition compare equal."""
@@ -508,19 +509,25 @@ def _conditions_asked(
         read = Filter.model_validate(item)
         op = same.get(read.op, read.op)
         values = read.values
-        if read.dimension in times:
-            local = zone or times[read.dimension]
-            values = [_instant_text(value, local) for value in values]
+        if read.dimension in types:
+            kind, local = types[read.dimension]
+            values = [_filter_text(value, kind, zone or local) for value in values]
         found.append((read.dimension, op, sorted(set(values))))
     return sorted(found)
 
 
-def _instant_text(text: str, zone: tzinfo) -> str:
-    """Write a time in one way, and leave a text that isn't one as it is."""
+def _filter_text(text: str, kind: str, zone: tzinfo) -> str:
+    """Use the same conversion as the query, keeping markers such as null."""
     try:
-        return format_instant(parse_instant(text, zone))
+        value = coerce(text, kind, zone)
     except ValueError:
         return text
+    if kind == "TIMESTAMP" and isinstance(value, int):
+        return format_instant(value)
+    if isinstance(value, Decimal):
+        digits = f"{value:f}"
+        return digits.rstrip("0").rstrip(".") if "." in digits else digits
+    return shown_value(value)
 
 
 # What a tenant may see.

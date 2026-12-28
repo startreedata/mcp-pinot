@@ -74,7 +74,7 @@ from .answers import (
     read_grade,
     text_differs,
 )
-from .claims import overall_totals
+from .claims import _CELL_DATE, overall_totals
 from .plan import TENANT_SCOPE
 
 INSTRUCTIONS = (
@@ -1221,7 +1221,7 @@ def _issues(
         if not _among(given[0], totals):
             found.append("split_only")
     # Right rows don't bear out a total that the prose gives next to them.
-    if rows and not bare and not found and (said := overall_totals(text, rows)):
+    if not bare and not found and (said := overall_totals(text, rows)):
         # A total has to be for the period of the list, where the tools say it.
         periods = _periods(calls, rows)
         totals = {
@@ -1277,17 +1277,36 @@ def _periods(
 ) -> set[tuple[datetime, datetime]] | None:
     """The periods that a total next to a list may be for, as far as results say.
 
-    Those of the results, other than totals, that hold all of its rows. If none does,
+    Those of the results that hold all of its rows. A separate aggregate can
+    supply a row keyed by the start of its period. If no result holds every row,
     the one from the first start to the last end of the results that have to be used:
     those with a row that the others don't have often enough. None if no result with
     rows says its time, and empty if those that do can't settle it.
     """
+    dated = any(
+        row and isinstance(row[0], str) and _CELL_DATE.match(row[0]) for row in rows
+    )
     held: dict[tuple[datetime, datetime], Counter[tuple[object, ...]]] = {}
     for call in calls:
-        if (period := _period(call)) and not _total(call) and _result(call):
+        period = _period(call)
+        if period is None or not _result(call, allow_empty=not rows):
+            continue
+        if not rows and call["content"]["rows"]:
+            continue  # Only an empty result can tell us the period of an empty list.
+        if total := _total(call):
+            if not dated:
+                continue
+            # Match both key and value, even when several buckets have the same
+            # count. Whole days use local midnights, including on clock changes.
+            start, end = period
+            keys = {call["content"]["time"]["start"]}
+            if start.time() == end.time() == datetime.min.time():
+                keys.add(start.date().isoformat())
+            found = Counter((json.dumps(key), n) for key in keys for n in total)
+        else:
             found = Counter(map(_row, call["content"]["rows"]))
-            # The same period asked again adds no rows.
-            held[period] = held.get(period, Counter()) | found
+        # The same period asked again adds no rows.
+        held[period] = held.get(period, Counter()) | found
     if not held:
         return None
     needed = Counter(map(_row, rows))

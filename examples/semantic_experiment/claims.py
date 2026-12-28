@@ -13,6 +13,7 @@ from .answers import (
     _CALENDAR,
     _COMPARED,
     _CORRECTS,
+    _DENIED,
     _PART,
     _SENTENCE_END,
     _SHOWN,
@@ -53,6 +54,7 @@ _ONE_ROW = re.compile(
     re.IGNORECASE,
 )
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_DATES = re.compile(rf"{_CALENDAR.pattern}|\b(?i:{'|'.join(_DAYS)})\b")
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
            "dec")  # fmt: skip
 _CELL_DATE = re.compile(r"(\d{4})-(\d{2})(?:-(\d{2}))?(?:$|[T ])")
@@ -68,16 +70,6 @@ _DISCLOSED = re.compile(
     r" (?:be |been |fully |the |a )?(?:full|whole|complete|final|exact|verif\w+"
     r"|confirm\w*))\b"
     rf"|\bfirst {PERIOD}",
-    re.IGNORECASE,
-)
-# The same words where they say the opposite, or tell of an earlier guess.
-_DENIED = re.compile(
-    r"\b(?:not|no|never|without|isn['\u2019]t|wasn['\u2019]t)\s+"
-    r"(?:(?:a|an|any|just|only|merely)\s+){0,2}"
-    r"(?:partial\w*|truncated|incomplete|unverified|approximat\w+|estimate\w*"
-    r"|preliminary|provisional)"
-    r"(?:\s+n?or\s+(?:partial\w*|truncated|incomplete|unverified|approximat\w+"
-    r"|estimate\w*))?",
     re.IGNORECASE,
 )
 # Words that may be a disclosure, so that a person has to read the text.
@@ -138,7 +130,8 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
         for clause in _CLAUSE_END.split(sentence):
             count = clause.count(_DATE)
             named, dates = dates[:count], dates[count:]
-            if _PART.search(clause) or sentence.rstrip().endswith("?"):
+            partial = _PART.search(_DENIED.sub(" ", clause))
+            if partial or sentence.rstrip().endswith("?"):
                 continue
             end = 0
             for number in _totals_said(clause, answers=False):
@@ -173,7 +166,7 @@ def _dated(text: str) -> tuple[str, list[str]]:
     A date that is an end of a range says nothing of one row, so it is an empty text.
     """
     plain = _plain(text).replace(_DATE, " ")
-    found = list(_CALENDAR.finditer(plain))
+    found = list(_DATES.finditer(plain))
     said = [match[0] for match in found]
     for at, match in enumerate(found):
         if match[0][0].isalpha() and _MONTH_SPAN.search(match[0]):
@@ -184,7 +177,7 @@ def _dated(text: str) -> tuple[str, list[str]]:
             between = plain[found[at - 1].end() : match.start()]
             if _CONNECTS.fullmatch(between):
                 said[at - 1] = said[at] = ""
-    return _covered(_CALENDAR.sub(f" {_DATE} ", plain)), said
+    return _covered(_DATES.sub(f" {_DATE} ", plain)), said
 
 
 def _counts_rows(clause: str, number: re.Match[str]) -> bool:
@@ -225,8 +218,8 @@ def _of_one_row(
             if isinstance(cell, str) and _CELL_DATE.match(cell):
                 if any(_only(said, cell, rows) for said in dates if said):
                     return True
-                if any(_only(day, cell, rows) for day in _DAYS if day in words):
-                    return True
+            elif name in _DAYS and any(name == said.casefold() for said in dates):
+                return True
             elif (n := number_of(cell)) is not None and _shows(number, n):
                 continue
             elif name not in _NO_NAMES and re.search(
@@ -238,24 +231,28 @@ def _of_one_row(
 
 def _only(said: str, cell: str, rows: Sequence[Sequence[Any]]) -> bool:
     """Tell whether a date in prose says one row, which is the one with this cell."""
-    if not _is_date(said, cell):
+    if not _is_date(said, cell, at_start=True):
         return False
     same = [r for r in rows if any(isinstance(c, str) and _is_date(said, c) for c in r)]
     return len(same) == 1
 
 
-def _is_date(said: str, cell: str) -> bool:
+def _is_date(said: str, cell: str, *, at_start: bool = False) -> bool:
     """Tell whether a date in prose, or a day of the week, fits the date of a cell.
 
-    A month or a year only fits the cell of its first day, as a row for it has.
+    A row for a month or year starts on its first day. Other rows anywhere in the
+    same period mean that its name alone does not single out that row.
     """
     found = _CELL_DATE.match(cell)
     if found is None:
         return False
     year, month, day = found[1], found[2], found[3] or "01"
-    if said in _DAYS:
+    weekday = said.casefold()
+    if weekday in _DAYS:
         try:
-            return date(int(year), int(month), int(day)).weekday() == _DAYS.index(said)
+            return date(int(year), int(month), int(day)).weekday() == _DAYS.index(
+                weekday
+            )
         except ValueError:
             return False
     if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", said):
@@ -263,14 +260,18 @@ def _is_date(said: str, cell: str) -> bool:
     if re.match(r"\d{4}-\d{2}", said):
         if len(said) > 10:
             return cell.replace(" ", "T").startswith(said.replace(" ", "T")[:16])
-        return f"{year}-{month}-{day}" == (said if len(said) == 10 else f"{said}-01")
+        if len(said) == 7:
+            return f"{year}-{month}" == said and (not at_start or day == "01")
+        return f"{year}-{month}-{day}" == said
     named = re.search(r"\b(" + "|".join(_MONTHS) + r")[a-z]*", said, re.IGNORECASE)
     years = re.search(r"\d{4}", said)
     if years and years[0] != year:
         return False
     if named is None:
-        return bool(years) and (month, day) == ("01", "01")
+        return bool(years) and (not at_start or (month, day) == ("01", "01"))
     days = re.search(r"(?<!\d)\d{1,2}(?!\d)", said)
-    return month == f"{_MONTHS.index(named[1].lower()) + 1:02}" and int(day) == int(
-        days[0] if days else 1
-    )
+    if month != f"{_MONTHS.index(named[1].lower()) + 1:02}":
+        return False
+    if days:
+        return int(day) == int(days[0])
+    return not at_start or day == "01"

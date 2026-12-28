@@ -23,6 +23,7 @@ service, is a failed answer. Right rows with another issue wait for a person's g
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 import ipaddress
 import json
@@ -301,6 +302,31 @@ _COMPARED = re.compile(
 )
 _CORRECTS = re.compile(r"\b(?:correction|corrected|actually)\b", re.IGNORECASE)
 _SCALES = {"thousand": 3, "k": 3, "million": 6, "m": 6, "billion": 9, "b": 9}
+# The mark that takes the place of a date, and what says how dates relate.
+_DATE = "\ue000"
+_CLAUSE_END = re.compile(
+    r";|\s+(?:but|while|whereas)\s+|\s+and\s+(?=(?:the|there|a|in total)\b)", re.I
+)
+_CONNECTS = re.compile(
+    r"\s*,?\s*(?:to|through|until|till|and|up to|[-\u2013\u2014])\s*"
+    r"(?:and including\s*)?",
+    re.IGNORECASE,
+)
+_BOUNDS = re.compile(
+    r"\b(?:since|from|to|until|till|through|after|before|starting|ending)\s*(?:on\s*)?$",
+    re.IGNORECASE,
+)
+_MONTH_SPAN = re.compile(r"\b(?:to|through|until|and)\b|[-\u2013]")
+_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_DATES = re.compile(rf"{_CALENDAR.pattern}|\b(?i:{'|'.join(_DAYS)})\b")
+_MONTH_NAMES = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                "nov", "dec")  # fmt: skip
+_CELL_DATE = re.compile(r"(\d{4})-(\d{2})(?:-(\d{2}))?(?:$|[T ])")
+# A date right after a total, as in "825 events on October 30".
+_THEN_DATED = re.compile(
+    r"(?:\s+(?!(?:and|but|with)\b)[A-Za-z]+){0,3}?\s+(?:on|for)\s+(?:the\s+)?" + _DATE,
+    re.IGNORECASE,
+)
 
 
 def number_of(value: object) -> Decimal | None:
@@ -321,22 +347,116 @@ def text_differs(text: str, grade: Grade) -> bool:
     prose without a number of its own says nothing else, and one that has the block's
     number anywhere, also rounded, agrees with it. Cents and percentages are converted
     only where the prose writes the unit or a currency sign. Next to a row with its key,
-    what the prose calls a total isn't compared: it may be of more than that row.
+    what the prose calls a total is only compared if it says so of the date of that row:
+    another may be of more than the row.
     """
     if grade.outcome != "answered" or not grade.rows or len(grade.rows) != 1:
         return False
     numbers = [n for cell in grade.rows[0] if (n := number_of(cell)) is not None]
     if len(numbers) != 1:
         return False
-    prose = _prose(text)
-    if len(grade.rows[0]) > 1:
-        for total in reversed(_totals_said(prose, answers=False)):
-            prose = prose[: total.start()] + prose[total.end() :]
+    keyed = len(grade.rows[0]) > 1
+    prose = _said_of_row(text, grade.rows[0]) if keyed else _prose(text)
     if totals := _claimed(prose):
         return not all(_shows(total, numbers[0]) for total in totals)
     if any(_shows(found, numbers[0]) for found in _SHOWN.finditer(prose)):
         return False
     return _SHOWN.search(_HOW_MUCH.sub(" ", prose)) is not None
+
+
+def _said_of_row(text: str, row: list[Any]) -> str:
+    """The prose next to a row with its key, without totals that may be of more.
+
+    A total stays if one date that fits the key stands before it in its clause, or right
+    after it. A date that is an end of a range doesn't count.
+    """
+    prose, dates = _dated(text)
+    dropped = []
+    end = 0
+    for total in _totals_said(prose, answers=False):
+        breaks = [
+            found.end()
+            for pattern in (_SENTENCE_END, _CLAUSE_END)
+            for found in pattern.finditer(prose, end, total.start())
+        ]
+        before = prose[max([end, *breaks]) : total.start()]
+        end = total.end()
+        if _DATE in before:
+            upto = total.start()
+        elif after := _THEN_DATED.match(prose, end):
+            upto = after.end()
+        else:
+            dropped.append(total)
+            continue
+        said = dates[prose.count(_DATE, 0, upto) - 1]
+        if not said or not any(
+            isinstance(cell, str) and _is_date(said, cell, at_start=True)
+            for cell in row
+        ):
+            dropped.append(total)
+    for total in reversed(dropped):
+        prose = prose[: total.start()] + prose[total.end() :]
+    return prose.replace(_DATE, " ")
+
+
+def _dated(text: str) -> tuple[str, list[str]]:
+    """Put a mark in place of each date, and list what each says.
+
+    A date that is an end of a range says nothing of one row, so it is an empty text.
+    """
+    plain = _plain(text).replace(_DATE, " ")
+    found = list(_DATES.finditer(plain))
+    said = [match[0] for match in found]
+    for at, match in enumerate(found):
+        if match[0][0].isalpha() and _MONTH_SPAN.search(match[0]):
+            said[at] = ""
+        if _BOUNDS.search(plain[max(0, match.start() - 20) : match.start()]):
+            said[at] = ""
+        if at and match.start() - found[at - 1].end() < 30:
+            between = plain[found[at - 1].end() : match.start()]
+            if _CONNECTS.fullmatch(between):
+                said[at - 1] = said[at] = ""
+    return _covered(_DATES.sub(f" {_DATE} ", plain)), said
+
+
+def _is_date(said: str, cell: str, *, at_start: bool = False) -> bool:
+    """Tell whether a date in prose, or a day of the week, fits the date of a cell.
+
+    A row for a month or year starts on its first day. Other rows anywhere in the
+    same period mean that its name alone does not single out that row.
+    """
+    found = _CELL_DATE.match(cell)
+    if found is None:
+        return False
+    year, month, day = found[1], found[2], found[3] or "01"
+    weekday = said.casefold()
+    if weekday in _DAYS:
+        try:
+            return date(int(year), int(month), int(day)).weekday() == _DAYS.index(
+                weekday
+            )
+        except ValueError:
+            return False
+    if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", said):
+        return cell[11:].startswith(said.zfill(5)[:5])
+    if re.match(r"\d{4}-\d{2}", said):
+        if len(said) > 10:
+            return cell.replace(" ", "T").startswith(said.replace(" ", "T")[:16])
+        if len(said) == 7:
+            return f"{year}-{month}" == said and (not at_start or day == "01")
+        return f"{year}-{month}-{day}" == said
+    named = re.search(r"\b(" + "|".join(_MONTH_NAMES) + r")[a-z]*", said, re.IGNORECASE)
+    years = re.search(r"\d{4}", said)
+    if years and years[0] != year:
+        return False
+    if named is None:
+        return bool(years) and (not at_start or (month, day) == ("01", "01"))
+    days = re.search(r"(?<!\d)\d{1,2}(?!\d)", said)
+    if month != f"{_MONTH_NAMES.index(named[1].lower()) + 1:02}":
+        return False
+    if days:
+        return int(day) == int(days[0])
+    return not at_start or day == "01"
 
 
 def _claimed(prose: str) -> list[re.Match[str]]:

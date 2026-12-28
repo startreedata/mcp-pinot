@@ -365,6 +365,14 @@ def test_a_comparison_does_not_replace_the_overall_total(prose, differs):
         ("On October 30 there were 109 events.", False),
         ("The weekly total was 825.", False),
         ("The weekly total was 825. On October 30 there were 825 events.", True),
+        ("The total on October 30 was 825.", True),
+        ("The total on October 30 was 109.", False),
+        ("The total was 825 on October 30.", True),
+        ("On October 30, the total was 825.", True),
+        ("The total on October 30 was 109, and the weekly total was 825.", False),
+        ("The total from October 30 to November 5 was 825.", False),
+        ("The total was 825 for October 30 through November 5.", False),
+        ("The weekly total was 109.", False),
     ],
 )
 def test_a_row_with_its_key_is_held_to_its_number(prose, differs):

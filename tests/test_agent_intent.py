@@ -385,6 +385,64 @@ def test_evidence_for_another_scope_is_not_used():
     assert single_total(everything, **want, zone="UTC") is None
 
 
+def timed_service() -> Any:
+    model = events_model()
+    model["dimensions"].append({"id": "moment", "column": "stamp"})
+    return serve(events_pinot(), model)
+
+
+def at(value: str, op: str = "lt", name: str = "moment") -> tuple[dict[str, Any], ...]:
+    return ({"dimension": name, "op": op, "values": [value]},)
+
+
+@pytest.mark.parametrize(
+    ("value", "op"),
+    [
+        ("2026-11-02T04:00:00Z", "lt"),
+        ("2026-11-01T23:00:00", "lt"),
+        ("2026-10-26T04:00:00Z", "gte"),
+        ("2026-10-26T04:00:00Z", "eq"),
+    ],
+)
+def test_a_time_filter_is_compared_by_its_instant(value, op):
+    service = timed_service()
+    wanted = intent(filters=at(value, op))
+    reply = total_reply(wanted, service)
+
+    assert (reply.status, reply.queried) == ("answered", True)
+    assert reply.answer["request"]["filters"][0]["values"] != [value]
+    assert f"Only where moment {'in' if op == 'eq' else op} {value}." in reply.text
+    reused = total_reply(wanted, service, [reply.answer])
+    assert (reused.text, reused.queried) == (reply.text, False)
+
+
+@pytest.mark.parametrize(
+    "value", ["2026-11-02T05:00:00Z", "2026-11-02T04:00:00+01:00", "not a time"]
+)
+def test_evidence_for_another_instant_is_not_used(value):
+    service = timed_service()
+    reply = total_reply(intent(filters=at("2026-11-02T04:00:00Z")), service)
+    other = total_reply(intent(filters=at(value)), service, [reply.answer])
+    assert other.queried
+
+
+def test_a_text_that_looks_like_a_time_is_compared_as_written():
+    service = timed_service()
+    reply = total_reply(intent(filters=at("2026-11-02T04:00:00Z")), service)
+    request = reply.answer["request"] | {
+        "filters": at("2026-11-02T00:00:00-04:00", "eq", "city")
+    }
+    forged = reply.answer | {"request": request}
+    wanted = intent(filters=at("2026-11-02T04:00:00Z", "eq", "city"))
+    assert total_reply(wanted, service, [forged]).queried
+    # Without a schema, single_total knows no types.
+    want = {"dataset": "events", "metric": "event_count", "start": START, "end": STOP}
+    written = reply.answer["request"]["filters"]
+    assert single_total(reply.answer, **want, filters=written) is not None
+    spelled = at("2026-11-02T04:00:00Z")
+    assert single_total(reply.answer, **want, filters=spelled) is None
+
+
 def test_the_host_asks_or_declines_instead_of_guessing():
     service = serve(events_pinot(), events_model())
     assert total_reply(None, service).status == "clarify"

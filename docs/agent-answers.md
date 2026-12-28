@@ -141,6 +141,10 @@ envelope, with SQL: keep it out of what the user sees.
 - `filters` are all the conditions that the user asked for, with the stored values, so
   an alias such as `mobile` has to be written as the values that it stands for. The
   model's own default filters are not among them.
+- A value of a `TIMESTAMP` dimension can be written with any offset. `total_reply`
+  compares the instants, and reads a time without an offset in the intent's `zone`, or
+  else the dataset's. `STRING` values, also ones that look like times, are compared as
+  written.
 
 `period` resolves `last` with `unit`, or `to_date`, from an anchor `now` that the host
 trusts, and the user's zone. It reads units as `query_metrics` does: `hour`, `day`, `week`
@@ -179,7 +183,9 @@ decline in that case.
 `single_total(envelope, ...)` is the check alone, for a host that runs its own queries.
 It returns text only if the envelope is `complete`, has one number for that dataset,
 metric, time and filters (and `zone`, if given), has no split or `having`, and ends at
-`end` with data up to there. Never pass it an envelope that the model supplied.
+`end` with data up to there. Never pass it an envelope that the model supplied. It has no
+schema, so it compares all filter values as written. For a `TIMESTAMP` filter, pass them
+as `answer["request"]` writes them, or use `total_reply`.
 
 Neither function works out what the user meant, so don't use them if the host has to
 guess that. They cover one total of one metric. They don't cover lists, comparisons of

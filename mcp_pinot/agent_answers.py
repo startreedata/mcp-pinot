@@ -16,12 +16,13 @@ evidence for them is there.
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import re
 from time import monotonic
+from types import MappingProxyType
 from typing import Any, Literal, get_args
 from uuid import uuid4
 
@@ -53,7 +54,7 @@ from .semantic.results import (
 from .semantic.service import DESCRIBE, LOOKUP, QUERY, UNREACHABLE, VERIFIED, Service
 from .semantic.source import BEFORE_DISPATCH, TRANSPORT_TIMEOUTS, CheckFailedError
 from .semantic.syntax import conditions_of
-from .semantic.timeline import same_zone
+from .semantic.timeline import format_instant, load_zone, parse_instant, same_zone
 from .semantic.windows import Window
 from .verdict import judge_page
 
@@ -420,8 +421,12 @@ def _total_text(
     filters: Sequence[Mapping[str, Any]],
     zone: str,
     max_lag: timedelta = timedelta(0),
+    times: Mapping[str, tzinfo] = MappingProxyType({}),
 ) -> str | None:
     """Do the work of ``single_total``.
+
+    ``times`` has the zone of each TIMESTAMP dimension, as the model has it. The
+    values of those are compared as instants, and all others as written.
 
     ``max_lag`` is only for ``total_reply``, on the answer to a query that it has just
     sent for ``start`` and ``end``, without an ``as_of``. Such an answer may end where
@@ -450,14 +455,22 @@ def _total_text(
         start, end = start.astimezone(UTC), end.astimezone(UTC)
         covered = [t.astimezone(UTC) for t in covered]
         number = Decimal(str(value))
-        asked = _conditions_asked(request.get("filters", ()))
+        # A time without an offset is one in the zone of its request.
+        asked = _conditions_asked(
+            request.get("filters", ()),
+            times,
+            load_zone(time["zone"]) if times else None,
+        )
+        expected = _conditions_asked(
+            filters, times, load_zone(zone) if times and zone else None
+        )
     except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
         return None
     if (
         request.get("dataset") != dataset
         or request.get("metrics") != [metric]
         or any(request.get(name) for name in ("dimensions", "having"))
-        or asked != wanted
+        or asked != expected
         or str(source.get("model", "")).partition("@")[0] != dataset
         or (column.get("name"), column.get("kind")) != (metric, "metric")
         or time.get("grain") != "total"
@@ -485,6 +498,8 @@ def _total_text(
 
 def _conditions_asked(
     filters: Sequence[Mapping[str, Any]],
+    times: Mapping[str, tzinfo] = MappingProxyType({}),
+    zone: tzinfo | None = None,
 ) -> list[tuple[str, str, list[str]]]:
     """Write filters so that two ways of writing the same condition compare equal."""
     same = {"eq": "in", "ne": "not_in"}
@@ -492,8 +507,20 @@ def _conditions_asked(
     for item in filters:
         read = Filter.model_validate(item)
         op = same.get(read.op, read.op)
-        found.append((read.dimension, op, sorted(set(read.values))))
+        values = read.values
+        if read.dimension in times:
+            local = zone or times[read.dimension]
+            values = [_instant_text(value, local) for value in values]
+        found.append((read.dimension, op, sorted(set(values))))
     return sorted(found)
+
+
+def _instant_text(text: str, zone: tzinfo) -> str:
+    """Write a time in one way, and leave a text that isn't one as it is."""
+    try:
+        return format_instant(parse_instant(text, zone))
+    except ValueError:
+        return text
 
 
 # What a tenant may see.

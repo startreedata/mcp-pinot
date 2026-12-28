@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from .agent_answers import _total_text, semantic_answer, single_total
+from .agent_answers import _total_text, semantic_answer
 from .semantic.deadlines import agent_budget, cost_scope
 from .semantic.request import QueryRequest, TimeRange, misfits
 from .semantic.service import QUERY, UNREACHABLE, Service
@@ -139,6 +139,9 @@ def total_reply(
     the data may have changed since. Pass None for the intent if the host can't tell
     what the user wants. After the user answers a question, build a new intent, so that
     evidence for the old one no longer fits.
+
+    A filter on a TIMESTAMP dimension is compared by its instants, so the intent with
+    filters reads the schema of the table, if the service doesn't have it yet.
     """
     if intent is None:
         return TotalReply("clarify", _WHICH)
@@ -152,8 +155,15 @@ def total_reply(
         "filters": intent.filters,
         "zone": intent.zone,
     }
+    times = {}
+    if intent.filters:
+        try:
+            with agent_budget():
+                times = service.time_zones(intent.dataset)
+        except (TimeoutError, CheckFailedError, *TRANSPORT_TIMEOUTS, *UNREACHABLE):
+            pass  # Without the types, values only match as written.
     for answer in reversed(evidence):
-        if text := single_total(answer, **want):
+        if text := _total_text(answer, **want, times=times):
             return TotalReply("answered", text, answer)
     time = {"start": intent.start.isoformat(), "end": intent.end.isoformat()}
     if intent.zone:
@@ -172,7 +182,7 @@ def total_reply(
     except (TimeoutError, CheckFailedError, *TRANSPORT_TIMEOUTS, *UNREACHABLE):
         # The words of the error can name servers and tables, so none are passed on.
         return TotalReply("declined", _UNAVAILABLE, queried=True)
-    if text := _total_text(answer, **want, max_lag=intent.max_lag):
+    if text := _total_text(answer, **want, max_lag=intent.max_lag, times=times):
         return TotalReply("answered", text, answer, True)
     if answer["verdict"] == "needs_clarification":
         asked = [str(item.get("question", "")) for item in answer.get("questions", [])]

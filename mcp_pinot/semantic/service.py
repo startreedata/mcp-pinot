@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import tzinfo
 from functools import partial
 import logging
 from pathlib import Path
@@ -286,6 +287,18 @@ class Service:
             + (f" There are: {known}." if known else ""),
         )
         return None
+
+    def time_zones(self, dataset: str) -> dict[str, tzinfo]:
+        """Give the zone of each dimension of a dataset that holds times."""
+        entry = self._find(dataset, Findings())
+        if entry is None:
+            return {}
+        dimensions = self._open(entry).bound.dimensions
+        return {
+            name: item.zone
+            for name, item in dimensions.items()
+            if item.column.type == "TIMESTAMP"
+        }
 
     # The tools.
 

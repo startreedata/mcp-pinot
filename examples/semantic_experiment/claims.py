@@ -11,6 +11,8 @@ from typing import Any
 
 from .answers import (
     _CALENDAR,
+    _COMPARED,
+    _CORRECTS,
     _PART,
     _SENTENCE_END,
     _SHOWN,
@@ -124,22 +126,44 @@ def overall_totals(text: str, rows: Sequence[Sequence[Any]]) -> list[re.Match[st
 
     A total of one row, which the text names by its key, its date or a word such as
     highest, isn't one. Neither are a part, a question, a percentage, or a number of
-    rows, groups or units of time that the text names as such.
+    rows, groups or units of time that the text names as such. As in ``_claimed``, a
+    correction drops the totals of its kind that came before it, unless it is about
+    one row.
     """
-    found: dict[str, re.Match[str]] = {}
+    # Keyed by whether a total is only there to compare, and by its words.
+    found: dict[tuple[bool, str], re.Match[str]] = {}
     prose, dates = _dated(text)
+    corrects = False
     for sentence in _SENTENCE_END.split(prose):
         for clause in _CLAUSE_END.split(sentence):
             count = clause.count(_DATE)
             named, dates = dates[:count], dates[count:]
             if _PART.search(clause) or sentence.rstrip().endswith("?"):
                 continue
+            end = 0
             for number in _totals_said(clause, answers=False):
-                if not _counts_rows(clause, number):
-                    if not _of_one_row(clause, number, named, rows):
-                        found[number[0]] = number
-                    if len(found) > _MOST_CLAIMS:
-                        del found[next(iter(found))]
+                before = clause[end : number.start()]
+                end = number.end()
+                corrects = corrects or bool(_CORRECTS.search(before))
+                if _counts_rows(clause, number):
+                    continue
+                if _of_one_row(clause, number, named, rows):
+                    corrects = False
+                    continue
+                compared = bool(_COMPARED.search(before))
+                if corrects:
+                    found = {k: v for k, v in found.items() if k[0] != compared}
+                    corrects = False
+                found[compared, number[0]] = number
+                if len(found) > _MOST_CLAIMS:
+                    del found[next(iter(found))]
+            corrects = corrects or bool(_CORRECTS.search(clause[end:]))
+            # "Correction: Monday had 10" corrects that row, and no later total.
+            if corrects and any(
+                _of_one_row(clause, number, named, rows)
+                for number in _SHOWN.finditer(clause)
+            ):
+                corrects = False
     return list(found.values())
 
 

@@ -281,6 +281,29 @@ def test_an_overall_total_is_found(prose, rows):
     assert len(claims.overall_totals(prose, rows)) == 1
 
 
+@pytest.mark.parametrize(
+    ("prose", "rows", "said"),
+    [
+        ("The total was 109. Correction, the total is 825.", ROWS, ["825"]),
+        ("The total was 109.\nCorrection.\nThe total is 825.", ROWS, ["825"]),
+        ("The total was 109. The total is 825.", ROWS, ["109", "825"]),
+        (
+            "The total was 999. Correction, the total for October 30 was 109.",
+            ROWS,
+            ["999"],
+        ),
+        (
+            "The total was 999. Correction: Oslo had 109. In total, 825.",
+            CITIES,
+            ["999", "825"],
+        ),
+    ],
+)
+def test_a_correction_withdraws_an_overall_total(prose, rows, said):
+    found = claims.overall_totals(prose, rows)
+    assert [number["number"] for number in found] == said
+
+
 def test_only_a_few_stated_totals_are_looked_at():
     prose = " ".join(f"The total was {at + 1000}." for at in range(500))
     found = claims.overall_totals(prose, CITIES)

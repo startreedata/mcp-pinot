@@ -1277,8 +1277,9 @@ def _periods(
 ) -> set[tuple[datetime, datetime]] | None:
     """The periods that a total next to a list may be for, as far as results say.
 
-    Those of the results that hold all of its rows. A separate aggregate can
-    supply a row keyed by the start of its period. If no result holds every row,
+    Those of the results that list all of its rows. A separate aggregate can
+    supply a row keyed by the start of its period, but counts only if no list has
+    them all. If no result holds every row,
     the one from the first start to the last end of the results that have to be used:
     those with a row that the others don't have often enough. None if no result with
     rows says its time, and empty if those that do can't settle it.
@@ -1287,6 +1288,7 @@ def _periods(
         row and isinstance(row[0], str) and _CELL_DATE.match(row[0]) for row in rows
     )
     held: dict[tuple[datetime, datetime], Counter[tuple[object, ...]]] = {}
+    listed: dict[tuple[datetime, datetime], Counter[tuple[object, ...]]] = {}
     for call in calls:
         period = _period(call)
         if period is None or not _result(call, allow_empty=not rows):
@@ -1305,13 +1307,15 @@ def _periods(
             found = Counter((json.dumps(key), n) for key in keys for n in total)
         else:
             found = Counter(map(_row, call["content"]["rows"]))
+            listed[period] = listed.get(period, Counter()) | found
         # The same period asked again adds no rows.
         held[period] = held.get(period, Counter()) | found
     if not held:
         return None
     needed = Counter(map(_row, rows))
-    if whole := {period for period, found in held.items() if needed <= found}:
-        return whole
+    for results in (listed, held):
+        if whole := {period for period, found in results.items() if needed <= found}:
+            return whole
     shares = {period: found & needed for period, found in held.items()}
     supply = sum(shares.values(), Counter())
     used = [

@@ -332,3 +332,38 @@ def test_separate_aggregates_do_not_prove_an_overall_total(
     assert len(reply.windows) == len(calls)
     assert reply.check.issues == issues
     assert mark(reply, case(time, rows)) == ("ungraded" if issues else "correct")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("totals", [("week",), ("day",), ("week", "day")])
+@pytest.mark.parametrize("said", [109, RIGHT])
+def test_a_one_row_list_is_for_the_period_of_its_split(
+    models,  # noqa: F811
+    reverse,
+    totals,
+    said,
+):
+    # Only October 30 is below 110, but the list is still of the whole week.
+    having = [{"metric": "event_count", "op": "lt", "value": 110}]
+    daily = {**ASKED, "time": {**RANGE, "grain": "day"}, "having": having}
+    request = QueryRequest.model_validate(daily)
+    result = serve(events_pinot(), events_model()).query_metrics(request)
+    rows = semantic_answer("query_metrics", result)["rows"]
+    assert rows == [["2026-10-30", 109]]
+    ends = {"week": RANGE["end"], "day": "2026-10-31"}
+    calls = [
+        call("query_metrics", **daily),
+        *[
+            call("query_metrics", **ASKED, time={**RANGE, "end": ends[name]})
+            for name in totals
+        ],
+    ]
+    text = f"The weekly total was {said}.\n{block('answered', rows=rows)}"
+    model = Scripted(*calls[:: -1 if reverse else 1], Turn(text))
+    runner = AgentRunner(model, events_pinot(), models, review=False)
+    reply = runner(trial("C"), "?", [])
+    proven = said == RIGHT and "week" in totals
+
+    assert reply.check.issues == ([] if proven else ["unproven_total"])
+    wanted = case(daily["time"], rows)
+    assert mark(reply, wanted) == ("correct" if proven else "ungraded")

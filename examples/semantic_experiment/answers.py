@@ -316,13 +316,16 @@ def number_of(value: object) -> Decimal | None:
 def text_differs(text: str, grade: Grade) -> bool:
     """Tell whether the prose of an answer gives another number than its block.
 
-    Only an answer of one number is compared. Dates and times don't count. Prose that
+    Only an answer of one bare number is compared, not a row with its key. Dates and
+    times don't count. Prose that
     names a total or the answer is held to every one that ``_claimed`` keeps. Other
     prose without a number of its own says nothing else, and one that has the block's
     number anywhere, also rounded, agrees with it. Cents and percentages are converted
     only where the prose writes the unit or a currency sign.
     """
-    if grade.outcome != "answered" or not grade.rows or len(grade.rows) != 1:
+    if grade.outcome != "answered" or not grade.rows:
+        return False
+    if len(grade.rows) != 1 or len(grade.rows[0]) != 1:
         return False
     numbers = [n for cell in grade.rows[0] if (n := number_of(cell)) is not None]
     if len(numbers) != 1:

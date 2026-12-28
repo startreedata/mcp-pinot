@@ -208,3 +208,39 @@ def test_a_total_next_to_daily_rows_is_for_their_period(
     runner = AgentRunner(model, events_pinot(), models, review=False)
 
     assert runner(trial("C"), "?", []).check.issues == issues
+
+
+@pytest.mark.parametrize(
+    ("end", "said", "issues"),
+    [
+        ("2026-10-31", 109, ["unproven_total"]),
+        ("2026-11-06", RIGHT, []),
+    ],
+)
+def test_a_total_next_to_rows_of_two_queries_is_for_both(
+    models,  # noqa: F811
+    end,
+    said,
+    issues,
+):
+    halves = [
+        {**ASKED, "time": {**RANGE, "end": "2026-11-02", "grain": "day"}},
+        {**ASKED, "time": {**RANGE, "start": "2026-11-02", "grain": "day"}},
+    ]
+    service = serve(events_pinot(), events_model())
+    listed = [
+        row
+        for half in halves
+        for row in semantic_answer(
+            "query_metrics",
+            service.query_metrics(QueryRequest.model_validate(half)),
+        )["rows"]
+    ]
+    model = Scripted(
+        *[call("query_metrics", **half) for half in halves],
+        call("query_metrics", **ASKED, time={**RANGE, "end": end}),
+        Turn(f"The total was {said}.\n{block('answered', rows=listed)}"),
+    )
+    runner = AgentRunner(model, events_pinot(), models, review=False)
+
+    assert runner(trial("C"), "?", []).check.issues == issues

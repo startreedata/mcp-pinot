@@ -19,6 +19,7 @@ import asyncio
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from decimal import Decimal
 from functools import partial
 import hashlib
@@ -1221,7 +1222,7 @@ def _issues(
     # Right rows don't bear out a total that the prose gives next to them.
     if rows and not bare and not found and (said := overall_totals(text, rows)):
         # A total has to be for the period of the list, where the tools say it.
-        periods = _periods(calls, given)
+        periods = _periods(calls, rows)
         totals = {
             n
             for call in calls
@@ -1262,17 +1263,71 @@ def _period(call: Mapping[str, Any]) -> tuple[str, str] | None:
 
 
 def _periods(
-    calls: list[dict[str, Any]], given: list[Decimal | None]
+    calls: list[dict[str, Any]], rows: list[list[Any]]
 ) -> set[tuple[str, str]]:
-    """The periods of the results, other than totals, that hold all of a list."""
-    return {
-        period
+    """The periods that a total next to a list may be for, as far as results say.
+
+    Those of the results, other than totals, that hold all of its numbers. If none
+    does, the one period from the first start to the last end of the fewest results
+    that hold its rows together. Nothing if some row is in no result with a time.
+    """
+    timed = [
+        (period, call["content"]["rows"], result[1])
         for call in calls
-        if (period := _period(call))
-        and not _total(call)
-        and (result := _result(call))
-        and all(_among(n, result[1]) for n in given if n is not None)
-    }
+        if (period := _period(call)) and not _total(call) and (result := _result(call))
+    ]
+    given = [n for row in rows for cell in row if (n := number_of(cell)) is not None]
+    if whole := {p for p, _, found in timed if all(_among(n, found) for n in given)}:
+        return whole
+    held: list[set[int]] = [set() for _ in timed]
+    for at, row in enumerate(rows):
+        # An answer may rename a key, so its numbers count if no whole row matches.
+        holders = [
+            index
+            for index, (_, found, _) in enumerate(timed)
+            if any(_same_row(row, other) for other in found)
+        ] or [
+            index
+            for index, (_, _, found) in enumerate(timed)
+            if all(_among(n, found) for c in row if (n := number_of(c)) is not None)
+        ]
+        for index in holders:
+            held[index].add(at)
+    left, used = set(range(len(rows))), []
+    while left:
+        # The most rows that are left, and of equals the shortest time.
+        best = max(
+            range(len(timed)),
+            key=lambda i: (
+                len(held[i] & left),
+                _clock(timed[i][0][0]) - _clock(timed[i][0][1]),
+            ),
+            default=None,
+        )
+        if best is None or not held[best] & left:
+            return set()
+        used.append(timed[best][0])
+        left -= held[best]
+    starts, ends = zip(*used, strict=True)
+    return {(min(starts, key=_clock), max(ends, key=_clock))}
+
+
+def _same_row(row: list[Any], other: Any) -> bool:
+    """Tell whether a result row has all the cells of a row of an answer."""
+    cells = other.values() if isinstance(other, Mapping) else other
+    numbers = {n for cell in cells if (n := number_of(cell)) is not None}
+    words = [str(cell) for cell in cells if number_of(cell) is None]
+    return all(
+        _among(n, numbers)
+        if (n := number_of(cell)) is not None
+        else any(word.startswith(str(cell)) for word in words)
+        for cell in row
+    )
+
+
+def _clock(text: str) -> datetime:
+    """Read a time of a result as the local time it shows, to put times in order."""
+    return datetime.fromisoformat(text).replace(tzinfo=None)
 
 
 def _total(call: Mapping[str, Any]) -> set[Decimal]:

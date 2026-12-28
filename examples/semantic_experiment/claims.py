@@ -42,10 +42,11 @@ _BOUNDS = re.compile(
 _MONTH_SPAN = re.compile(r"\b(?:to|through|until|and)\b|[-\u2013]")
 # Words that say that a total is the one of a single row.
 _ONE_ROW = re.compile(
-    rf"\b(?:first|last)\b(?!\s*{PERIOD})"
+    # "The last week" is what the list covers, and "the last day" one row of it.
+    rf"\b(?:first|last)\b(?!\s*(?:{PERIOD}|(?:week|month|year)\b))"
     r"|\b(?:second|third|highest|lowest|largest|smallest|biggest|busiest|quietest|peak"
     r"|top|best|worst|leading|subtotal)\b"
-    r"|\b(?:hourly|daily|weekly|monthly|yearly)\s+(?:\w{1,30}\s+){0,2}total\b"
+    r"|\b(?:hourly|daily)\s+(?:\w{1,30}\s+){0,2}total\b"
     r"|\btotal\b[^,]{0,80}\b(?:per|each|every)\b",
     re.IGNORECASE,
 )

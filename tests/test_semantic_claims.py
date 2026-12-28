@@ -264,6 +264,8 @@ def test_a_total_of_one_row_or_part_is_not_an_overall_one(prose, rows):
     ("prose", "rows"),
     [
         ("The total was 109.", ROWS),
+        ("The weekly total was 109.", ROWS),
+        ("The total for the last week was 109.", ROWS),
         ("The total for the 7 days was 109.", ROWS),
         ("The total for the last 7 days was 109.", ROWS),
         ("The total from October 30 through November 5 was 109.", ROWS),

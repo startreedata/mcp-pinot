@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.6.1] - 2026-12-29
+
+### Security
+
+- Pin FastMCP to 4.2.11 for upstream security fixes ([#291](https://github.com/startreedata/mcp-pinot/pull/291)).
+
+### Changed
+
+- Update the frozen environment to pinotdb 10.0.3, httpx2 and httpcore2 2.18.2,
+  and rpds-py 2026.12.2.
+
 ## [6.6.0] - 2026-12-28
 
 ### Added

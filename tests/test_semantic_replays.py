@@ -465,6 +465,13 @@ def test_the_server_takes_its_evidence_from_the_environment(
     with pytest.raises(SystemExit, match="not of prod"):
         start(STATE=site.state, TARGET="prod")
     assert start(STATE=site.state, TARGET=TARGET).replays is not None
+    # Asking for a maximum age must never be silently without effect.
+    start()
+    flags = ["--semantic-models", str(site.models), "--semantic-replay-max-age-hours"]
+    with pytest.raises(SystemExit, match="MCP_SEMANTIC_REPLAY_STATE"):
+        server.main([*flags, "36"])
+    with pytest.raises(SystemExit, match="1 to 87600"):
+        server.main([*flags, "0"])
 
 
 # What owners are told.

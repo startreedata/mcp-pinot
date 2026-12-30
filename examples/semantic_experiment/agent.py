@@ -15,6 +15,8 @@ in the same words for every arm and without saying what is right. Then the agent
 final answer stands, whatever it is. See docs/semantic-runner.md.
 """
 
+from __future__ import annotations
+
 import asyncio
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -32,7 +34,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 import time
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit
 
 from fastmcp import Client, FastMCP
@@ -76,6 +78,9 @@ from .answers import (
 )
 from .claims import _CELL_DATE, overall_totals
 from .plan import TENANT_SCOPE
+
+if TYPE_CHECKING:
+    from mcp_pinot.agent_totals import TotalIntent
 
 INSTRUCTIONS = (
     "Answer the user's question about their data with the tools you have. Tool results "
@@ -161,6 +166,12 @@ _SEEN: Mapping[Issue, str] = {
     "stale_result": (
         "What you gave is only in results from before the user's reply. Ask a tool "
         "again for what is asked now."
+    ),
+    # Not which part differs: that would give away some of the host's intent.
+    "other_scope": (
+        "The result that has your number may cover something else than the question "
+        "asks for. Compare its dataset, metric, filters, period and time zone with the "
+        "question."
     ),
 }
 # Pinot's aggregations that sqlglot doesn't know, by their whole names.
@@ -763,6 +774,8 @@ class AgentRunner:
         session_seconds: float | None = None,
         partner_models: Path | None = None,
         review: bool = True,
+        intent_for: Callable[[str], TotalIntent | None] | None = None,
+        scope_review: bool = False,
     ) -> None:
         """Set up sessions on a Pinot client that the operator approved.
 
@@ -778,14 +791,33 @@ class AgentRunner:
 
         Without ``review``, a final answer that the results don't bear out isn't
         questioned, and only its ``check`` says so. Use one setting for a whole study.
+
+        ``intent_for`` gives the total that a question asks for, or None, from a source
+        apart from the agent and the gold, such as a person who read only the question.
+        It gets no case id. The transcript then has a ``scope`` that compares the final
+        answer with it. The agent never sees any of this, and no answer or grade
+        changes.
+
+        ``scope_review`` also questions an answer that is a clear mismatch with that
+        intent, within the one review of a final answer. Such a session isn't blind, so
+        its answers are marked simulated and are never binding.
         """
+        if scope_review and intent_for is None:
+            raise ValueError("scope_review needs an independent intent_for")
+        if intent_for is not None and evidence is None and not scope_review:
+            raise ValueError("intent_for only writes to the evidence, so name a folder")
+        self.intent_for = intent_for
+        self.scope_review = scope_review
         self.model = model
         self.pinot = pinot
         self.models = models
         self.evidence = evidence
         self.tenant_rows = tenant_rows
         self.tenant_clients = dict(tenant_clients or {})
-        self.simulated = simulated
+        # What answers.run reads to mark the file. Only a real stand-in may also run a
+        # tenant's trial without that tenant's client.
+        self.simulated = simulated or scope_review
+        self._stand_in = simulated
         self.max_turns = max_turns
         self.session_seconds = session_seconds
         self.partner_models = partner_models
@@ -803,7 +835,7 @@ class AgentRunner:
         try:
             # A scope's models on the runner's own client prove nothing about isolation.
             client, unverified = trial_client(
-                trial, self.pinot, self.tenant_clients, simulated=self.simulated
+                trial, self.pinot, self.tenant_clients, simulated=self._stand_in
             )
         except LookupError as error:
             return Reply(_final("retry_later", str(error)))
@@ -834,6 +866,7 @@ class AgentRunner:
         started = time.perf_counter()
         record_only = bool(trial.get("record_only"))
         models = self._load(trial)
+        intent = self.intent_for(question) if self.intent_for else None
         used = dict(getattr(self.model, "usage", {}))
         asked_before = len(getattr(self.model, "prompts", ()))
         if record_only:
@@ -887,7 +920,9 @@ class AgentRunner:
                 found = f"{text}\n```\n\n{block}"
             return found[-_MOST_TEXT:], True
 
-        async def converse(since: int = 0) -> tuple[str, Check]:
+        async def converse(
+            since: int = 0, wanted: TotalIntent | None = None
+        ) -> tuple[str, Check]:
             nonlocal turns
             drafts: list[str] = []
 
@@ -914,6 +949,8 @@ class AgentRunner:
                 if not turn.calls:
                     text, own = await formatted(turn.text)
                     issues = _issues(text, calls, meter.out, since) if own else []
+                    if own and _scope(wanted, text, calls)["status"] == "mismatch":
+                        issues.append("other_scope")
                     if not issues or drafts or not self.review or not left:
                         return text, Check(issues=issues, drafts=drafts)
                     # The agent decides. Its first answer stays in the record.
@@ -965,7 +1002,8 @@ class AgentRunner:
                                 },
                             }
                         )
-            text, check = await converse()
+            # Not after the user's reply, which can change what is wanted.
+            text, check = await converse(wanted=intent if self.scope_review else None)
             windows = tuple(_windows(calls, models))
             # What reached Pinot before the reply is what a decline is judged on.
             if record_only:
@@ -1015,7 +1053,11 @@ class AgentRunner:
         spent = getattr(self.model, "usage", {})
         usage = {key: value - used.get(key, 0) for key, value in spent.items()}
         prompts = getattr(self.model, "prompts", [])[asked_before:]
-        self._save(trial, messages, offered, calls, log, reply_to, usage, prompts)
+        # A clarification can change the original intent.
+        scope = _scope(intent if after is None else None, text, calls)
+        self._save(
+            trial, messages, offered, calls, log, reply_to, usage, prompts, scope
+        )
         return reply_to
 
     async def _call(
@@ -1111,6 +1153,7 @@ class AgentRunner:
         reply: Reply,
         usage: Mapping[str, int],
         prompts: list[int | None],
+        scope: Mapping[str, Any],
     ) -> None:
         if self.evidence is None:
             return
@@ -1131,6 +1174,7 @@ class AgentRunner:
             "after_check": reply.after_check.model_dump(),
             "windows": [w.model_dump() for w in reply.windows],
             "after_windows": [w.model_dump() for w in reply.after_windows],
+            "scope": scope,
         }
         text = json.dumps(content, indent=2, default=str)
         # A trial that runs again keeps the transcripts of its earlier sessions.
@@ -1238,6 +1282,37 @@ def _issues(
     if text_differs(text, grade):
         found.append("text_differs")
     return found
+
+
+def _scope(
+    intent: TotalIntent | None, text: str, calls: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Compare a one-number answer with an intent that came from outside the session.
+
+    ``match`` means that a result with the answer's number is the total of the intent.
+    ``mismatch`` means that the newest result with that number is for something else.
+    ``unproven`` is the rest, such as a number from SQL, one day of a series, or one
+    that is in no result. An unproven answer can be right.
+    """
+    grade = read_grade(text)
+    rows = (grade.rows or []) if grade and grade.outcome == "answered" else []
+    number = number_of(rows[0][0]) if len(rows) == 1 and len(rows[0]) == 1 else None
+    if intent is None or number is None:
+        return {"status": "not_checked", "differs": []}
+    # Arm A runs on the pinned 6.4.0 package, before total intents existed.
+    from mcp_pinot.agent_totals import scope_differences
+
+    found = [
+        scope_differences(intent, call["content"])
+        for call in reversed(calls)
+        if (result := _result(call)) is not None and _among(number, result[1])
+    ]
+    if () in found:
+        return {"status": "match", "differs": []}
+    differs = found[0] if found else ()
+    other = {"dataset", "metric", "filters", "period", "zone"} & set(differs)
+    status = "mismatch" if other else "unproven"
+    return {"status": status, "differs": list(differs)}
 
 
 def _had(

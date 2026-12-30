@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from .binding import Bound, BoundMeasure
-from .compiler import ALL, MATCHING, ROWS, VALUE, Statement
+from .compiler import ALL, ROWS, VALUE, Statement
 from .expressions import adds_up, divide, evaluate
 from .model import Metric, Model, OutputColumn
 from .physical import WHOLE, Column
@@ -37,11 +37,10 @@ def _measure(
     value = number(row[statement.parts[name, VALUE]])
     if kind.startswith("distinct"):
         return value
-    if kind == "sum" and not number(row[statement.parts[name, MATCHING]]):
-        return 0
     rows = number(row[statement.parts[name, ROWS]])
     if not rows:
-        # Pinot returns 0, Infinity or NaN here. Without any value, a sum isn't known.
+        # Pinot returns 0, Infinity or NaN here. A sum of no rows, or of rows without
+        # a value, is null unless the owner says that it is 0.
         return 0 if measure.spec.on_empty == "zero" else None
     if kind == "avg":
         return divide(value, rows)

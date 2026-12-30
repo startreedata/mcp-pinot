@@ -572,18 +572,49 @@ def test_a_sum_has_a_condition_only_if_it_changes_the_answer(
     assert ('"x" IS NOT NULL' in plan(service, "sum")) == has_condition
 
 
-def test_a_sum_is_zero_without_a_matching_row_but_unknown_without_a_value():
+@pytest.mark.parametrize(("more", "empty"), [({}, None), ({"on_empty": "zero"}, 0)])
+def test_a_sum_of_nothing_is_unknown_unless_the_model_says_zero(more, empty):
+    # Group b has no matching row, and the matching row of group c has no value.
     rows = [
         {"g": "a", "s": "yes", "x": 4},
         {"g": "b", "s": "no", "x": 5},
         {"g": "c", "s": "yes"},
         {"g": "c", "s": "no", "x": 6},
     ]
-    total = measured("sum", filters=[where("eq", "yes", on="s")])
+    total = measured("sum", filters=[where("eq", "yes", on="s")], **more)
     columns = {"g": "STRING", "s": "STRING", "x": "INT"}
     _, service = small(rows, columns, measures=[total])
-    answer = ask(service, "sum", dimensions=["g"])
-    assert answer["rows"] == [["a", 4], ["b", 0], ["c", None]]
+    answer = ask(service, "sum", "n", dimensions=["g"])
+    assert answer["rows"] == [["a", 4, 1], ["b", empty, 1], ["c", empty, 2]]
+    nothing = [where("eq", "a", on="g"), where("eq", "no", on="s")]
+    none = ask(service, "sum", "n", filters=nothing)
+    assert none["rows"] == [[empty, 0]]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_group_cannot_mix_a_real_value_with_missing_rows(dry_run):
+    rows = [{"x": 0}, {"x": 5}, {}]
+    _, service = small(rows, {}, {"x": "INT"})
+    answer = ask(service, dimensions=["x"], dry_run=dry_run)
+    assert codes(answer) == ["PARAMETER_INVALID"]
+    assert "missing: keep" in reasons(answer)
+
+
+@pytest.mark.parametrize("op", [("ne", "null"), ("eq", 0)])
+def test_a_filter_that_leaves_out_missing_rows_allows_the_group(op):
+    rows = [{"x": 0}, {"x": 5}, {}]
+    _, service = small(rows, {}, {"x": "INT"})
+    answer = ask(service, dimensions=["x"], filters=[where(*op)])
+    assert answer["rows"] == ([[0, 1], [5, 1]] if op[0] == "ne" else [[0, 1]])
+
+
+def test_missing_rows_can_be_grouped_with_the_default_if_the_model_says_so():
+    kept = [{"id": "x", "column": "x", "missing": "keep"}]
+    rows = [{"x": 0}, {"x": 5}, {}]
+    _, service = small(rows, {}, {"x": "INT"}, dimensions=kept)
+    answer = ask(service, dimensions=["x"])
+    assert answer["rows"] == [[0, 2], [5, 1]]
+    assert "may also hold rows without a value" in notices(answer)
 
 
 @pytest.mark.parametrize("nulls", [True, False])

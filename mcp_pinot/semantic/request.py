@@ -302,6 +302,16 @@ class TimeSpec(_Part):
     def _as_meant(cls, value: Any) -> Any:
         """Take the parts of a range that are written next to it."""
         parts = set(TimeRange.model_fields)
+        if (
+            isinstance(value, dict)
+            and "range" in value
+            and {"start", "end"} & value.keys()
+        ):
+            raise ValueError(
+                "For named dates, remove the existing range and keep start and end. "
+                "The end is exclusive, the first day after the period. "
+                "For relative dates, keep range and omit start and end"
+            )
         if isinstance(value, dict) and "range" not in value and parts & set(value):
             inner = {k: v for k, v in value.items() if k in parts}
             return {"range": inner} | {k: v for k, v in value.items() if k not in parts}

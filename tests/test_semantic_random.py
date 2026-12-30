@@ -157,7 +157,8 @@ def metric(name: str, rows: list[dict[str, Any]], world: World) -> float | None:
     users = len(set(held("user_id")))
     amounts = held("amount")
     revenue = sum(amounts) * 0.01
-    if rows and not amounts and world.nulls:
+    # Without null vectors, a missing amount is a 0 that counts.
+    if not rows or (not amounts and world.nulls):
         revenue = None
     web = sum(row["platform"] == "web" for row in rows)
     rank = max(1, math.ceil(0.95 * len(durations)))

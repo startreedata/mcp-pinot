@@ -344,7 +344,7 @@ def analyse(
             arm for arm, status in timings.items() if status == "unavailable"
         ],
     }
-    overall = _end_to_end([answers.get(t["id"]) for t in plan["trials"]])
+    overall = _end_to_end([_timed(answers.get(t["id"])) for t in plan["trials"]])
     gates["end_to_end_latency"] = {"limit_p95_ms": _END_TO_END_P95_MS, **overall}
     seed = int(plan["seed"])
     comparisons = {
@@ -483,13 +483,21 @@ def _metrics(
     answerable = sum(n for (want, _), n in pairs.items() if want == "correct")
     asked = pairs["correct", "clarified"]
     audits = [a.audit for a in answers if a is not None]
-    calls = [a.tool_latency_ms for a in audits if a.tool_latency_ms is not None]
+    timed = [_timed(a) for a in answers]
+    calls = [
+        a.audit.tool_latency_ms
+        for a in timed
+        if a is not None and a.audit.tool_latency_ms is not None
+    ]
     times = sorted(value for session in calls for value in session)
     latency: dict[str, Any] = {
         "samples": len(times),
         "missing_sessions": len(answers) - len(calls),
         "p50": None,
         "p95": None,
+        # What was recorded, complete or not. It never decides a gate.
+        "observed_p50": _quantile(times, 0.5) if times else None,
+        "observed_p95": _quantile(times, 0.95) if times else None,
         "status": "unavailable",
     }
     if times and not latency["missing_sessions"]:
@@ -507,7 +515,7 @@ def _metrics(
 
     return {
         "sessions": len(answers),
-        "end_to_end": _end_to_end(answers),
+        "end_to_end": _end_to_end(timed),
         "gaps": gaps,
         "refusal": classification("refused"),
         "clarification": classification("clarified"),
@@ -522,6 +530,18 @@ def _metrics(
             [a.docs_scanned for a in audits if a.docs_scanned is not None]
         ),
     }
+
+
+def _timed(answer: Answer | None) -> Answer | None:
+    """A session whose timings count. One to be retried never completed, so how long
+    it took says nothing about either latency limit."""
+    if answer is None:
+        return None
+    for turn in (answer, _second_turn(answer)):
+        grade, _ = grade_of(turn)
+        if grade is not None and grade.outcome == "retry_later":
+            return None
+    return answer
 
 
 def _end_to_end(answers: Sequence[Answer | None]) -> dict[str, Any]:
@@ -539,6 +559,7 @@ def _end_to_end(answers: Sequence[Answer | None]) -> dict[str, Any]:
         "samples": len(times),
         "missing_sessions": missing,
         "p95_ms": p95,
+        "observed_p95_ms": _quantile(times, 0.95) if times else None,
         "status": "unavailable" if p95 is None
         else "pass" if p95 <= _END_TO_END_P95_MS else "fail",
     }  # fmt: skip

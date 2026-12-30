@@ -1207,3 +1207,12 @@ def test_the_command_runs_a_selected_smoke_session_and_will_not_mix_setups(
     resume = [*run, "--resume", str(out)]
     assert main(resume, tenant_clients={"tenant_alpha": own}) == 2
     assert "another model setup" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "plan", [{"binding": True, "stage": "study"}, {"stage": "baseline"}]
+)
+def test_a_run_that_counts_needs_evidence(plan):
+    args = Namespace(evidence=None, simulated=False)
+    with pytest.raises(CasesError, match="needs --evidence"):
+        _agent(args, plan, [], _Tenants({}, None))

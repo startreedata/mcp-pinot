@@ -132,6 +132,52 @@ classes when you call them directly. This path is for internal callers only. It 
 and its text names the table, so don't use it for tenants. `reply.answer` is the whole
 envelope, with SQL: keep it out of what the user sees.
 
+### Put it in a host
+
+`examples/trusted_total.py` is a small host that you can run against Pinot's batch
+quickstart. Its options are the form. It shows what it will ask, and queries only after
+you agree:
+
+```bash
+export PINOT_CONTROLLER_URL=http://localhost:9000 PINOT_BROKER_URL=http://localhost:8000
+python -m examples.trusted_total --dataset airline_stats --metric total_flights \
+    --first 2014-01-01 --last 2014-01-31 --zone UTC --where carrier=DL
+```
+
+To add this to a host that runs an agent:
+
+1. Take the scope from your form or report. `days(first, last, zone)` turns a first and
+   last day, both included, into `start` and `end`.
+2. If a model filled in the form, show `confirm_text(intent)` as it is, and go on only
+   when the user agrees. A model's proposal is not trusted before that. Don't read an
+   intent back from the agent's tool calls: a wrong call would then confirm itself.
+3. Let the agent run. Keep the structured content of its `query_metrics` results from
+   your own MCP client.
+4. Call `total_reply(intent, service, evidence)` and show `reply.text` in place of the
+   agent's answer. Keep the agent's own text for your log only.
+
+For all events from October 30 through November 5 in the test data, the right total is
+825. This is what happens to other results that the agent could have picked:
+
+| Agent's result | Its number | `reply.differs` | Shown |
+| --- | ---: | --- | --- |
+| all platforms, seven days | 825 | nothing, so it is reused | 825 |
+| only iOS | 177 | `filters` | 825, from a new query |
+| six days | 708 | `period` | 825, from a new query |
+| first row of a daily series | 109 | `shape` | 825, from a new query |
+
+`differs` describes the newest evidence if none of it fits. It can also have `dataset`,
+`metric`, `zone`, `coverage` (the data ends too early), `answer` (not a complete
+`query_metrics` answer, such as SQL or a verified query) and `unclear` (it doesn't say
+what it covers). `scope_differences(intent, answer)` is this check alone, without a
+query. Without the column types, it compares filter values as written.
+
+For a table, a comparison or any other question, don't build an intent. The example
+declines these, because nothing here can check them. Free text that an agent writes in
+such a turn has no guarantee, so don't show it as a confirmed number.
+
+### Details
+
 - To reuse results, pass `evidence`: `query_metrics` envelopes that the host's own
   service returned to this caller in this turn. One is used only if it fits the intent
   and ends exactly where the intent ends. Without `evidence`, each call with an intent
@@ -167,7 +213,7 @@ Choose the anchor by what the user means:
   `max_lag` to the most that the user can accept. It only applies to the query that
   `total_reply` sends itself: that answer may end at its `data_through`, within
   `max_lag` of `end`. A reused result may not end early, because it could have been
-  asked for a shorter time.
+  asked for a shorter time. `confirm_text` tells the user how early it may end.
 - **The latest data**: pass the dataset's watermark. The units are then counted as
   `query_metrics` counts its own `last`, and the text shows the dates, which can be
   older than the user expects.

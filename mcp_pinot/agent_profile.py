@@ -24,7 +24,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Mapping
 from contextlib import nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import logging
 from pathlib import Path
@@ -367,6 +367,7 @@ class AgentProfile:
         tenancy: Tenancy | None = None,
         audit_slots: int = DEFAULT_SLOTS,
         audit_key: AuditKey | None = None,
+        replay_key: bytes | None = None,
     ) -> None:
         """Serve the approved models of a service.
 
@@ -378,6 +379,7 @@ class AgentProfile:
 
         ``audit_key`` names principals in the record without a tenant file, whose own
         key is used otherwise. Without either, the key is random for this process.
+        ``replay_key`` signs ``as_of`` tokens so that replicas accept each other's.
         """
         self.service = service
         self.pinot = pinot
@@ -386,6 +388,7 @@ class AgentProfile:
         self.budget = budget
         self.issuer = issuer
         self.tenancy = tenancy
+        self.replay_key = replay_key
         self.audit_slots = AuditSlots(audit_slots) if tenancy is not None else None
         self.audit_key = (
             AuditKey(tenancy.audit.key, tenancy.audit.key_id)
@@ -708,6 +711,8 @@ class AgentProfile:
                 if caller.tenant is not None and self.tenancy is not None:
                     binding = self.tenancy.binding_hash(caller.tenant)
                 replay = Replay(caller.principal, caller.via, entry.model, binding)
+                if self.replay_key is not None:
+                    replay = replace(replay, key=self.replay_key)
             if token:
                 instant = replay.resolve(token) if replay else None
                 if not instant:

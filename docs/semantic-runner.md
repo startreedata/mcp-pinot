@@ -148,6 +148,27 @@ Where the prose of a one-number answer names several totals, `text_differs` sets
 
 An answer without issues can still be wrong. The runner has no trusted intent, so it can't guarantee that the number is for the metric, period or filters that the question asked for. A complete result for something else can have the same number. A host that knows the intent can use [`total_reply`](agent-answers.md#one-total-written-by-the-host) instead.
 
+#### Noting a wrong scope
+
+If someone apart from the agent wrote down what a question asks for, `AgentRunner(..., evidence=folder, intent_for=function)` compares the final answer with it. The function gets only the question's text, and returns a `TotalIntent` or None. Write the intents from the questions alone, before the run. Never take them from the gold or from the agent's calls. The command line has no option for this, so register the runner as in [With your own client](#with-your-own-client).
+
+The transcript's `scope` has a `status`, and in `differs` what is different, in the words of [`scope_differences`](agent-answers.md#put-it-in-a-host):
+
+- `match`: a result with the answer's number is the total of the intent.
+- `mismatch`: the newest result with that number has another dataset, metric, filters, period or zone.
+- `unproven`: neither can be shown, for example for SQL, a verified query, the legacy tools of arm A or one day of a series. The answer can still be right.
+- `not_checked`: there is no intent, the answer isn't one number, or the user's scripted reply could have changed what is wanted.
+
+By default this is only a note for the people who read the transcripts. The agent never sees the intent or the result, it is asked nothing more, and its raw answer, `check` and grade stay as they are. `analyze` doesn't read it. Don't compare arms by it, because it can't check SQL. Filter values have to be written as the tools write them, or they count as different.
+
+#### Questioning a wrong scope
+
+To see what an agent does when its host knows the intent, add `scope_review=True` to `intent_for`. A `mismatch` then becomes the issue `other_scope`, and the agent is asked to compare its result's scope with the question. It isn't told what differs, what the intent is or which number is right. For example, an agent that gave 177 for only iOS can query again and answer 825.
+
+This uses the same single review as the other issues. The first answer stays in `drafts`, the next final answer counts, and a wrong one that is repeated is still a silent error. With `review=False` the issue is recorded and nothing is asked. A `match`, `unproven` or `not_checked` answer isn't questioned for its scope, and nor is the answer to a scripted reply.
+
+These sessions aren't blind, because the question itself says that something is off. So `answers.run` marks their answers as simulated, and they can't be binding. Keep them apart from study answers. The command line's own runner never does this, and grading is the same.
+
 An issue can also be a false alarm, which is why the agent may keep its answer. For example, `split_only` also questions a highest daily count, or one of two metrics in the same row. It doesn't question a day given with its date, because that is a two-cell row. For `split_only`, a SQL result counts as one aggregate only if it has a single column with a known aggregate, or arithmetic on them. SQL with `GROUP BY`, `DISTINCT`, `HAVING`, a window, a join or a subquery doesn't count.
 
 After the scripted reply, only later calls count as results, totals or outages. `truncated_only` also applies with `caveat` true if the prose calls a single number a total without saying that it is partial.

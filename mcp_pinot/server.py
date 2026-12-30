@@ -10,6 +10,7 @@ import base64
 import binascii
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 import hashlib
 import hmac
 from ipaddress import ip_address
@@ -2605,6 +2606,7 @@ def _load_semantic_models(
 def _with_evidence(service: SemanticService) -> SemanticService:
     """Hold back what a scheduled replay found wrong, if the deployment asks for it."""
     state, usage = server_config.semantic_replay_state, server_config.semantic_usage
+    hours = server_config.semantic_replay_max_age_hours
     if not (state or usage):
         return service
     from mcp_pinot.semantic.replays import Evidence, StateError, scope_of
@@ -2616,7 +2618,11 @@ def _with_evidence(service: SemanticService) -> SemanticService:
             if not target:
                 raise StateError("MCP_SEMANTIC_REPLAY_TARGET must name its target")
             scope = scope_of(target, pinot_client.database)
-            service.replays = Evidence(Path(state).expanduser(), scope)
+            service.replays = Evidence(
+                Path(state).expanduser(),
+                scope,
+                max_age=timedelta(hours=hours) if hours else None,
+            )
         if usage:
             service.usage = UsageLog(Path(usage).expanduser())
     except StateError as exc:
@@ -2810,6 +2816,7 @@ def _start_agent_profile(
     lock: Path | None = None,
     tenants: str | None = None,
     selective: bool = False,
+    as_of_key_file: str | None = None,
 ) -> FastMCP:
     """Build the server of the opt-in agent profile instead of mcp."""
     # Imported here, so that the usual server never depends on the agent modules.
@@ -2820,6 +2827,7 @@ def _start_agent_profile(
         build_agent_server,
         load_policy,
     )
+    from mcp_pinot.agent_replay import load_replay_key
 
     if not models:
         raise SystemExit(
@@ -2863,6 +2871,10 @@ def _start_agent_profile(
                 "be matched after a restart or across replicas.",
                 KEY_ENV,
             )
+    try:
+        replay_key = load_replay_key(as_of_key_file) if as_of_key_file else None
+    except ValueError as exc:
+        raise SystemExit(f"The agent profile can't start: {exc}") from exc
     tenancy = _load_tenancy(tenants, service, issuer) if tenants else None
     profile = AgentProfile(
         service,
@@ -2873,6 +2885,7 @@ def _start_agent_profile(
         issuer=issuer,
         tenancy=tenancy,
         audit_key=audit_key,
+        replay_key=replay_key,
     )
     logger.info(
         "Serving the agent profile with %d approved dataset(s) over %s%s",
@@ -2970,9 +2983,36 @@ def main(argv: list[str] | None = None) -> None:
             "(default: MCP_AGENT_TENANTS; see docs/tenant-mode.md)"
         ),
     )
+    parser.add_argument(
+        "--semantic-replay-max-age-hours",
+        type=int,
+        metavar="HOURS",
+        help="Hold back verified queries without a matching replay this recent.",
+    )
+    parser.add_argument(
+        "--agent-as-of-key-file",
+        metavar="PATH",
+        help=(
+            "Sign as_of tokens of the agent profile with the key in this protected "
+            "file, so that they work across restarts and replicas "
+            "(see docs/agent-profile.md)"
+        ),
+    )
     args = parser.parse_args(arguments)
+    hours = args.semantic_replay_max_age_hours
+    if hours is not None:
+        if not 1 <= hours <= 87600:
+            raise SystemExit("--semantic-replay-max-age-hours must be 1 to 87600.")
+        if not args.semantic_models or not server_config.semantic_replay_state:
+            raise SystemExit(
+                "--semantic-replay-max-age-hours needs --semantic-models "
+                "and MCP_SEMANTIC_REPLAY_STATE."
+            )
+    server_config.semantic_replay_max_age_hours = hours
     if args.agent_tenants and not args.agent_profile:
         raise SystemExit("--agent-tenants needs --agent-profile.")
+    if args.agent_as_of_key_file and not args.agent_profile:
+        raise SystemExit("--agent-as-of-key-file needs --agent-profile.")
     if args.agent_profile and args.incident_profiles:
         raise SystemExit(
             "--agent-profile has no incident tools. Leave out --incident-profiles."
@@ -2995,6 +3035,7 @@ def main(argv: list[str] | None = None) -> None:
             args.semantic_models,
             args.semantic_lock,
             args.agent_tenants,
+            as_of_key_file=args.agent_as_of_key_file,
             **selective,
         )
     else:

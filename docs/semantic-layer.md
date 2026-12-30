@@ -318,7 +318,7 @@ the rows without a value. In a column of texts, `NULL` is a text like any other.
 | `batch_grain` | none | `hour`, `day`, `week` or `month`, if the table is loaded in whole batches of that size, because the newest one counts as complete then. Not for tables that read a stream. |
 | `batch_zone` | `UTC` | The zone of these batches. |
 | `bucket_columns` | none | Columns that hold the start of each UTC hour or day: `[{column: event_day, grain: day}]`. See [Bucket columns](#bucket-columns). |
-| `range_required` | `true` | Whether a request has to say which time it covers. With `false`, one without a range covers all rows, unless it has a `grain`. |
+| `range_required` | `true` | Whether a request has to say which time it covers. With `false`, one without a range covers all rows, unless it has a `grain`. Such a total is not held to `max_time_range`, so leave this `true` if all history is too much. |
 | `default_range` | none | The range of a request without one, such as `{last: 7, unit: day}`. Without a default, the caller is asked. |
 
 ### `dimensions`
@@ -332,6 +332,7 @@ Columns to group and filter by. A `TIMESTAMP` is only for filters.
 | `values` | none | All values, if there are only a few. A request with another value gets a question back, unless there are rows with it. |
 | `value_aliases` | none | Other names for values: `{Delta: DL, mobile: [ios, android]}`. A result explains a code such as `DL` with the first name that stands for it alone. |
 | `lookup` | `false` | Whether callers may list the values. Leave it out for personal data. |
+| `missing` | none | `keep` groups rows without a value with the stored default, although the server could tell them apart. See [Missing values](#missing-values). |
 | `null_label` | none | How to show rows without a value, such as `unknown`. Callers can filter by it, too. Results only show it if the default of the column can't be a real value, see [Missing values](#missing-values). |
 | `hidden` | `false` | For filters of the model only. Callers can't use it, but a formula or the SQL of a result may name it. |
 
@@ -350,7 +351,7 @@ What Pinot computes. Metrics are built from them, and callers don't see them.
 | `column` | required, except for `count` | The column. `count` counts rows. |
 | `filters` | none | Conditions on the rows, such as `[{dimension: cancelled, values: [1]}]`. |
 | `missing` | see [Missing values](#missing-values) | `skip` or `keep`. |
-| `on_empty` | none | `zero` shows a sum as 0 if there are rows, but none of them has a value. Otherwise that is `null`, if the server can tell, see [Missing values](#missing-values). |
+| `on_empty` | none | `zero` shows a sum as 0 if no row matches, or if none of the matching rows has a value. Otherwise it is `null`, if the server can tell, see [Missing values](#missing-values). |
 | `percentile` | required for `percentile_tdigest` | Such as `95`. It goes up to 100. |
 | `compression`, `log2m` | `100`, `12` | Precision of `percentile_tdigest`, from 20 to 1,000, and of `distinct_count_hll`, from 8 to 16. |
 
@@ -462,6 +463,8 @@ Without `applies_to`, it goes with every result.
 
 ### Models in the proposal syntax
 
+See the [worked migration](semantic-migration.md) for owner decisions and validation.
+
 The format that this page describes, with `format: pinot.semantic/v0` on top, is the only
 one that the server reads. Some companion models of the format's proposal, such as
 `airline_stats.psm.yaml` and `product_events.psm.yaml`, start with `psm:` instead and have
@@ -527,13 +530,20 @@ with null vectors.
 The server always sends `enableNullHandling=false`, also for a table with null vectors, and
 writes `IS NULL` and `IS NOT NULL` where a model needs them. These read the null vectors
 without the option. So a real value that equals the default still counts, and each
-measure keeps its own rule for missing values. A group of the default value can also hold
-rows without a value, and a notice says so.
+measure keeps its own rule for missing values.
+
+Pinot groups a row without a value under the stored default, such as `false` in a
+`BOOLEAN` column. In a table with null vectors, `query_metrics` and verified requests
+count such rows first, and refuse to group by the dimension if there are any. Filter it
+with `{"dimension": "flag", "op": "ne", "value": "null"}` to leave them out. To count them
+with the default, the owner sets `missing: keep` on the dimension. A `null_label` that is
+the default itself says the same. Without null vectors, nobody can tell these rows apart,
+so the group is shown with a notice that it may hold them. Verified SQL is not checked.
 
 Otherwise nobody can tell a missing value from a real one, for example with the default
 `0` of a metric column. Then the model has to say `missing: skip` to leave out every row
 with that value, or `missing: keep` to count them. A sum needs no such decision, because
-zeros don't change it. It is 0 then, also if no row has a value. A notice says so if there
+zeros don't change it. It is 0 then if rows match, also if none has a value. A notice says so if there
 are rows to add up, but every sum of the measure is 0 in a `complete` result, and in the
 groups that `having` left out of it. With `on_empty: zero`, there is no such notice.
 
@@ -550,15 +560,27 @@ also with a common function, as in `AVG(ABS("ArrDelay"))` or `ABS("ArrDelay") > 
 doesn't know what every function makes of a default, and it doesn't judge a comparison of
 two columns.
 
-Without any row, a count or a sum is 0, and an average, a ratio, a percentile, a minimum or
-a maximum is `null`. If verified SQL returns something else then, such as a rounded
-maximum or ratio, the server adds a count of the rows to it, or what the SQL divides by, to
-tell whether there is a value.
+Without any matching row, a count is 0, and a sum, an average, a ratio, a percentile, a
+minimum or a maximum is `null`. A sum with `on_empty: zero` is 0. Verified SQL shows what
+Pinot returns for a sum, which is 0 without any row. For other aggregates that would not be
+`null` then, such as a rounded maximum or ratio, the server adds a count of the rows, or
+what the SQL divides by, to tell whether there is a value.
 
 If there are rows, but the server leaves all of them out because they have no value, a sum
 is `null`, too, and so is an expression that uses it. The condition for that can keep Pinot
 from using a star-tree index for the sum. In a table with null vectors, `on_empty: zero`
 avoids both for a column with the default `0`: the sum is 0 then, and needs no condition.
+
+### Moving from 6.6
+
+- **Empty sums.** A sum of no matching rows was 0 and is now `null`, also in one group or
+  time bucket of a filtered measure. An expression such as `sales - refunds` is then
+  `null`, too. Add `on_empty: zero` to each sum where nothing means 0, and record verified
+  results again if they expect the old 0. Counts stay 0.
+- **Groups with missing values.** A question that groups by a dimension with null vectors,
+  whose default can be a real value, is now refused while rows without a value match. Add
+  the filter above, or `missing: keep` to the dimension for the old numbers. Older servers
+  refuse a model file that has this key, so upgrade them first.
 
 ### Averages, ratios and distinct counts
 

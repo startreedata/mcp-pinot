@@ -303,6 +303,7 @@ jobs:
             code=1
           elif [[ "$REPLAY_DUE" == true ]]; then
             say "Production target: no drift, and every verified query replayed."
+            say "This run writes no replay evidence, so it changes no holds in running servers."
           else
             say "Production target: no drift. Replay is not part of this run."
           fi

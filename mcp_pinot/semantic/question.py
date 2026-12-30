@@ -203,6 +203,9 @@ class Question:
         size = self._size()
         if self.findings.stop:
             return Outcome(alternatives=self._alternatives(size))
+        self._refuse_merged_groups()
+        if self.findings.stop:
+            return Outcome()
         return self._run(size)
 
     def _name(self) -> None:
@@ -309,7 +312,9 @@ class Question:
                 "EXACTNESS_UNAVAILABLE",
                 f"{metric.id} needs an exact distinct count, but "
                 f"{why_untrusted(columns)}. Use a metric with an approximate distinct "
-                "count, if there is one.",
+                "count, if there is one. If the table's segments don't really split "
+                f"{', '.join(columns)}, its owner can remove isSegmentPartitioned from "
+                "the table config and sync the lock.",
             )
             return metric
         if self.request.exactness != "exact" or not self._estimated(metric):
@@ -431,6 +436,49 @@ class Question:
                 groups = self._groups_limit(size) if counted is None else counted
             self._refuse_groups(size, groups)
         return size_of
+
+    def _refuse_merged_groups(self) -> None:
+        """Refuse a group that would mix a real value with rows that have none.
+
+        Pinot groups a marked row by its stored default. Where that default can be a
+        real value, too, only a count over the null vector tells whether any such row
+        is part of this question.
+        """
+        merged = [
+            item
+            for item in self.dimensions
+            if item.column.stores_nulls
+            and not item.column.marks_missing
+            # The owner calls both by one name, or accepts that they are counted so.
+            and not item.default_is_label
+            and item.spec.missing != "keep"
+        ]
+        if not merged:
+            return
+        counts = self.session.count(
+            [
+                f"COUNT(*) FILTER (WHERE {quote(item.column.name)} IS NULL)"
+                for item in merged
+            ],
+            self._where(self.window),
+        )
+        for item, missing in zip(merged, counts, strict=True):
+            if not missing:
+                continue
+            name, default = item.spec.id, shown_value(item.column.default)
+            way = (
+                "Choose parameters that leave these rows out."
+                if self.is_saved
+                else f'Filter {name} with op ne and value "null" to leave these rows '
+                "out, or don't group by it."
+            )
+            self.findings.refuse(
+                "PARAMETER_INVALID",
+                f"dimensions: {name} stores a missing value as {default}, which can "
+                f"also be a real value, and {missing} rows here have none. Their group "
+                f"would mix both. {way} The model's owner can set missing: keep on "
+                "the dimension to count them together.",
+            )
 
     def _refuse_groups(self, size: Size, groups: int) -> None:
         """Refuse a number of groups that is at least this large."""

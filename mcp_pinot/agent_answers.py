@@ -434,28 +434,86 @@ def _total_text(
     the data ends, if that is at most ``max_lag`` before ``end``. An envelope from
     elsewhere could have been asked for any shorter time.
     """
-    wanted = _conditions_asked(filters)
+    conditions = _conditions_text(filters)
+    if _total_flaws(
+        answer,
+        dataset=dataset,
+        metric=metric,
+        start=start,
+        end=end,
+        filters=filters,
+        zone=zone,
+        max_lag=max_lag,
+        types=types,
+    ):
+        return None
+    [column], [[value]] = answer["columns"], answer["rows"]
+    unit = f" {column['unit']}" if column.get("unit") else ""
+    lines = [f"{metric}: {value}{unit}, {answer['time']['text']}.", *conditions]
+    return "\n".join([*lines, *_caveats(answer), _source(answer["provenance"])])
+
+
+def _conditions_text(filters: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Write the conditions that the user asked for, one sentence each."""
+    return [
+        f"Only where {name} {op.replace('_', ' ')} "
+        f"{', '.join(map(_condition_value, values))}."
+        for name, op, values in _conditions_asked(filters)
+    ]
+
+
+def _condition_value(value: str) -> str:
+    """Quote a value as JSON if, as it is, it could be read as something else."""
+    printable = value.isprintable()
+    if (
+        value
+        and printable
+        and value == value.strip()
+        and set(value).isdisjoint(",\"'\\")
+    ):
+        return value
+    # Characters that don't print, such as line separators, are written as escapes.
+    return json.dumps(value, ensure_ascii=not printable)
+
+
+def _total_flaws(
+    answer: Mapping[str, Any],
+    *,
+    dataset: str,
+    metric: str,
+    start: datetime,
+    end: datetime,
+    filters: Sequence[Mapping[str, Any]],
+    zone: str,
+    max_lag: timedelta = timedelta(0),
+    types: Mapping[str, tuple[str, tzinfo]] = MappingProxyType({}),
+) -> tuple[str, ...]:
+    """Name what keeps an answer from being this total. Nothing means that it is.
+
+    ``answer`` is for one that isn't a complete ``query_metrics`` answer, and
+    ``unclear`` for one that doesn't say what it covers. The others are what
+    ``scope_differences`` of ``agent_totals`` documents.
+    """
     if (
         answer.get("contract") != CONTRACT
         or answer.get("tool") != QUERY
         or answer.get("verdict") != "complete"
         or answer.get("answered") is not True
     ):
-        return None
+        return ("answer",)
     try:
         request, time, source = answer["request"], answer["time"], answer["provenance"]
-        [column] = answer["columns"]
-        [[value]] = answer["rows"]
+        columns, rows = answer["columns"], answer["rows"]
+        named = [column.get("name") for column in columns]
         covered = [
             datetime.fromisoformat(time[name])
             for name in ("start", "end", "data_through")
         ]
         if any(t.utcoffset() is None for t in (start, end, *covered)):
-            return None
+            return ("unclear",)
         # A local clock reading can name two different instants at a DST fold.
         start, end = start.astimezone(UTC), end.astimezone(UTC)
         covered = [t.astimezone(UTC) for t in covered]
-        number = Decimal(str(value))
         # A time without an offset is one in the zone of its request.
         asked = _conditions_asked(
             request.get("filters", ()),
@@ -465,36 +523,42 @@ def _total_text(
         expected = _conditions_asked(
             filters, types, load_zone(zone) if types and zone else None
         )
-    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
-        return None
-    if (
-        request.get("dataset") != dataset
-        or request.get("metrics") != [metric]
-        or any(request.get(name) for name in ("dimensions", "having"))
-        or asked != expected
-        or str(source.get("model", "")).partition("@")[0] != dataset
-        or (column.get("name"), column.get("kind")) != (metric, "metric")
-        or time.get("grain") != "total"
-        or (zone and not same_zone(time.get("zone"), zone))
-        or covered[0] != start
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return ("unclear",)
+    model = str(source.get("model", "")).partition("@")[0]
+    flaws = {
+        "dataset": request.get("dataset") != dataset or model != dataset,
+        "metric": request.get("metrics") != [metric] or metric not in named,
+        "filters": asked != expected,
+        "period": covered[0] != start
         or not start < covered[1] <= end
         # Short of the end only where the data ends, and not by more than allowed.
         or (
             covered[1] < end
             and (covered[1] != covered[2] or end - covered[1] > max_lag)
-        )
-        or covered[2] < covered[1]
-        or isinstance(value, bool)
-        or not number.is_finite()
-    ):
-        return None
-    unit = f" {column['unit']}" if column.get("unit") else ""
-    lines = [f"{metric}: {value}{unit}, {time['text']}."]
-    lines += [
-        f"Only where {name} {op.replace('_', ' ')} {', '.join(values)}."
-        for name, op, values in wanted
-    ]
-    return "\n".join([*lines, *_caveats(answer), _source(source)])
+        ),
+        "zone": bool(zone) and not same_zone(time.get("zone"), zone),
+        "coverage": covered[2] < covered[1],
+        "shape": any(request.get(name) for name in ("dimensions", "having"))
+        or time.get("grain") != "total"
+        or not _is_one_number(columns, rows),
+    }
+    return tuple(name for name, is_flaw in flaws.items() if is_flaw)
+
+
+def _is_one_number(columns: Any, rows: Any) -> bool:
+    """Tell whether a result is one number of one metric, and nothing else."""
+    try:
+        [column] = columns
+        [[value]] = rows
+        number = Decimal(str(value))
+    except (TypeError, ValueError, InvalidOperation):
+        return False
+    return (
+        column.get("kind") == "metric"
+        and not isinstance(value, bool)
+        and number.is_finite()
+    )
 
 
 def _conditions_asked(

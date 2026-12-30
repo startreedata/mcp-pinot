@@ -534,9 +534,10 @@ measure keeps its own rule for missing values.
 
 Pinot groups a row without a value under the stored default, such as `false` in a
 `BOOLEAN` column. In a table with null vectors, `query_metrics` and verified requests
-count such rows first, and refuse to group by the dimension if there are any. Filter it
-with `{"dimension": "flag", "op": "ne", "value": "null"}` to leave them out. To count them
-with the default, the owner sets `missing: keep` on the dimension. A `null_label` that is
+count such rows first, and refuse to group by the dimension if there are any. The grouped
+query also checks each group it returns for missing values that arrived after the count.
+Use `{"dimension": "flag", "op": "ne", "value": "null"}` to leave them out. To count
+them with the default, the owner sets `missing: keep` on the dimension. A `null_label` that is
 the default itself says the same. Without null vectors, nobody can tell these rows apart,
 so the group is shown with a notice that it may hold them. Verified SQL is not checked.
 

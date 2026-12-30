@@ -57,6 +57,20 @@ class Statement:
     keys: tuple[Key, ...]
     parts: Mapping[tuple[str, str], int]
     limit: int
+    # Internal counts of missing values in groups that must keep them apart.
+    missing: tuple[tuple[BoundDimension, int], ...] = ()
+
+
+def missing_count(item: BoundDimension) -> str:
+    """Count missing rows only where they could merge with a real group."""
+    if (
+        item.column.stores_nulls
+        and not item.column.marks_missing
+        and not item.default_is_label
+        and item.spec.missing != "keep"
+    ):
+        return f"COUNT(*) FILTER (WHERE {quote(item.column.name)} IS NULL)"
+    return ""
 
 
 def select(
@@ -97,12 +111,22 @@ def select(
     ]
     if count_rows:
         wanted.append((ALL, ROWS, "COUNT(*)"))
-    for name, part, sql in wanted:
+
+    def aggregate(sql: str, alias: str) -> int:
         if sql not in seen:
             seen[sql] = len(items)
-            names.append(_pick(name if part == VALUE else f"{name}_{part}", taken))
+            names.append(_pick(alias, taken))
             items.append(f"{sql} AS {quote(names[-1])}")
-        parts[name, part] = seen[sql]
+        return seen[sql]
+
+    for name, part, sql in wanted:
+        parts[name, part] = aggregate(sql, name if part == VALUE else f"{name}_{part}")
+    # A group-count probe has no measures and never returns groups to the caller.
+    missing = tuple(
+        (item, aggregate(check, f"{item.spec.id}_missing"))
+        for item in dimensions
+        if measures and (check := missing_count(item))
+    )
     lines = [
         "SELECT " + ",\n       ".join(items),
         f"FROM {quote(bound.table.name)}",
@@ -122,7 +146,7 @@ def select(
         ]
     lines.append(f"LIMIT {limit}")
     sql = "\n".join(filter(None, lines))
-    return Statement(sql, tuple(names), tuple(keys), parts, limit)
+    return Statement(sql, tuple(names), tuple(keys), parts, limit, missing)
 
 
 def where(conditions: Sequence[str]) -> str:

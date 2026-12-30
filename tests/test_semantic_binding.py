@@ -600,6 +600,21 @@ def test_a_group_cannot_mix_a_real_value_with_missing_rows(dry_run):
     assert "missing: keep" in reasons(answer)
 
 
+def test_a_missing_row_arriving_after_the_check_cannot_merge_with_a_real_zero():
+    pinot, service = small([{"x": 0}, {"x": 5}], {}, {"x": "INT"})
+
+    def backfill(sql, payload):
+        if 'COUNT(*) FILTER (WHERE "x" IS NULL)' in sql and "GROUP BY" not in sql:
+            assert payload["resultTable"]["rows"] == [[0]]
+            pinot._db.execute('INSERT INTO "t_REALTIME" VALUES (0, 1)')
+
+    pinot.tamper = backfill
+    answer = ask(service, dimensions=["x"])
+    assert codes(answer) == ["PARAMETER_INVALID"]
+    assert "missing: keep" in reasons(answer)
+    assert "rows" not in answer
+
+
 @pytest.mark.parametrize("op", [("ne", "null"), ("eq", 0)])
 def test_a_filter_that_leaves_out_missing_rows_allows_the_group(op):
     rows = [{"x": 0}, {"x": 5}, {}]

@@ -35,6 +35,7 @@ from .compiler import (
     VALUE,
     Key,
     Statement,
+    missing_count,
     select,
     time_conditions,
 )
@@ -444,41 +445,33 @@ class Question:
         real value, too, only a count over the null vector tells whether any such row
         is part of this question.
         """
-        merged = [
-            item
-            for item in self.dimensions
-            if item.column.stores_nulls
-            and not item.column.marks_missing
-            # The owner calls both by one name, or accepts that they are counted so.
-            and not item.default_is_label
-            and item.spec.missing != "keep"
+        checks = [
+            (item, check) for item in self.dimensions if (check := missing_count(item))
         ]
-        if not merged:
+        if not checks:
             return
         counts = self.session.count(
-            [
-                f"COUNT(*) FILTER (WHERE {quote(item.column.name)} IS NULL)"
-                for item in merged
-            ],
-            self._where(self.window),
+            [check for _, check in checks], self._where(self.window)
         )
-        for item, missing in zip(merged, counts, strict=True):
-            if not missing:
-                continue
-            name, default = item.spec.id, shown_value(item.column.default)
-            way = (
-                "Choose parameters that leave these rows out."
-                if self.is_saved
-                else f'Filter {name} with op ne and value "null" to leave these rows '
-                "out, or don't group by it."
-            )
-            self.findings.refuse(
-                "PARAMETER_INVALID",
-                f"dimensions: {name} stores a missing value as {default}, which can "
-                f"also be a real value, and {missing} rows here have none. Their group "
-                f"would mix both. {way} The model's owner can set missing: keep on "
-                "the dimension to count them together.",
-            )
+        for (item, _), missing in zip(checks, counts, strict=True):
+            if missing:
+                self._refuse_merged_group(item, missing)
+
+    def _refuse_merged_group(self, item: BoundDimension, missing: int) -> None:
+        name, default = item.spec.id, shown_value(item.column.default)
+        way = (
+            "Choose parameters that leave these rows out."
+            if self.is_saved
+            else f'Filter {name} with op ne and value "null" to leave these rows '
+            "out, or don't group by it."
+        )
+        self.findings.refuse(
+            "PARAMETER_INVALID",
+            f"dimensions: {name} stores a missing value as {default}, which can "
+            f"also be a real value, and {missing} rows here have none. Their group "
+            f"would mix both. {way} The model's owner can set missing: keep on "
+            "the dimension to count them together.",
+        )
 
     def _refuse_groups(self, size: Size, groups: int) -> None:
         """Refuse a number of groups that is at least this large."""
@@ -653,6 +646,16 @@ class Question:
         self._refuse_groups(size, groups)
         if self.findings.stop:
             return Outcome(alternatives=self._alternatives(size_of))
+        # Ingestion can change the groups after the preflight count. Check the
+        # same rows as the metrics before sorting, trimming or returning any of them.
+        for item, at in statement.missing:
+            for row in answer.rows:
+                count = row[at]
+                if type(count) is not int or count < 0:
+                    raise CheckFailedError(UNREADABLE)
+                if count:
+                    self._refuse_merged_group(item, count)
+                    return Outcome()
         records = self._records(statement, answer.rows)
         self.gaps = {
             item.id

@@ -3,6 +3,8 @@
 from dataclasses import replace
 from datetime import date, timedelta
 import json
+import sys
+from types import SimpleNamespace
 from typing import Any
 
 from examples import trusted_total
@@ -20,7 +22,14 @@ from test_semantic_answer_checks import (
     ask,
     mark,
 )
-from test_semantic_runner import Scripted, block, call, models, trial  # noqa: F401
+from test_semantic_runner import (
+    Cluster,
+    Scripted,
+    block,
+    call,
+    models,  # noqa: F401
+    trial,
+)
 
 from mcp_pinot.agent_totals import (
     TotalIntent,
@@ -286,3 +295,56 @@ def test_the_scope_after_a_clarification_is_not_judged(models, tmp_path):  # noq
     runner(trial("C", clarification_reply="Only iOS."), QUESTION, [])
     [file] = (tmp_path / "out").iterdir()
     assert json.loads(file.read_text())["scope"]["status"] == "not_checked"
+
+
+@pytest.mark.parametrize("scope_review", [False, True])
+def test_legacy_sql_cannot_prove_an_intent_on_the_pinned_package(
+    tmp_path, monkeypatch, scope_review
+):
+    intent = intent_of(FORM)
+    # The host can supply an intent, but Arm A loads the 6.4.0 tools.
+    monkeypatch.setitem(sys.modules, "mcp_pinot.agent_totals", None)
+    model = Scripted(
+        call("read_query", query="SELECT COUNT(*) AS n FROM events LIMIT 1"),
+        answered(7),
+    )
+    runner = AgentRunner(
+        model,
+        Cluster(),
+        evidence=tmp_path,
+        intent_for=lambda _: intent,
+        scope_review=scope_review,
+        review=False,
+    )
+    reply = runner(trial("A"), QUESTION, [])
+
+    assert reply.text == answered(7).text
+    [file] = tmp_path.iterdir()
+    assert json.loads(file.read_text())["scope"]["status"] == "unproven"
+
+
+def test_a_passive_scope_note_does_not_use_the_session_budget(
+    models,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    now = [0.0]
+    clock = SimpleNamespace(perf_counter=lambda: now[0])
+    monkeypatch.setattr("examples.semantic_experiment.agent.time", clock)
+
+    def intent_for(_):
+        now[0] += 10
+        return intent_of(FORM)
+
+    model = Scripted(call("query_metrics", **TOTAL), answered(825))
+    runner = AgentRunner(
+        model,
+        events_pinot(),
+        models,
+        evidence=tmp_path,
+        intent_for=intent_for,
+        session_seconds=5,
+    )
+    reply = runner(trial("C"), QUESTION, [])
+    assert reply.text == answered(825).text
+    assert reply.end_to_end_ms == 0

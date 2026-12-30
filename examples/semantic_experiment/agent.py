@@ -863,10 +863,11 @@ class AgentRunner:
         *,
         unverified: bool,
     ) -> Reply:
+        # An independent annotation must not consume the agent's session budget.
+        intent = self.intent_for(question) if self.intent_for else None
         started = time.perf_counter()
         record_only = bool(trial.get("record_only"))
         models = self._load(trial)
-        intent = self.intent_for(question) if self.intent_for else None
         used = dict(getattr(self.model, "usage", {}))
         asked_before = len(getattr(self.model, "prompts", ()))
         if record_only:
@@ -1055,9 +1056,14 @@ class AgentRunner:
         prompts = getattr(self.model, "prompts", [])[asked_before:]
         # A clarification can change the original intent.
         scope = _scope(intent if after is None else None, text, calls)
-        self._save(
-            trial, messages, offered, calls, log, reply_to, usage, prompts, scope
-        )
+        try:
+            self._save(
+                trial, messages, offered, calls, log, reply_to, usage, prompts, scope
+            )
+        except OSError:
+            # Leave this trial open for retry when the transcript could not be saved.
+            why = _final("retry_later", "The session transcript couldn't be saved.")
+            return Reply(why, audit=audit)
         return reply_to
 
     async def _call(
@@ -1299,14 +1305,19 @@ def _scope(
     number = number_of(rows[0][0]) if len(rows) == 1 and len(rows[0]) == 1 else None
     if intent is None or number is None:
         return {"status": "not_checked", "differs": []}
-    # Arm A runs on the pinned 6.4.0 package, before total intents existed.
-    from mcp_pinot.agent_totals import scope_differences
+    found: list[tuple[str, ...]] = []
+    for call in reversed(calls):
+        result = _result(call)
+        if result is None or not _among(number, result[1]):
+            continue
+        # Only query_metrics can prove a scope. Arm A's pinned 6.4.0 package
+        # has only legacy tools and no agent_totals module.
+        if call["tool"] != "query_metrics":
+            found.append(("answer",))
+            continue
+        from mcp_pinot.agent_totals import scope_differences
 
-    found = [
-        scope_differences(intent, call["content"])
-        for call in reversed(calls)
-        if (result := _result(call)) is not None and _among(number, result[1])
-    ]
+        found.append(scope_differences(intent, call["content"]))
     if () in found:
         return {"status": "match", "differs": []}
     differs = found[0] if found else ()

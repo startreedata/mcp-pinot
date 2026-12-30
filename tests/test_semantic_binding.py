@@ -28,6 +28,7 @@ from semantic_pinot import (
 import sqlglot
 from sqlglot import exp
 
+from mcp_pinot.semantic.deadlines import cost_scope
 from mcp_pinot.semantic.physical import literal, read_table
 from mcp_pinot.semantic.request import (
     DescribeRequest,
@@ -621,6 +622,30 @@ def test_a_filter_that_leaves_out_missing_rows_allows_the_group(op):
     _, service = small(rows, {}, {"x": "INT"})
     answer = ask(service, dimensions=["x"], filters=[where(*op)])
     assert answer["rows"] == ([[0, 1], [5, 1]] if op[0] == "ne" else [[0, 1]])
+
+
+@pytest.mark.parametrize("default_filter", [False, True])
+def test_a_filter_that_guarantees_a_value_keeps_the_star_tree(default_filter):
+    filters = [where("eq", 5)]
+    default = {**filters[0], "id": "five", "text": "Only five."}
+    dataset = {"table": "t", "default_filters": [default] if default_filter else []}
+    pinot, service = small([{"x": 0}, {"x": 5}, {}], {}, {"x": "INT"}, dataset=dataset)
+    index = pinot.definitions["t"]["offline"]["tableIndexConfig"]
+    index["starTreeIndexConfigs"] = [
+        {"dimensionsSplitOrder": ["x"], "functionColumnPairs": ["COUNT__*"]}
+    ]
+    with cost_scope({"A", "B"}) as cost:
+        answer = ask(
+            service, dimensions=["x"], filters=[] if default_filter else filters
+        )
+    assert cost.predicted == "A"
+    assert answer["rows"] == [[5, 1]]
+
+
+def test_a_filter_that_keeps_missing_rows_still_checks_groups():
+    _, service = small([{"x": 0}, {"x": 5}, {}], {}, {"x": "INT"})
+    answer = ask(service, dimensions=["x"], filters=[where("ne", 5)])
+    assert codes(answer) == ["PARAMETER_INVALID"]
 
 
 def test_missing_rows_can_be_grouped_with_the_default_if_the_model_says_so():

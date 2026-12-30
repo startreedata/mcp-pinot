@@ -166,6 +166,7 @@ class Bound:
     templates: Mapping[str, Template]
     problem: str | None
     problems: Mapping[str, str]
+    present_by_default: frozenset[str] = frozenset()
 
     @property
     def defaults(self) -> list[tuple[Column, str]]:
@@ -197,6 +198,15 @@ class Bound:
     def usable(self, kind: str, name: str) -> bool:
         """Tell whether a metric, dimension or verified query has no problem."""
         return self.problem is None and f"{kind}[{name}]" not in self.problems
+
+
+def present_columns(filters: Iterable[Condition]) -> frozenset[str]:
+    """Columns whose filters exclude rows without a value."""
+    return frozenset(
+        item.column.name
+        for item in filters
+        if not (item.holds(None) or item.takes_missing)
+    )
 
 
 def bind(model: Model, table: Table | None, templates: Mapping[str, Template]) -> Bound:
@@ -251,17 +261,15 @@ def bind(model: Model, table: Table | None, templates: Mapping[str, Template]) -
         dimensions=dimensions,
         measures=measures,
         default_conditions=tuple(item.sql for item in filters),
+        present_by_default=present_columns(filters),
         templates=templates,
         problem=gone or problem,
         problems=problems,
     )
     # Verified SQL has the default filters, too, so it can't count what they leave out.
-    left_out = {
-        item.column.name
-        for item in filters
-        if not (item.holds(None) or item.takes_missing)
-    }
-    defaults = [item for item in bound.defaults if item[0].name not in left_out]
+    defaults = [
+        item for item in bound.defaults if item[0].name not in bound.present_by_default
+    ]
     for query in model.verified_queries:
         if (found := _query_problem(bound, query.id, defaults)) is not None:
             problems[f"verified_queries[{query.id}]"] = found

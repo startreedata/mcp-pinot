@@ -10,8 +10,9 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from .binding import Bound, bind, condition
+from .binding import Bound, bind, condition, present_columns
 from .compiler import select, window_conditions
+from .conditions import Condition
 from .forecast import predict
 from .loader import Loaded, templates
 from .locks import ComparedTable
@@ -126,7 +127,7 @@ def _aggregate(
     bound: Bound,
     metrics: Sequence[Metric],
     splits: Sequence[str],
-    conditions: Sequence[str] = (),
+    conditions: Sequence[Condition] = (),
     window: Window = _WEEK,
 ) -> str:
     model = bound.model
@@ -137,8 +138,9 @@ def _aggregate(
         list(dict.fromkeys(measures)),
         dimensions,
         window if bound.time else None,
-        [*bound.default_conditions, *conditions],
+        [*bound.default_conditions, *(item.sql for item in conditions)],
         100,
+        required=present_columns(conditions),
     ).sql
 
 
@@ -159,8 +161,7 @@ def _verified(bound: Bound, query: VerifiedQuery) -> str | None:
             grain = None if saved.time.grain == "total" else saved.time.grain
             window = Window(start, shift(start, 7, "day", zone), grain, zone, name)
         filters = [
-            condition(bound.dimensions[item.dimension], item).sql
-            for item in saved.filters
+            condition(bound.dimensions[item.dimension], item) for item in saved.filters
         ]
         try:
             return _aggregate(bound, metrics, saved.dimensions, filters, window)

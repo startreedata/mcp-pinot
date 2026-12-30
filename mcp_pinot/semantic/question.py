@@ -16,7 +16,7 @@ from .answers import (
     number,
     stored_value,
 )
-from .binding import Bound, BoundDimension, BoundMeasure, BoundTime
+from .binding import Bound, BoundDimension, BoundMeasure, BoundTime, present_columns
 from .budget import (
     Counts,
     Size,
@@ -445,8 +445,11 @@ class Question:
         real value, too, only a count over the null vector tells whether any such row
         is part of this question.
         """
+        required = self.bound.present_by_default | present_columns(self.conditions)
         checks = [
-            (item, check) for item in self.dimensions if (check := missing_count(item))
+            (item, check)
+            for item in self.dimensions
+            if (check := missing_count(item, required))
         ]
         if not checks:
             return
@@ -627,6 +630,7 @@ class Question:
             (self._most if everything else limit) + 1,
             order=() if everything else self.order,
             count_rows=not keys,
+            required=present_columns(self.conditions),
         )
         options = self._options(size)
         if denied := self.session.plan_cost(statement.sql):

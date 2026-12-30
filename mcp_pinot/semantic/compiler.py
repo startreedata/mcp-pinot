@@ -61,11 +61,12 @@ class Statement:
     missing: tuple[tuple[BoundDimension, int], ...] = ()
 
 
-def missing_count(item: BoundDimension) -> str:
+def missing_count(item: BoundDimension, required: frozenset[str]) -> str:
     """Count missing rows only where they could merge with a real group."""
     if (
         item.column.stores_nulls
         and not item.column.marks_missing
+        and not (item.column.single_value and item.column.name in required)
         and not item.default_is_label
         and item.spec.missing != "keep"
     ):
@@ -82,12 +83,14 @@ def select(
     limit: int,
     order: Sequence[tuple[str, bool]] = (),
     count_rows: bool = False,
+    required: frozenset[str] = frozenset(),
 ) -> Statement:
     """Write one aggregation over the rows of a window.
 
     ``order`` names the keys to sort by first, and whether to sort them down. All other
     keys follow. With every key in the order, the groups that Pinot trims are never
     among those that the LIMIT asks for. ``count_rows`` adds a count of all rows.
+    ``required`` names columns that the request filters require to have a value.
     """
     taken = {column.lower() for column in bound.table.columns}
     keys: list[Key] = []
@@ -122,10 +125,12 @@ def select(
     for name, part, sql in wanted:
         parts[name, part] = aggregate(sql, name if part == VALUE else f"{name}_{part}")
     # A group-count probe has no measures and never returns groups to the caller.
+    # A redundant FILTER can turn a star-tree query into a mixed scan.
+    required = required | bound.present_by_default
     missing = tuple(
         (item, aggregate(check, f"{item.spec.id}_missing"))
         for item in dimensions
-        if measures and (check := missing_count(item))
+        if measures and (check := missing_count(item, required))
     )
     lines = [
         "SELECT " + ",\n       ".join(items),

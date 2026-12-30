@@ -22,7 +22,7 @@ from .cases import CASES
 from .corpus import CATEGORIES, CONTROLS, SAFETY, SCOPES, Entry
 
 FORMAT = "pinot.semantic.benchmark/v1"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 HERE = Path(__file__).parent
 MODELS = HERE / "models"
 LOCK = HERE / "corpus.lock.json"

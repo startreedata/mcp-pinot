@@ -401,6 +401,10 @@ def _agent(
 
     Returns the runner and the line that attributes its answers.
     """
+    # Without transcripts nobody can check or grade a session after the fact.
+    kept = plan.get("binding") or plan.get("stage") == "baseline"
+    if kept and args.evidence is None and not args.simulated:
+        raise CasesError(["a binding plan or a baseline needs --evidence DIR"])
     # Resolve each selected trial as answers.run does, before checking its setup.
     trials = [as_asked(plan, trial) for trial in trials]
     # Without a tenant's own client, the runner's can't stand in for a tenant.

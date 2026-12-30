@@ -1,6 +1,7 @@
 """The offline authoring helper, with synthetic models and a simulated endpoint."""
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -140,6 +141,39 @@ def test_narrowed_exposure_and_dropped_multi_value_are_said():
     assert any(note.startswith("dimensions.tags.multi_value") for note in notes)
 
 
+def test_the_migration_guide_example_stays_blocked_until_the_owner_decides(
+    tmp_path, capsys
+):
+    guide = Path(__file__).parents[1] / "docs" / "semantic-migration.md"
+    example = guide.read_text(encoding="utf-8").split("```yaml\n")[1].split("```")[0]
+
+    code, output = run(tmp_path, yaml.safe_load(example))
+
+    assert code == 2
+    document = yaml.safe_load(output.read_text(encoding="utf-8"))
+    assert set(unresolved(document)) == {
+        "columns.ArrDelay.usable",
+        "measures.arrival_delay.default_value",
+        "measures.longest_arrival_delay.default_value",
+        "policy.audiences",
+    }
+    printed = capsys.readouterr().out
+    problems = [line for line in printed.splitlines() if line.startswith("PROBLEM")]
+    assert len(problems) == 1
+    assert "measures[longest_arrival_delay]: max returns a stored value" in problems[0]
+    assert "docs/semantic-migration.md" in printed
+
+    # The owner's choice in the guide: keep the column closed, without the maximum.
+    del document[author.UNRESOLVED]
+    document["columns"]["ArrDelay"]["usable"] = True
+    document["measures"] = document["measures"][:1]
+    document["metrics"] = document["metrics"][:1]
+    output.write_text(yaml.safe_dump(document), encoding="utf-8")
+    model = load_models(output).models[output.name]
+    assert model.status == "draft"
+    assert model.tag("ArrDelay").is_closed
+
+
 @pytest.mark.parametrize(
     "extra",
     [
@@ -147,10 +181,11 @@ def test_narrowed_exposure_and_dropped_multi_value_are_said():
         {"verified_queries": [{"id": "q", "sql": "SELECT 1 WHERE {{tenant}}"}]},
     ],
 )
-def test_a_model_for_one_tenant_is_not_migrated(tmp_path, extra):
+def test_a_model_for_one_tenant_is_not_migrated(tmp_path, extra, capsys):
     code, output = run(tmp_path, proposal(**extra))
     assert code == 1
     assert not output.exists()
+    assert "docs/semantic-migration.md" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("suffix", ["yaml", "json"])

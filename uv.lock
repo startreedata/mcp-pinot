@@ -1174,7 +1174,7 @@ cli = [
 
 [[package]]
 name = "mcp-pinot-server"
-version = "6.6.1"
+version = "6.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },

@@ -91,7 +91,7 @@ Semantic queries always send `enableNullHandling=false`, also for a table with n
 | --- | --- |
 | `sum`, `avg`, `min`, `max`, percentile or distinct count with null vectors | Leaves out marked rows and keeps real values that equal the default. A measure with `missing: keep` counts both. A sum over a default of 0 with `on_empty: zero` needs no condition. |
 | Filter on a dimension | `eq` and `in` don't match missing rows unless they name `null`. `ne` and `not_in` keep them unless they name `null`, which SQL with null handling would not. |
-| Group by a column whose default can be a real value | Missing rows are in the group of the default, such as `false` or `0`. There is no separate `null` group, and a notice says so. Filter with `null` to count them alone. |
+| Group by a column with null vectors whose default can be a real value | Refused while matching rows have no value, because Pinot would group them with `false` or `0`. There is no separate `null` group. Filter with `ne` `null` to leave them out, or filter with `null` and no grouping to count them. A dimension with `missing: keep` groups them together and says so. |
 | Default that can only mean missing, such as `null` in a `STRING` column | The comparison with the default finds the rows, with or without null vectors. |
 | No null vectors and a default that can be a real value | The two can't be told apart. A measure other than a sum of zeros has to say `missing: skip` or `keep`. |
 
@@ -117,7 +117,7 @@ On the cluster described above:
 MCP_PINOT_CONFORMANCE=1.6.1 pytest tests/test_semantic_live_nulls.py
 ```
 
-It loads eight synthetic rows into the offline table `psm_conformance_nulls_v1`. It checks that `IS NULL` reads null vectors with the option off, and compares compiled groups and filters with numbers computed from the source rows. Until this has passed on the version that you deploy, treat the behavior as unproven there. The same file's offline tests run on the SQLite stand-in and only check the compiled SQL.
+It loads eight synthetic rows into the offline table `psm_conformance_nulls_v1`. It checks that `IS NULL` reads null vectors with the option off, compares compiled groups and filters with numbers computed from the source rows, and checks that a group of the default doesn't take in missing rows. Until this has passed on the version that you deploy, treat the behavior as unproven there. The same file's offline tests run on the SQLite stand-in and only check the compiled SQL.
 
 ## Not covered
 

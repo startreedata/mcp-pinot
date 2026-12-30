@@ -1207,3 +1207,27 @@ def test_the_command_runs_a_selected_smoke_session_and_will_not_mix_setups(
     resume = [*run, "--resume", str(out)]
     assert main(resume, tenant_clients={"tenant_alpha": own}) == 2
     assert "another model setup" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "plan", [{"binding": True, "stage": "study"}, {"stage": "baseline"}]
+)
+def test_a_run_that_counts_needs_evidence(plan):
+    args = Namespace(evidence=None, simulated=False)
+    with pytest.raises(CasesError, match="needs --evidence"):
+        _agent(args, plan, [], _Tenants({}, None))
+
+
+def test_an_unsaved_transcript_leaves_the_trial_for_retry(tmp_path):
+    file = tmp_path / "not-a-folder"
+    file.touch()
+    runner = AgentRunner(Scripted(Turn(block("refused"))), Cluster(), evidence=file)
+    plan = {
+        "trials": [trial("A")],
+        "cases": {"secret.case": {"kind": "trap"}},
+        "plan_sha256": "e" * 64,
+    }
+    found = answers.run(plan, runner, {"secret.case": QUESTION})
+    [answer] = found["answers"]
+    assert answers.read_grade(answer["text"]).outcome == "retry_later"
+    assert "transcript" in answer["text"]

@@ -106,6 +106,8 @@ Issue = Literal[
     "split_only",  # One bare number that only rows of a split result have.
     "unproven_total",  # Next to a list, an overall total that no aggregate shows.
     "stale_result",  # After the user's reply, a number only from before it.
+    # A number for another scope than the host's own intent. Only with scope_review.
+    "other_scope",
 ]
 
 

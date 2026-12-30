@@ -37,6 +37,24 @@ The exit codes are as follows.
 
 `freeze --cases FILE` and `freeze --split FILE` print digests for a manifest that you write by hand. `freeze --review-of MANIFEST` prints every digest that its review record has to approve. To check the plumbing without a build, copy `examples/semantic_experiment/manifest.example.json` and set its `cases_sha256` with `freeze --cases examples/semantic_eval/airline_stats.json`. Then plan with `--allow-partial` and run with `--runner examples.semantic_experiment.stub_runner:refuse_all`. The built-in runners mark their answers and reports as `simulated: true`. They cannot supply release evidence.
 
+## Rehearse on synthetic data
+
+This checks a real model, the tools and a local Pinot before anyone writes study gold. It uses the bundled corpus, so it needs no customer data and no review, and nothing it produces can bind. It assumes a local Pinot that the server is already [configured](semantic-runner.md) for, a local model API, and a `models.json` as under [`prepare`](#prepare).
+
+```bash
+python -m examples.semantic_benchmark build --output build
+python -m examples.semantic_benchmark load build --controller http://127.0.0.1:9000
+python -m examples.semantic_experiment prepare build --models models.json -o rehearsal.json
+python -m examples.semantic_experiment plan rehearsal.json --allow-partial -o rehearsal-plan.json
+python -m examples.semantic_experiment run rehearsal.json rehearsal-plan.json \
+    --model-api http://127.0.0.1:11434/v1 --benchmark build --evidence rehearsal-evidence \
+    --only-arm B --only-arm D --max-sessions 20 -o rehearsal-answers.json
+python -m examples.semantic_experiment analyze rehearsal.json rehearsal-plan.json \
+    rehearsal-answers.json -o rehearsal-report.json
+```
+
+`analyze` exits 1 here, because most sessions are missing. The timings of the sessions that did run are in `metrics.<arm>.tool_latency_ms.observed_p50` and `observed_p95`, and in `metrics.<arm>.end_to_end.observed_p95_ms`. They describe this machine, these models and whichever trials came first, so use them to find problems, not to claim that a limit is met. Each tool call's time and the time of each of its statements are in the transcripts under `rehearsal-evidence`.
+
 ## The internal study
 
 This route needs no partner. It decides for internal audiences and defers the tenant decision. No step makes up gold, a review or a result: every record below comes from a person or from real sessions, and a missing one shows up as a gap that keeps the plan from binding.
@@ -60,7 +78,14 @@ study/data/<table>.jsonl              the frozen source rows, one JSON object pe
 python -m examples.semantic_benchmark seal study
 ```
 
-`seal` writes `cases.json` and `manifest.json`, whose hashes cover all of it. Each percentile case carries its own `tolerance`, which the reviewer approves with the gold, so check it on your segment layout first (the bundled `pulse.q22` uses 0.5 ms). Relabelling doesn't promote the bundled synthetic cases: one with the same question and gold under another `source` keeps the plan from binding. Load the rows into the local Pinot yourself, since `load` only knows the bundled tables.
+The two datasets are named by the `dataset` of each case, and their models sit together in `models/internal/`. `seal` writes `cases.json` and `manifest.json`, whose hashes cover all of it. Each percentile case carries its own `tolerance`, which the reviewer approves with the gold, so check it on your segment layout first (the bundled `pulse.q22` uses 0.5 ms). Relabelling doesn't promote the bundled synthetic cases: one with the same question and gold under another `source` keeps the plan from binding. Load the rows into the local Pinot yourself, since `load` only knows the bundled tables. For each table, with your own Pinot schema and OFFLINE table config:
+
+```bash
+curl -f -H 'Content-Type: application/json' -d @<table>.schema.json http://127.0.0.1:9000/schemas
+curl -f -H 'Content-Type: application/json' -d @<table>.config.json http://127.0.0.1:9000/tables
+curl -f -F file=@study/data/<table>.jsonl \
+    'http://127.0.0.1:9000/ingestFromFile?tableNameWithType=<table>_OFFLINE&batchConfigMapStr=%7B%22inputFormat%22%3A%22json%22%7D'
+```
 
 ### 3. Run the arm A baseline
 
@@ -91,9 +116,21 @@ python -m examples.semantic_experiment prepare study --models models.json --inte
 python -m examples.semantic_experiment plan experiment.json -o plan.json
 ```
 
+For the internal route, `internal.json` is the block under [no partner](#no-partner), and `authoring.json` is the log that your model authors keep. Fill in real names, dates and hours:
+
+```json
+{"format": "pinot.semantic.authoring/v1",
+ "entries": [
+   {"dataset": "product_analytics", "stage": 1, "hours": 0, "by": "<name>", "on": "<yyyy-mm-dd>"},
+   {"dataset": "<second dataset>", "stage": 1, "hours": 0, "by": "<name>", "on": "<yyyy-mm-dd>"}
+ ]}
+```
+
 `plan` works the power out again from the pinned baseline answers, not from the report. If the study is too small for ten points, it is refused before any session runs, and says how many questions it needs. To add accuracy cases, copy the sealed folder to a new one, add them to its `study.json` and seal that. Leave the old folder as it is, since the pinned baseline is checked against it. The baseline stays valid as long as its 40 cases, the agent's instructions, its models and every file under `data/` and `models/` stay the same. The review record also has to approve `benchmark_data_sha256` and `benchmark_models_sha256`, so a change there needs a new review and a new baseline.
 
 With the design's counts, three models and three repeats, this plans 6,156 sessions. Run `prepare` from the checkout that you're studying: it records that checkout's `mcp_pinot` as `candidate_package_sha256`, which has to differ from arm A's. Run arm A on the pinned package into one file and the other arms on the candidate into another, then analyse them together.
+
+With `--model-api`, a baseline or a binding plan is refused without `--evidence`. The transcripts are what a grader checks, and what shows where a session's time went.
 
 Even an internal study includes reviewed identity cases in C and T. For the candidate run, save the [tenant trial wrapper](semantic-runner.md#tenant-trials) as `run_study.py` in the checkout. Supply a separate client for each tenant and a `tenant_rows` function that counts foreign rows. The plain command line lacks these inputs and declines those trials.
 
@@ -359,7 +396,9 @@ A must-clarify session that asked back is scored on its second answer. The gold 
 
 `metrics` counts each arm's sessions once across all its assigned cases, including safety cases. For refusals and clarifications separately, precision is the share of predictions of that kind that were correct. Recall is the share of expected responses of that kind that the agent gave. `over_asking` counts clarifying questions on cases with gold rows and divides by the number of such sessions. Undefined denominators and arms with grading gaps give null rates.
 
-The report gives per-arm totals and means for turns and documents scanned. A missing count makes that measure unavailable. Tool latency pools individual call durations within each arm and uses linearly interpolated percentiles. Each arm needs p50 at most 150 ms and p95 at most 500 ms. A missing session timing record or an arm with no measured calls leaves its latency check unavailable. The `tool_latency` gate affects the analysis exit code, and unproven latency prevents a binding report. It leaves the compiler growth rule unchanged.
+The report gives per-arm totals and means for turns and documents scanned. A missing count makes that measure unavailable. Tool latency pools individual call durations within each arm and uses linearly interpolated percentiles. Each arm needs p50 at most 150 ms and p95 at most 500 ms. A missing session timing record or an arm with no measured calls leaves its latency check unavailable. The `tool_latency` gate affects the analysis exit code, and unproven latency prevents a binding report. It leaves the compiler growth rule unchanged, so read `gates.tool_latency` and `gates.end_to_end_latency` next to a `grow` decision.
+
+A session with a `retry_later` turn never completed, so its timings count as missing for both limits. The `observed_` figures are percentiles of whatever was recorded, also when some sessions are missing. They never change a gate.
 
 Each session is marked by `evaluation._mark`, the same scorer that `evaluation score` uses, with its type-strict, tolerance-aware row matching. The harness then separates `caveated_wrong` from `silent_wrong` and `clarified` from `refused`. So each session is exactly one of `correct`, `silent_wrong`, `caveated_wrong`, `refused`, `clarified` or `failed`, or else a gap: `missing`, `retry_later` or `ungraded`. For every arm, the report counts each of these by case set (internal, held-out and development), and the counts add up to the sessions. Accuracy and the silent-wrong rate are `null`, with `status: unavailable`, when there's any gap.
 

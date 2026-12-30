@@ -108,6 +108,27 @@ class _PlainCalls(Trino):
             TokenType.DIV,
         }
 
+        def _parse_types(
+            self,
+            check_func: bool = False,
+            schema: bool = False,
+            allow_identifiers: bool = True,
+            with_collation: bool = False,
+        ) -> exp.Expr | None:
+            # Pinot's name for this type. Only the target of a CAST asks for a
+            # collation, so elsewhere the word stays an ordinary name.
+            if (
+                with_collation
+                and self._curr
+                and self._curr.token_type == TokenType.VAR
+                and self._curr.text.upper() == "BIG_DECIMAL"
+            ):
+                self._advance()
+                return exp.DataType(this=exp.DType.BIGDECIMAL)
+            return super()._parse_types(
+                check_func, schema, allow_identifiers, with_collation
+            )
+
 
 @dataclass(frozen=True, slots=True)
 class BoundedQuery:

@@ -21,7 +21,8 @@ Before the main query, the groups are estimated from the values of each key. Onl
 The `values` of a dimension or of an enumerated column don't, because no query is held
 to them. If the answer has more rows than `max_groups`, the call is refused with
 `GROUP_BUDGET_EXCEEDED` and no rows are shown. A query with a smaller `limit` can't
-show that, and the probe's count is approximate.
+show that, and the probe's count is approximate. So the estimate can let through a
+question that the answer then refuses. It never changes the numbers that are shown.
 
 ## SQL that an owner wrote
 
@@ -71,8 +72,13 @@ Compiled metrics, verified templates and governed SQL return `EXACTNESS_UNAVAILA
 before dispatching an exact count on it. This also applies to a correctly
 partitioned field. A sampled comparison with HLL cannot certify disjointness
 across every segment and time window. Use an explicitly approximate metric if
-the question allows one. Correct the table metadata and sync the reviewed lock
-before retrying an exact count.
+the question allows one. If the segments don't really split the column, remove
+`isSegmentPartitioned` from the table config and sync the reviewed lock before
+retrying an exact count.
+
+Allowing exact counts on a column that is correctly partitioned is still open. It
+needs proof for every segment that the query reads, in both table parts and also
+while segments consume, which the server can't collect today.
 
 ## Before the main query
 

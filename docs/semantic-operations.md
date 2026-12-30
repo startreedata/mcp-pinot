@@ -131,7 +131,9 @@ To make a failed replay stop the affected verified query in running servers, fol
 [shared evidence setup](semantic-lifecycle.md#stop-wrong-answers-in-running-servers).
 It requires a file visible to the scheduler and the servers. The writer can run on a
 POSIX system or on Windows.
-The CI report alone has no effect on serving. Use
+The CI report alone has no effect on serving. A failed or missed replay only holds back
+queries that once matched if the servers also set a
+[maximum age](semantic-lifecycle.md#hold-back-what-wasnt-replayed-lately). Use
 [`semantic_ops.py review`](semantic-lifecycle.md#what-owners-should-look-at)
 to check which queries need attention.
 
@@ -202,6 +204,25 @@ repositories, so alert on the age of the last successful run too.
    with `passed`, and that the reports name your target.
 
 The job runs on a GitHub-hosted runner, so the runner must be able to reach the cluster.
+
+This check only reports. It writes no replay evidence, so to stop answers in running
+servers, schedule `replay` where they can
+[share the file](semantic-lifecycle.md#stop-wrong-answers-in-running-servers).
+
+### Before relying on a deployment
+
+A green workflow doesn't cover these. Check each on the deployment itself and keep the
+result with its date and versions:
+
+- **Tenant isolation:** the [startup proof and staging check](tenant-proof.md).
+- **Audit:** delivery, retention and alerts are yours to set up, as
+  [listed here](agent-profile.md#audit). The server only writes lines to stderr.
+- **Quotas:** the server's rate limits are kept per process, so more replicas allow more
+  calls, and a restart resets them. Enforce cluster-wide limits with Pinot workload
+  budgets or a gateway, and test that one is refused.
+- **Holds:** break one replay case on test data and see the server refuse the query, then
+  repair it and see it answer. With a maximum age, also stop the schedule and check that
+  your alert arrives first.
 
 ## Verifying on a local Pinot
 

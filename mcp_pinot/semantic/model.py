@@ -256,6 +256,8 @@ class Dimension(_Part):
     value_aliases: dict[Term, Scalars] = Field(default_factory=dict, max_length=5000)
     lookup: bool = False
     null_label: Term | None = None
+    # The owner accepts that rows without a value are grouped with the stored default.
+    missing: Literal["keep"] | None = None
     hidden: bool = False
 
 

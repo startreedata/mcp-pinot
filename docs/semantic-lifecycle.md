@@ -92,8 +92,8 @@ The [drift workflow](semantic-operations.md#drift-in-ci) can do this for you. Wi
 target configured (models, lock, protected environment and `SEMANTIC_OPS_TARGET`), also
 set the variable `SEMANTIC_VERIFIED_CASES`, in the repository or in that environment, to
 the case file's path in the repository. The target job then replays it after a clean
-drift comparison, in the 02:17 UTC run and in manual runs of the workflow. Leave the
-variable unset to turn this off.
+drift comparison, in the 02:17 UTC run and in manual runs of the workflow. Once a target
+is configured, replay isn't optional there: those runs fail if the variable is unset.
 
 - The environment's token must be allowed to query the tables, not only to read their
   definitions.
@@ -161,8 +161,9 @@ What a replay does to the verdict on a query:
 - A verdict belongs to one version and hash of a model. If the newest verdict on another
   build of the query is a mismatch, a new build is held back until its own replay.
 - Runs are ordered by when they started, so a slow one can't undo a newer one.
-- A query that no replay has checked still answers, and so does one whose last match is
-  old. `review` below reports both.
+- By default, a query that no replay has checked still answers, and so does one whose
+  last match is old. `review` below reports both. To hold them back instead, see
+  [below](#hold-back-what-wasnt-replayed-lately).
 - The file has ids of models and queries, versions, hashes, counts and times. It has no
   rows, parameters, SQL or case ids. For a case that was wrong, it has a hash of the
   request and the expected rows, by which somebody could check a guess of them. Whoever
@@ -174,6 +175,42 @@ What a replay does to the verdict on a query:
 To try it out, use test data and an evidence file of its own. Replay once, start the
 server, then change the data so that one case no longer matches, and replay. The query is
 refused within about a second. Restore the data, replay, and it answers again.
+
+### Hold back what wasn't replayed lately
+
+A replay that stops running says nothing, so by default nothing changes. To fail closed,
+also set a maximum age on each server that reads the evidence:
+
+```bash
+MCP_SEMANTIC_REPLAY_STATE=/shared/replays.json MCP_SEMANTIC_REPLAY_TARGET=staging \
+  mcp-pinot --semantic-models models/ --semantic-replay-max-age-hours 36
+```
+
+A verified query then answers only if this build of it matched in a replay that started
+within that many hours. Otherwise the server answers `STALE_MODEL`, says why under
+`unavailable`, and logs a warning when a call first finds it so. This covers a new build,
+a schedule that stopped, a target that can't be reached, drift that keeps the replay from
+running. A missing or broken evidence file prevents startup. A running server keeps its
+last valid evidence until it ages out. Holds apply only to verified queries. Metrics
+and SQL remain available. The option requires `MCP_SEMANTIC_REPLAY_STATE` and a whole
+number of hours from 1 to 87600. A replay dated in the future cannot qualify.
+
+- Run the replay once before you turn this on, or every verified query is held back.
+- Leave room for at least one late run: 36 hours suits a nightly replay. The clocks of the
+  replay and the servers must agree.
+- Alert before the hold. Run `review` on a schedule with a shorter `--overdue-hours`, such
+  as 30, and let your scheduler notify the owner when it exits with something other than 0.
+  Exit 2 means that the evidence file can't be read. Nothing is sent by the server.
+
+| What happened | What to do |
+| --- | --- |
+| A replay failed, didn't run or couldn't reach Pinot | Fix the cause and replay. Running servers see a new match within about a second. |
+| The shared volume was away | Mount it again and replay. A server that restarts meanwhile doesn't start. |
+| The file is broken or lost | Restore a copy and replay. Without a copy, move the broken file aside, replay once with `--init-state`, and **restart every server**. |
+
+A new file doesn't remember which answers were wrong, so compare with your logs or the
+last report before you rely on it. A running server ignores matches from a file with fewer
+runs than it has seen, which is why the servers need the restart.
 
 ### What owners should look at
 

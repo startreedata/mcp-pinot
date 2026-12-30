@@ -33,6 +33,7 @@ UNRESOLVED = "unresolved_migration"
 _MAX_BYTES = 1024 * 1024
 _EXPOSURE = ("none", "enumerated", "live_lookup")
 _ENDPOINT = "http://127.0.0.1:4000/v1"
+_GUIDE = "docs/semantic-migration.md"
 
 
 class Refused(ValueError):
@@ -114,7 +115,8 @@ def _columns(source: Any, report: _Report) -> dict[str, dict[str, Any]]:
             report.open(
                 f"{where}.usable",
                 "usable is only true or false here; the column can't be limited to "
-                "some uses",
+                "some uses. The owner decides: false closes it to everything, true "
+                "opens every use that sensitivity and value_exposure allow",
                 old.pop("usable"),
             )
         if old.get("literal_logging") == "keep":
@@ -236,7 +238,8 @@ def _measure(old: dict[str, Any], report: _Report) -> dict[str, Any]:
         report.open(
             f"{where}.default_value",
             "missing: skip leaves out the default of the column in Pinot; check that "
-            "it is this value, then delete this entry",
+            f"the Pinot schema gives {new.get('column')} this default, then delete "
+            "this entry",
             old.pop("default_value", None),
         )
     elif nulls is not None:
@@ -335,7 +338,8 @@ def convert(source: object) -> tuple[dict[str, Any], list[str]]:
     ):
         raise Refused(
             "this is a model for one tenant. The format can't limit its rows to a "
-            "tenant, so no draft is written"
+            "tenant, so no draft is written. Keep the tenant keys in this file and "
+            f"follow 'A model for one tenant' in {_GUIDE}"
         )
     report = _Report()
     new: dict[str, Any] = {"format": FORMAT}
@@ -460,6 +464,7 @@ def migrate(source: Path, output: Path) -> int:
     if unresolved or problems:
         removal = f" and {UNRESOLVED} is gone" if unresolved else ""
         print(f"It doesn't load until these are settled{removal}.")
+        print(f"The owner settles them; {_GUIDE} shows how.")
         return 2
     return 0
 

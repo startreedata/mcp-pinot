@@ -502,11 +502,11 @@ def test_a_filter_that_nothing_meets_leaves_no_group(shared):
     ("rows", "filters", "note"),
     [(ROWS, NOBODY, "No row matches"), ([], None, "The table has no rows")],
 )
-def test_only_counts_and_sums_of_nothing_are_zero(rows, filters, note):
+def test_only_counts_of_nothing_are_zero(rows, filters, note):
     _, service = start(rows)
     metrics = ["event_count", "revenue", "active_users", "avg_duration", "best_score"]
     reply = ask(service, metrics=metrics, filters=filters, time=ALL)
-    assert reply["rows"] == [[0, 0, 0, None, None]]
+    assert reply["rows"] == [[0, None, 0, None, None]]
     assert note in reply.notes()
     assert "may be no values" not in reply.notes()
     others = ["p95_duration", "web_share", "revenue_per_user"]
@@ -1818,6 +1818,16 @@ def test_a_time_bucket_among_the_dimensions_is_no_problem(shared):
         ({"time": "last 7 days"}, "time: write an object with range, grain, zone"),
         ({"time": {"range": "yesterday"}}, "time.range: write an object with last"),
         ({"time": {"timezone": "UTC"}}, "time.timezone: there is no such field here"),
+        (
+            {
+                "time": {
+                    "start": "2026-10-01",
+                    "end": "2026-11-01",
+                    "range": {"last": 31, "unit": "day"},
+                }
+            },
+            "remove the existing range and keep start and end. The end is exclusive",
+        ),
         ({"time": {"last": 7}}, "last and unit go together"),
         ({"time": {"grain": 5}}, "time.grain: use '5m', '15m', 'hour'"),
         ({"filters": "city = 'x'"}, "filters[0]: write an object with dimension, op"),

@@ -2192,3 +2192,26 @@ def test_blind_baseline_keeps_model_authors_out_of_coverage(
         assert not plan.build(manifest, allow_partial=True)["binding"]
     else:
         assert plan.build(manifest)["binding"]
+
+
+def test_a_session_to_be_retried_gives_no_latency_evidence(tmp_path: Path):
+    manifest = setup(tmp_path, SMALL, held=2)
+    frozen = plan.build(manifest, allow_partial=True)
+    found = {
+        key: item.model_copy(update={"end_to_end_ms": 5.0})
+        for key, item in answer_all(frozen, well).items()
+    }
+    complete = analysis.analyse(manifest, frozen, found, resamples=5)
+    assert complete["gates"]["tool_latency"]["status"] == "pass"
+    assert complete["gates"]["end_to_end_latency"]["status"] == "pass"
+
+    key = next(key for key in found if key.startswith("B|"))
+    text = '```answer\n{"outcome": "retry_later"}\n```'
+    found[key] = found[key].model_copy(update={"text": text, "grade": None})
+    result = analysis.analyse(manifest, frozen, found, resamples=5)
+    assert result["gates"]["tool_latency"]["status"] == "unavailable"
+    assert result["gates"]["end_to_end_latency"]["status"] == "unavailable"
+    latency = result["metrics"]["B"]["tool_latency_ms"]
+    assert latency["p95"] is None
+    assert latency["observed_p95"] == CLEAN["tool_latency_ms"][0]
+    assert result["metrics"]["B"]["end_to_end"]["observed_p95_ms"] == 5

@@ -148,12 +148,18 @@ def test_compiled_filters_tell_false_from_missing(stand_in, op, value, keeps):
     check_filter(stand_in, op, value, keeps)
 
 
-def test_a_group_of_the_default_says_that_it_may_hold_missing_rows(stand_in):
+def check_default_group(service) -> None:
+    # Pinot would group the three rows without a flag with the three false ones.
     request = {"dataset": "nulls", "metrics": ["rows_"], "dimensions": ["flag"]}
-    answer = stand_in.query_metrics(QueryRequest.model_validate(request)).content
-    # Pinot groups by the stored value: three false rows and three without a flag.
-    assert sorted(answer["rows"]) == [[False, 6], [True, 2]]
-    assert any("rows without a value" in note for note in answer["notices"])
+    answer = service.query_metrics(QueryRequest.model_validate(request)).content
+    assert answer["status"] == "refused", answer
+    request["filters"] = [{"dimension": "flag", "op": "ne", "value": "null"}]
+    answer = service.query_metrics(QueryRequest.model_validate(request)).content
+    assert sorted(answer["rows"]) == [[False, 3], [True, 2]]
+
+
+def test_a_group_of_the_default_does_not_take_in_missing_rows(stand_in):
+    check_default_group(stand_in)
 
 
 def test_without_null_vectors_the_model_has_to_decide():
@@ -275,6 +281,11 @@ def test_live_is_null_reads_null_vectors_without_the_option(cluster):
 @live
 def test_live_compiled_groups_equal_null_aware_numbers(native):
     check_groups(native)
+
+
+@live
+def test_live_a_group_of_the_default_does_not_take_in_missing_rows(native):
+    check_default_group(native)
 
 
 @live

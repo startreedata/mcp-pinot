@@ -251,6 +251,8 @@ class ServerConfig:
     # The evidence of scheduled replays, and the target whose evidence counts here.
     semantic_replay_state: str | None = None
     semantic_replay_target: str | None = None
+    # Hold back a verified query without a match this recent. None means no limit.
+    semantic_replay_max_age_hours: int | None = None
     # A file that notes on which day each verified query last answered.
     semantic_usage: str | None = None
     # The opt-in agent profile: None is off, "default" is on without a policy file,

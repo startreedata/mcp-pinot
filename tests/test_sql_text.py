@@ -13,6 +13,9 @@ def sent(query: str, max_rows: int = 100) -> str:
 AS_WRITTEN = [
     "SELECT SUBSTRING(name, 1, 3) FROM t",
     "SELECT CAST(amount AS FLOAT) FROM t",
+    # Pinot's own type name, which is still free to name a column.
+    "SELECT CAST(dval AS BIG_DECIMAL) FROM p3_dialect WHERE id = 2",
+    "SELECT big_decimal, cast(big_decimal as big_decimal) AS big_decimal FROM t",
     "SELECT ts FROM t WHERE ts > NOW() - 1000",
     "SELECT DATEDIFF('DAY', a, b) FROM t",
     "SELECT JSON_EXTRACT_SCALAR(j, '$.a', 'STRING', 'none') FROM t",

@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.7.0] - 2026-12-30
+
+### Changed
+
+- Empty sums now return null by default. Set `on_empty: zero` when no matches
+  should count as zero. Counts still return zero. The synthetic benchmark
+  pins its order sums explicitly in corpus 1.2.1.
+- Grouping now stops when missing dimension values can merge with real defaults.
+  Filter out missing rows or set `missing: keep` on the dimension to combine them.
+  See [null handling](docs/semantic-conformance.md).
+- The real-agent baseline and binding plans require saved transcripts.
+  Incomplete trials stay out of the decision. [Study instructions](docs/semantic-experiment.md)
+
+### Added
+
+- [Confirm a total](examples/trusted_total.py) from a form and check the metric,
+  filters and dates independently. Optional [scope review](docs/semantic-runner.md)
+  keeps the first draft and marks assisted runs as simulated.
+- Use [replay age limits](docs/semantic-lifecycle.md) to hold back unverified or
+  overdue answers. [Share a signing key](docs/agent-profile.md) to reuse semantic
+  time anchors across replicas. Both options are off by default.
+- [Migration diagnostics](docs/semantic-migration.md) identify decisions model owners
+  must make before serving proposal-format models.
+
+### Fixed
+
+- Read-only SQL accepts Pinot `BIG_DECIMAL` cast targets and still allows columns
+  with the same name.
+
 ## [6.6.1] - 2026-12-29
 
 ### Security

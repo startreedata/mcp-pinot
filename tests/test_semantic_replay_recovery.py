@@ -1,17 +1,19 @@
 """Only the cases that found a mismatch can clear it, and old files clear nothing."""
 
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 from scripts.semantic_ops import FOUND, PASSED
+from semantic_pinot import END
 from test_semantic_replays import BAD, SCOPE, Site, asked, scale_counts, status
 
 from mcp_pinot.semantic.loader import load_models
-from mcp_pinot.semantic.replays import Tested as ReplayResult
 from mcp_pinot.semantic.replays import (
+    Evidence,
     create_state,
     finish_run,
     key_of,
@@ -19,6 +21,8 @@ from mcp_pinot.semantic.replays import (
     read_state,
     start_run,
 )
+from mcp_pinot.semantic.replays import Tested as ReplayResult
+from mcp_pinot.semantic.service import Service
 
 NARROW = {"start": "2026-11-01", "end": "2026-11-04"}
 
@@ -243,3 +247,33 @@ def test_fewer_cases_cannot_clear_a_late_mismatch(site: Site, slow_first: bool) 
         result = ReplayResult("matched", 2, frozenset(signatures))
         finish_run(site.state, SCOPE, later, {key: result})
         assert status(running, BAD) == expected
+
+
+def test_with_a_maximum_age_only_a_recent_match_answers(site: Site) -> None:
+    create_state(site.state, SCOPE)
+    skew = [timedelta()]
+    evidence = Evidence(
+        site.state,
+        SCOPE,
+        look_seconds=0,
+        max_age=timedelta(hours=36),
+        clock=lambda: datetime.now(UTC) + skew[0],
+    )
+    service = Service(
+        load_models(site.models), site.pinot, lambda: END, replays=evidence
+    )
+    # A build that no replay has checked doesn't answer until one matches it.
+    assert status(service, BAD) == "STALE_MODEL"
+    assert site.replay() == PASSED
+    assert status(service, BAD) == "complete"
+
+    skew[0] = -timedelta(hours=1)
+    assert status(service, BAD) == "STALE_MODEL"
+    skew[0] = timedelta()
+    # Storage that breaks changes nothing at first, but the evidence still ages.
+    site.state.write_text("{", encoding="utf-8")
+    assert status(service, BAD) == "complete"
+    skew[0] = timedelta(hours=37)
+    assert status(service, BAD) == "STALE_MODEL"
+    site.state.unlink()
+    assert status(service, BAD) == "STALE_MODEL"

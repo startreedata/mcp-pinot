@@ -76,18 +76,22 @@ measures:
     filters: [{dimension: status, values: [delivered, returned]}]
   - id: gross_cents
     aggregation: sum
+    on_empty: zero
     column: amount_cents
     filters: [{dimension: status, op: not_in, values: [cancelled]}]
   - id: discount_cents
     aggregation: sum
+    on_empty: zero
     column: discount_cents
     filters: [{dimension: status, op: not_in, values: [cancelled]}]
   - id: refund_cents
     aggregation: sum
+    on_empty: zero
     column: refund_cents
     filters: [{dimension: status, op: not_in, values: [cancelled]}]
   - id: items_sold
     aggregation: sum
+    on_empty: zero
     column: items
     filters: [{dimension: status, op: not_in, values: [cancelled]}]
   - {id: delivery_avg, aggregation: avg, column: delivery_days}

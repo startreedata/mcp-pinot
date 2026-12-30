@@ -37,9 +37,36 @@ governed SQL and the semantic tools. The single-stage query must also fit the
 
 `query_metrics` and `run_verified_query` return `as_of` as an opaque token. Passed back
 unchanged, it covers the same time again. It only works for the same principal, the same
-dataset and version of its model, and this server process, for ten minutes. Otherwise
+dataset and version of its model, and this server process or one that shares its
+[key file](#across-restarts-and-replicas), for ten minutes. Otherwise
 the answer is refused with `INVALID_HANDLE`. Leave the token out for a new answer.
 A token fixes the time range. Late arrivals, backfills and upserts can change the rows.
+
+#### Across restarts and replicas
+
+By default, each process signs with its own random key. To have tokens work after a
+restart and on every replica, give each one the same key file:
+
+```bash
+(umask 077 && openssl rand -hex 32 > as-of.key)
+mcp-pinot --semantic-models /models --agent-profile \
+  --agent-as-of-key-file ./as-of.key
+```
+
+The file holds exactly 64 hex
+digits, with at most one newline after them. On POSIX systems, others must have no access
+to it and its group must not be able to write it, so mode `0600`, `0400` or `0440` works.
+The server refuses to start if it can't use the file. It reads the file once, at startup.
+
+- Distribute the file with your secret manager, for example as a mounted secret. For a
+  Kubernetes secret, set `defaultMode: 0440` and an `fsGroup` that the server runs in.
+- To rotate, replace the file and restart every replica. Outstanding tokens are refused,
+  and during a rolling restart, so are tokens from a replica with the other key.
+- Anyone who has the key can make tokens for any caller of this profile, although a token
+  grants no access: the caller's permissions are still checked. Use one key per
+  deployment, never one for both staging and production, and don't reuse another secret.
+- The expiry uses each replica's clock, so keep the clocks in sync. Replicas also need
+  the same model versions, and in tenant mode the same tenant `audit` key and bindings.
 
 ## Run it
 
@@ -264,7 +291,8 @@ static token, can never be a tenant.
 
 - One server serves one policy, read at startup. Change it by restarting.
 - Cost classes of a grant don't apply to tenants; the tenant file has its own.
-- `as_of` tokens don't survive a restart and don't work across replicas.
+- `as_of` tokens don't survive a restart or work across replicas without a
+  [shared key file](#across-restarts-and-replicas).
 - The rate limits count per principal, so users of one OAuth client don't share a
   bucket. They are kept in each process, and an evicted bucket starts full again. The
   concurrency limit is shared by all callers. The usual server's limits are unchanged.

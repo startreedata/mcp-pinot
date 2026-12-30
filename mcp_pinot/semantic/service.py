@@ -26,7 +26,7 @@ from .loader import Loaded, ModelError, StaleModel, load_models, templates
 from .lookup import look_up
 from .model import DefaultRange, Model, VerifiedQuery
 from .question import Outcome, Question
-from .replays import MISMATCH, Evidence
+from .replays import Evidence
 from .request import (
     LONGEST_TEXT,
     DescribeRequest,
@@ -100,7 +100,7 @@ class Service:
     ) -> None:
         """Serve the approved models, and with ``drafts`` the others, too.
 
-        With ``replays``, a verified query whose last replay was wrong doesn't answer.
+        With ``replays``, a verified query that the evidence holds back doesn't answer.
         ``usage`` notes on which day each verified query last did. ``cost_classes`` are
         what the caller that this service is for may run. ``total_reply`` enters them as
         a ``cost_scope``. The methods here don't, and only follow a scope around them.
@@ -238,14 +238,16 @@ class Service:
                 session.bound = replace(session.bound, problem=_STALE)
             else:
                 session.bound = _without(session.bound, hold.stale)
-        if held := self._held(entry.model):
-            parts = frozenset(f"verified_queries[{name}]" for name in held)
-            session.bound = _without(session.bound, parts, MISMATCH)
+        by_reason: dict[str, set[str]] = defaultdict(set)
+        for name, why in self._held(entry.model).items():
+            by_reason[why].add(f"verified_queries[{name}]")
+        for why, parts in by_reason.items():
+            session.bound = _without(session.bound, frozenset(parts), why)
         return session
 
-    def _held(self, model: Model) -> frozenset[str]:
-        """Name the verified queries whose last replay was wrong."""
-        return self.replays.held(model) if self.replays else frozenset()
+    def _held(self, model: Model) -> dict[str, str]:
+        """Name the verified queries that replay evidence holds back, with why."""
+        return self.replays.held(model) if self.replays else {}
 
     def _blocked(self, model: Model) -> frozenset[str]:
         """Name the parts that are known to be held, without a look at the table."""
@@ -510,9 +512,9 @@ class Service:
             if query is None:
                 return _Work(Outcome())
             outcome = verified.answer(session, query, request, findings)
-            if query.id in self._held(session.bound.model):
-                # The replay found out while this ran.
-                findings.refuse("STALE_MODEL", f"{query.id} can't be used: {MISMATCH}.")
+            if why := self._held(session.bound.model).get(query.id):
+                # The replay found out, or grew too old, while this ran.
+                findings.refuse("STALE_MODEL", f"{query.id} can't be used: {why}.")
                 return _Work(Outcome())
             if self.usage and outcome.status in ("complete", "truncated"):
                 self.usage.note(session.bound.model.id, query.id)

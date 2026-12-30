@@ -16,7 +16,7 @@ from .answers import (
     number,
     stored_value,
 )
-from .binding import Bound, BoundDimension, BoundMeasure, BoundTime
+from .binding import Bound, BoundDimension, BoundMeasure, BoundTime, present_columns
 from .budget import (
     Counts,
     Size,
@@ -35,6 +35,7 @@ from .compiler import (
     VALUE,
     Key,
     Statement,
+    missing_count,
     select,
     time_conditions,
 )
@@ -203,6 +204,9 @@ class Question:
         size = self._size()
         if self.findings.stop:
             return Outcome(alternatives=self._alternatives(size))
+        self._refuse_merged_groups()
+        if self.findings.stop:
+            return Outcome()
         return self._run(size)
 
     def _name(self) -> None:
@@ -309,7 +313,9 @@ class Question:
                 "EXACTNESS_UNAVAILABLE",
                 f"{metric.id} needs an exact distinct count, but "
                 f"{why_untrusted(columns)}. Use a metric with an approximate distinct "
-                "count, if there is one.",
+                "count, if there is one. If the table's segments don't really split "
+                f"{', '.join(columns)}, its owner can remove isSegmentPartitioned from "
+                "the table config and sync the lock.",
             )
             return metric
         if self.request.exactness != "exact" or not self._estimated(metric):
@@ -431,6 +437,44 @@ class Question:
                 groups = self._groups_limit(size) if counted is None else counted
             self._refuse_groups(size, groups)
         return size_of
+
+    def _refuse_merged_groups(self) -> None:
+        """Refuse a group that would mix a real value with rows that have none.
+
+        Pinot groups a marked row by its stored default. Where that default can be a
+        real value, too, only a count over the null vector tells whether any such row
+        is part of this question.
+        """
+        required = self.bound.present_by_default | present_columns(self.conditions)
+        checks = [
+            (item, check)
+            for item in self.dimensions
+            if (check := missing_count(item, required))
+        ]
+        if not checks:
+            return
+        counts = self.session.count(
+            [check for _, check in checks], self._where(self.window)
+        )
+        for (item, _), missing in zip(checks, counts, strict=True):
+            if missing:
+                self._refuse_merged_group(item, missing)
+
+    def _refuse_merged_group(self, item: BoundDimension, missing: int) -> None:
+        name, default = item.spec.id, shown_value(item.column.default)
+        way = (
+            "Choose parameters that leave these rows out."
+            if self.is_saved
+            else f'Filter {name} with op ne and value "null" to leave these rows '
+            "out, or don't group by it."
+        )
+        self.findings.refuse(
+            "PARAMETER_INVALID",
+            f"dimensions: {name} stores a missing value as {default}, which can "
+            f"also be a real value, and {missing} rows here have none. Their group "
+            f"would mix both. {way} The model's owner can set missing: keep on "
+            "the dimension to count them together.",
+        )
 
     def _refuse_groups(self, size: Size, groups: int) -> None:
         """Refuse a number of groups that is at least this large."""
@@ -586,6 +630,7 @@ class Question:
             (self._most if everything else limit) + 1,
             order=() if everything else self.order,
             count_rows=not keys,
+            required=present_columns(self.conditions),
         )
         options = self._options(size)
         if denied := self.session.plan_cost(statement.sql):
@@ -605,6 +650,16 @@ class Question:
         self._refuse_groups(size, groups)
         if self.findings.stop:
             return Outcome(alternatives=self._alternatives(size_of))
+        # Ingestion can change the groups after the preflight count. Check the
+        # same rows as the metrics before sorting, trimming or returning any of them.
+        for item, at in statement.missing:
+            for row in answer.rows:
+                count = row[at]
+                if type(count) is not int or count < 0:
+                    raise CheckFailedError(UNREADABLE)
+                if count:
+                    self._refuse_merged_group(item, count)
+                    return Outcome()
         records = self._records(statement, answer.rows)
         self.gaps = {
             item.id

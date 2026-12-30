@@ -9,12 +9,18 @@ number and the words about it then come from the service alone.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
+from types import MappingProxyType
 from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from .agent_answers import _total_text, semantic_answer
+from .agent_answers import (
+    _conditions_text,
+    _total_flaws,
+    _total_text,
+    semantic_answer,
+)
 from .semantic.deadlines import agent_budget, cost_scope
 from .semantic.request import QueryRequest, TimeRange, misfits
 from .semantic.service import QUERY, UNREACHABLE, Service
@@ -67,13 +73,80 @@ class TotalReply:
     Only ``answered`` has a number. ``text`` is written here, so it is what the host
     shows, in place of anything that a model wrote. ``answer`` is the envelope that was
     used or that didn't prove the total, and ``queried`` says that this call asked for
-    it.
+    it. If evidence was given and none of it fits, ``differs`` says how the newest one
+    differs from the intent, as ``scope_differences`` does. It is for the host's log.
     """
 
     status: Literal["answered", "clarify", "declined"]
     text: str
     answer: Mapping[str, Any] | None = None
     queried: bool = False
+    differs: tuple[str, ...] = ()
+
+
+def scope_differences(
+    intent: TotalIntent,
+    answer: Mapping[str, Any],
+    types: Mapping[str, tuple[str, tzinfo]] = MappingProxyType({}),
+) -> tuple[str, ...]:
+    """Say in what an envelope is not the total of an intent. Empty if it is.
+
+    It names ``dataset``, ``metric``, ``filters``, ``period`` and ``zone`` where the
+    answer is for something else, ``coverage`` if the data ends before the answer's own
+    period does, and ``shape`` if it isn't one number on its own, such as a daily
+    series. ``answer`` alone means that it isn't a complete ``query_metrics`` answer,
+    and ``unclear`` that it doesn't say what it covers. So SQL and verified queries
+    never fit, whether or not their number is right.
+
+    ``types`` is what ``Service.filter_types`` returns. Without it, filter values have
+    to be written as the answer writes them. Nothing is queried.
+    """
+    return _total_flaws(answer, **_wanted(intent), types=types)
+
+
+def confirm_text(intent: TotalIntent) -> str:
+    """Write an intent for the user to confirm, before anything is queried.
+
+    A model may fill in a form, but its choice is only trusted once the user has read
+    these words and agreed. Show them as they are, not a summary by the model.
+    """
+    start, end = (at.isoformat(sep=" ") for at in (intent.start, intent.end))
+    lines = [
+        f"One total of {intent.metric} in {intent.dataset}, from {start} up to but not "
+        f"including {end}.",
+        *(_conditions_text(intent.filters) or ["No filters of your own."]),
+    ]
+    if intent.max_lag:
+        lines.append(
+            "If the data ends before that end, the total may stop where the data does, "
+            f"at most {intent.max_lag} early."
+        )
+    if intent.zone:
+        lines.append(f"Time zone: {intent.zone}.")
+    return "\n".join(lines)
+
+
+def _wanted(intent: TotalIntent) -> dict[str, Any]:
+    return {
+        "dataset": intent.dataset,
+        "metric": intent.metric,
+        "start": intent.start,
+        "end": intent.end,
+        "filters": intent.filters,
+        "zone": intent.zone,
+    }
+
+
+def days(first: date, last: date, zone: str) -> tuple[datetime, datetime]:
+    """Turn the first and last day of a form, both included, into a start and an end."""
+    if last < first:
+        raise ValueError("the last day can't be before the first")
+    place = load_zone(zone)
+    after = last + timedelta(days=1)
+    return (
+        datetime.combine(first, time.min, tzinfo=place),
+        datetime.combine(after, time.min, tzinfo=place),
+    )
 
 
 def period(
@@ -152,14 +225,7 @@ def total_reply(
         return TotalReply("clarify", _WHICH)
     if intent.start.astimezone(UTC) == intent.end.astimezone(UTC):
         return TotalReply("declined", _EMPTY)
-    want: dict[str, Any] = {
-        "dataset": intent.dataset,
-        "metric": intent.metric,
-        "start": intent.start,
-        "end": intent.end,
-        "filters": intent.filters,
-        "zone": intent.zone,
-    }
+    want = _wanted(intent)
     types = {}
     if intent.filters:
         try:
@@ -169,15 +235,16 @@ def total_reply(
     for answer in reversed(evidence):
         if text := _total_text(answer, **want, types=types):
             return TotalReply("answered", text, answer)
-    time = {"start": intent.start.isoformat(), "end": intent.end.isoformat()}
+    differs = scope_differences(intent, evidence[-1], types) if evidence else ()
+    asked = {"start": intent.start.isoformat(), "end": intent.end.isoformat()}
     if intent.zone:
-        time["zone"] = intent.zone
+        asked["zone"] = intent.zone
     request = QueryRequest.model_validate(
         {
             "dataset": intent.dataset,
             "metrics": [intent.metric],
             "filters": [dict(item) for item in intent.filters],
-            "time": time,
+            "time": asked,
         }
     )
     try:
@@ -185,10 +252,11 @@ def total_reply(
             answer = semantic_answer(QUERY, service.query_metrics(request))
     except (TimeoutError, CheckFailedError, *TRANSPORT_TIMEOUTS, *UNREACHABLE):
         # The words of the error can name servers and tables, so none are passed on.
-        return TotalReply("declined", _UNAVAILABLE, queried=True)
+        return TotalReply("declined", _UNAVAILABLE, queried=True, differs=differs)
     if text := _total_text(answer, **want, max_lag=intent.max_lag, types=types):
-        return TotalReply("answered", text, answer, True)
+        return TotalReply("answered", text, answer, True, differs)
     if answer["verdict"] == "needs_clarification":
-        asked = [str(item.get("question", "")) for item in answer.get("questions", [])]
-        return TotalReply("clarify", " ".join(asked) or _WHICH, answer, True)
-    return TotalReply("declined", _NONE, answer, True)
+        questions = answer.get("questions", [])
+        text = " ".join(str(item.get("question", "")) for item in questions)
+        return TotalReply("clarify", text or _WHICH, answer, True, differs)
+    return TotalReply("declined", _NONE, answer, True, differs)

@@ -14,10 +14,10 @@ run that ends late can't undo what a newer one found. A newer match only speaks 
 cases it ran, so a mismatch that a slow run found in another case still counts.
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import errno
 import json
 import logging
@@ -29,7 +29,14 @@ from threading import Lock
 import time
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+)
 
 from .model import Model
 
@@ -37,6 +44,7 @@ logger = logging.getLogger("mcp-pinot.semantic")
 
 FORMAT = "pinot.semantic.replay-state/v1"
 MISMATCH = "its answer no longer matches what its owner checked"
+OVERDUE = "no recent replay shows that it still matches what its owner checked"
 _MOST_BYTES = 4_000_000
 # How many builds of a query keep a verdict that it matched. Mismatches are all kept.
 _BUILDS = 8
@@ -53,8 +61,18 @@ type Key = tuple[str, str, str, str]
 _Name = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 # The hash of what a case asked and expected.
 _Signature = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
+
+def _valid_instant(value: str) -> str:
+    """Reject invalid calendar dates before accepting a state file."""
+    datetime.fromisoformat(value)
+    return value
+
+
 _Instant = Annotated[
-    str, StringConstraints(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+    str,
+    StringConstraints(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$"),
+    AfterValidator(_valid_instant),
 ]
 
 
@@ -309,13 +327,26 @@ class Evidence:
     another target changes nothing: what is held stays held. A verdict only changes for
     a newer run, not because a file no longer mentions it. A file with fewer runs than
     one seen before is an old one, which can't clear anything.
+
+    With ``max_age``, a query also doesn't answer unless this build of it matched in a
+    replay that started no longer ago than that. So a replay that stops running, or a
+    file that can't be read anymore, holds queries back after a while.
     """
 
     def __init__(
-        self, path: Path, scope: Scope, look_seconds: float = _LOOK_SECONDS
+        self,
+        path: Path,
+        scope: Scope,
+        look_seconds: float = _LOOK_SECONDS,
+        *,
+        max_age: timedelta | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         """Read the file. Raises StateError if it can't be used now."""
         self._path, self._scope, self._wait = path, scope, look_seconds
+        self._max_age, self._clock = max_age, clock
+        # The builds of queries that were last found to be overdue, for the log.
+        self._overdue: set[Key] = set()
         self._lock = Lock()
         self._records: dict[Key, Record] = {}
         self._trouble = ""
@@ -325,14 +356,46 @@ class Evidence:
         self._next = time.monotonic() + look_seconds
         self._take(read_state(path, scope))
 
-    def held(self, model: Model) -> frozenset[str]:
-        """Name the verified queries of a model that must not answer now."""
+    def held(self, model: Model) -> dict[str, str]:
+        """Name the verified queries that must not answer now, each with why."""
         with self._lock:
             if time.monotonic() >= self._next:
                 self._look()
                 self._next = time.monotonic() + self._wait
             records = self._records
-        return frozenset(held_back(records, model))
+        found = dict.fromkeys(held_back(records, model), MISMATCH)
+        if self._max_age is not None:
+            for query in model.verified_queries:
+                if query.id not in found and self._is_overdue(records, model, query.id):
+                    found[query.id] = OVERDUE
+        return found
+
+    def _is_overdue(
+        self, records: Mapping[Key, Record], model: Model, query: str
+    ) -> bool:
+        """Tell whether this build of a query lacks a recent enough match."""
+        key = key_of(model, query)
+        record = records.get(key)
+        is_overdue = record is None or (
+            self._max_age is not None
+            and not timedelta()
+            <= self._clock() - datetime.fromisoformat(record.checked_at)
+            <= self._max_age
+        )
+        with self._lock:
+            if not is_overdue:
+                self._overdue.discard(key)
+            elif key not in self._overdue:
+                self._overdue.add(key)
+                logger.warning(
+                    "Verified query %s of %s@%s is held back: %s (last match: %s)",
+                    query,
+                    model.id,
+                    model.version,
+                    OVERDUE,
+                    record.checked_at if record else "none",
+                )
+        return is_overdue
 
     def _stamp(self) -> tuple[int, int, int] | None:
         try:

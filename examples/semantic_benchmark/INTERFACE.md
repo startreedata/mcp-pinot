@@ -37,7 +37,7 @@ Top level:
 
 | Key | Meaning |
 | --- | --- |
-| `benchmark_version` | `1.2.0`. |
+| `benchmark_version` | `1.2.1`. |
 | `cases_sha256` | SHA-256 of `cases.json`. |
 | `corpus_sha256` | SHA-256 over `path\0sha256\n` lines of every file but the manifest, sorted by path. |
 | `files` | `{path: sha256}` for every file but the manifest. |
